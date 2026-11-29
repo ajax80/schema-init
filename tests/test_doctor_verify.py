@@ -148,14 +148,25 @@ check("full run zeroes entries it didn't run", sd.FlapState.load().data["checks"
 
 # #614 minors
 RS = os.path.join(TMP, "run/schema-init")
-red = sd.run_checks([sd.VerifyStatus()], heal=False, force=set())[0]
+status("exit=1\nts=1\nresult=1 fail\nfail=x\n")
+red = run()
 for bad in ('{"checks": 5}', '[1, 2]', '{"checks": [{"color": "RED"}, "x", {"name": 3}]}', '"s"', '{trunc'):
     open(SJ, "w").write(bad)
     try:
-        sd.patch_status(red); ok = [c["name"] for c in json.load(open(SJ))["checks"]] == ["verify"]
+        sd.patch_status(red); d = json.load(open(SJ))
+        ok = [c["name"] for c in d["checks"]] == ["verify"] and d["overall"] == sd.RED
     except Exception as e:
         ok = False
-    check("patch_status survives a malformed status: %s" % bad, ok)
+    check("patch_status survives a malformed status, RED verify lifts the overall: %s" % bad, ok)
+status("exit=0\nts=2\nresult=0 fail\n")
+for col in ('["x"]', '{"a": 1}', 'null', '"PURPLE"'):
+    open(SJ, "w").write('{"checks": [{"name": "a", "color": %s}]}' % col)
+    try:
+        sd.patch_status(run()); d = json.load(open(SJ))
+        ok = d["overall"] == sd.GREEN and "schema-doctor: GREEN" in open(os.path.join(RS, "doctor-status")).read()
+    except Exception as e:
+        ok = False
+    check("patch_status: an entry's color %s reads as GREEN, no crash" % col, ok)
 os.unlink(SJ)
 sd.patch_status(red)
 txt = open(os.path.join(RS, "doctor-status")).read()
@@ -176,14 +187,17 @@ check("periodic: a fixed RED beside an amber gets 'cleared'", sent == [("schema-
 
 # non-root: a lock file it can't create is no crash
 if os.getuid() != 0:
+    import shutil
     ro = tempfile.mkdtemp(); os.chmod(ro, 0o500)
     saved = sd.ROOT; sd.ROOT = ro
     try:
         with sd.FlapState.locked():
             ok = True
-    except PermissionError:
+    except OSError:
         ok = False
-    sd.ROOT = saved
-    check("non-root lock: PermissionError skips the lock, no crash", ok)
+    finally:
+        sd.ROOT = saved
+        os.chmod(ro, 0o700); shutil.rmtree(ro)
+    check("non-root lock: an unwritable lock is skipped, no crash", ok)
 
 print("PASS" if all(results) else "FAIL"); sys.exit(0 if all(results) else 1)

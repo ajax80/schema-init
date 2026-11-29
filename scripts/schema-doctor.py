@@ -258,8 +258,12 @@ class FlapState:
         try:
             os.makedirs(os.path.dirname(p), exist_ok=True)
             fh = open(p, "a")
-        except PermissionError:
-            # non-root: the state it guards is root's and can't be saved anyway
+        except OSError:
+            # non-root: the state it guards is root's and can't be saved anyway.
+            # root must not lose the lock quietly: the watch and the periodic run
+            # would interleave load -> notify -> save
+            if os.geteuid() == 0:
+                raise
             yield
             return
         with fh:
@@ -1529,18 +1533,21 @@ def patch_status(r):
     # a hand-edited or truncated file: keep only entries this code can render
     checks = [c for c in (raw if isinstance(raw, list) else [])
               if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"] != r.name]
+    for c in checks:
+        if c.get("color") not in (GREEN, AMBER, RED):
+            c["color"] = GREEN
     checks.append({"name": r.name, "color": result_color(r), "state": r.state,
                    "detail": r.detail, "action": r.action})
     rank = {GREEN: 0, AMBER: 1, RED: 2}
-    ov = max((c.get("color", GREEN) for c in checks), key=lambda x: rank.get(x, 0), default=GREEN)
+    ov = max((c["color"] for c in checks), key=lambda x: rank[x], default=GREEN)
     doc.update(overall=ov, checks=checks, ts=int(time.time()))
+    # before any full run the stored mode is "" (read_status_json's placeholder)
     if not doc.get("mode"):
         doc["mode"] = "verify"
-    # before any full run the stored mode is "" (read_status_json's placeholder)
-    lines = [f"schema-doctor: {ov}   {time.strftime('%Y-%m-%d %H:%M:%S')}   mode={doc.get('mode') or 'verify'}"]
+    lines = [f"schema-doctor: {ov}   {time.strftime('%Y-%m-%d %H:%M:%S')}   mode={doc['mode']}"]
     for c in checks:
         tail = c["detail"] if c["name"] == r.name else (c.get("action") or c.get("detail") or "")
-        lines.append(f"  {c.get('color') or GREEN:<6} {c['name']:<22} {tail}")
+        lines.append(f"  {c['color']:<6} {c['name']:<22} {tail}")
     write_status("\n".join(lines) + "\n")
     write_status_json(json.dumps(doc, indent=2))
 
