@@ -1,9 +1,17 @@
 # schema-init
 
+**A single-threaded, statically linked PID 1 for Linux that supervises services with a weight-state machine, plus opt-in native replacements for logind, udev, D-Bus and journald.**
+
+[![ci](https://github.com/ajax80/schema-init/actions/workflows/ci.yml/badge.svg)](https://github.com/ajax80/schema-init/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/ajax80/schema-init)](https://github.com/ajax80/schema-init/releases/latest)
+[![license: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
+
 <p align="center">
-  <a href="assets/schema-init-trailer.mp4"><img src="assets/schema-init-trailer.gif" alt="schema-init — 30-second trailer" width="640"></a>
+  <a href="assets/schema-init-trailer.mp4"><img src="assets/schema-init-trailer-poster.png" alt="schema-init — 30-second trailer" width="640"></a>
 </p>
-<p align="center"><sub>▶ 30-second trailer — <a href="assets/schema-init-trailer.mp4">watch in full resolution, with sound</a></sub></p>
+<p align="center"><sub>▶ 30-second trailer — <a href="assets/schema-init-trailer.mp4">watch it, with sound</a></sub></p>
+
+**Who it's for:** people who want to read and own the layer that runs their machine, older hardware that the stock stack weighs down, and embedded nodes that need a deterministic boot. **Not yet for:** machines other people log into (`schema-dbus` and `schema-logind` have had no outside security review), anyone who needs it proven, or distros beyond the tested paths below. More in [Why schema-init](docs/why-schema-init.md).
 
 ## Documentation
 
@@ -47,6 +55,42 @@ No systemd. No OpenRC. No journal daemon. At its core, just a statically linked 
 **systemd units keep their meaning.** `schema-import` turns a packaged `.service` into a `.svc`, and that includes how the service reloads, when it restarts and how it stops. `systemctl reload sshd` sends sshd its SIGHUP instead of restarting it, `Restart=on-failure` leaves a service down after a clean exit, and `KillMode=process` means stopping sshd leaves your open sessions alone. A stop that a service ignores ends with `final_kill_signal` after its grace, so nothing hangs a `schema-ctl stop` forever. See [`exec_reload`, `restart` and `kill_mode` in the service file reference](docs/svc-reference.md).
 
 **PID 1 footprint: 1.2 MB RSS on a minimal boot, 3.3–4.0 MB running a 47-service KDE desktop — one thread, in every case.** Every figure names the machine, the build and the service count it was measured on: see [PID 1 RSS — every measurement](docs/benchmarks.md#pid-1-rss--every-measurement).
+
+## Try it
+
+Your existing boot entries (systemd, or the stock init on Devuan, Void or Artix) stay in the GRUB menu, and you can back out with one reboot at every step.
+
+| You want to… | Do this | What it touches |
+|---|---|---|
+| Try it without risking a disk | [Build, test, boot it in a VM](docs/install.md#build-from-source-any-distro) — or boot the installer ISO in a VM | Nothing on your machine |
+| Put it on a spare machine | [Install from the ISO](docs/install.md#fresh-install--the-installer-iso) | The disk you pick in the installer |
+| Convert your Fedora KDE install | [COPR + `schema-migrate`](docs/install.md#convert-fedora-kde-in-place) | Adds a non-default boot entry; one command undoes it |
+| Run it on Devuan (no systemd) | [`distros/devuan`](distros/devuan/README.md): `make` + `install.sh`, beside sysvinit | Adds a non-default boot entry; `install.sh --remove` undoes it |
+| Run it on Void (no systemd) | [`distros/void`](distros/void/README.md): `make` + `install.sh`, beside runit | Adds a non-default boot entry; `install.sh --remove` undoes it |
+| Run it on Artix (no systemd) | [`distros/artix`](distros/artix/README.md): `make` + `install.sh`, beside dinit, s6 or OpenRC | Adds a non-default boot entry; `install.sh --remove` undoes it |
+| Run it on a Raspberry Pi | [`distros/raspberry-pi`](distros/raspberry-pi/README.md): apt repo (`armhf`, `arm64`), `schema-pi enable` | Edits `cmdline.txt`; `schema-pi disable` undoes it, boot fallback to systemd |
+| Run it on another distro | [`setup.sh` from source](docs/install.md#build-from-source-any-distro) | Adds a non-default boot entry |
+
+### Where it has been run
+
+| Distro | Architectures | Tested on | Packaged |
+|---|---|---|---|
+| Fedora 44 KDE | x86_64 | real hardware: desktops and laptops, the author's daily driver | COPR (stable = releases, dev = master), installer ISO |
+| Raspberry Pi OS (Debian 13) | armhf (ARMv6, every Pi), arm64 | real hardware: a Pi Zero W (armhf) and an arm64 Pi | signed apt repo (stable, dev) |
+| Devuan | x86_64 | UEFI VMs; LCOS 0.9.3 on a real laptop | from source, `install.sh` |
+| Void (glibc, musl) | x86_64 | UEFI VMs (glibc with Xfce, musl headless) | from source, `install.sh` |
+| Artix | x86_64 | UEFI VMs, Xfce | from source, `install.sh` |
+| anything else | x86_64, aarch64 (`make aarch64`) | CI builds and tests on x86_64 and arm64 | from source, `setup.sh` — you will be porting |
+
+On Fedora KDE the short version is:
+
+```sh
+sudo dnf upgrade --refresh && sudo reboot
+sudo dnf copr enable ajax80/schema-init
+sudo dnf install schema-init-wizard
+```
+
+then run `schema-wizard`. It walks you through three reversible stages with a rollback at each one. Upgrade and reboot first: on a fresh-from-the-image install the wizard's Qt dependency pulls half of KDE forward, and that partial upgrade can fail on Fedora package conflicts; the reboot puts you on the new kernel, which is the one the schema boot entry is made for. `schema-migrate` refuses to profile or deploy while the default boot entry is not the running kernel.
 
 ## The rail
 
@@ -92,36 +136,21 @@ schema-ctl trace --since 21:00   # from a time (or an epoch) onward
 
 To record earlyoom kills too, run it with `-N /usr/local/bin/schema-recorder-earlyoom`. See [the flight recorder in the operations guide](docs/operations.md#flight-recorder).
 
+## Your own services, and rootless containers
+
+`schema-user` runs the same engine as PID 1, as you, for your own services: same `.svc` syntax, `schema-ctl --user` to drive it. schema-logind starts one at your first session and stops it after your last; with `loginctl enable-linger` it starts at boot and runs with nobody logged in.
+
+- **Your systemd user units come along.** `schema-import --user` translates them, and it runs Quadlet, so a rootless podman `.container` file in `~/.config/containers/systemd/` becomes a supervised service with no extra step: restarted on a crash, its `Memory=`/`--cpus`/`--pids-limit` checked to have actually landed, removed on stop. `systemctl --user daemon-reload` picks up edits.
+- **Upgrades don't restart anything.** `dnf upgrade` swaps every running `schema-user` onto the new binary in place, as it does PID 1: same pid, and every service and container keeps running. A new binary that refuses its config leaves the old one running.
+- **`podman exec` from a login shell works**, with podman's own scope request honoured.
+
+See [the per-user supervisor](docs/operations.md#per-user-supervisor-schema-user) and [rootless podman / Quadlet](docs/svc-reference.md#rootless-podman--quadlet).
+
 ## Restarting the D-Bus broker
 
 `schema-dbus` hands its sockets and client connections to PID 1 before it stops, then picks them up again, so `sudo schema-ctl restart dbus` no longer drops every client on the bus. Any service can do the same with `fdstore=N`. See [the descriptor store in the operations guide](docs/operations.md#descriptor-store-fdstore).
 
 Mostly you won't need to restart it: like `dbus-daemon`, it picks up new or changed D-Bus config on its own, so a `dnf` transaction that installs a service's bus policy takes effect without a restart or a reboot. See [config changes apply live](docs/components.md).
-
-## Try it
-
-Your existing boot entries (systemd, or the stock init on Devuan, Void or Artix) stay in the GRUB menu, and you can back out with one reboot at every step.
-
-| You want to… | Do this | What it touches |
-|---|---|---|
-| Try it without risking a disk | [Build, test, boot it in a VM](docs/install.md#build-from-source-any-distro) — or boot the installer ISO in a VM | Nothing on your machine |
-| Put it on a spare machine | [Install from the ISO](docs/install.md#fresh-install--the-installer-iso) | The disk you pick in the installer |
-| Convert your Fedora KDE install | [COPR + `schema-migrate`](docs/install.md#convert-fedora-kde-in-place) | Adds a non-default boot entry; one command undoes it |
-| Run it on Devuan (no systemd) | [`distros/devuan`](distros/devuan/README.md): `make` + `install.sh`, beside sysvinit | Adds a non-default boot entry; `install.sh --remove` undoes it |
-| Run it on Void (no systemd) | [`distros/void`](distros/void/README.md): `make` + `install.sh`, beside runit | Adds a non-default boot entry; `install.sh --remove` undoes it |
-| Run it on Artix (no systemd) | [`distros/artix`](distros/artix/README.md): `make` + `install.sh`, beside dinit, s6 or OpenRC | Adds a non-default boot entry; `install.sh --remove` undoes it |
-| Run it on a Raspberry Pi | [`distros/raspberry-pi`](distros/raspberry-pi/README.md): apt repo (`armhf`, `arm64`), `schema-pi enable` | Edits `cmdline.txt`; `schema-pi disable` undoes it, boot fallback to systemd |
-| Run it on another distro | [`setup.sh` from source](docs/install.md#build-from-source-any-distro) | Adds a non-default boot entry |
-
-On Fedora KDE the short version is:
-
-```sh
-sudo dnf upgrade --refresh && sudo reboot
-sudo dnf copr enable ajax80/schema-init
-sudo dnf install schema-init-wizard
-```
-
-then run `schema-wizard`. It walks you through three reversible stages with a rollback at each one. Upgrade and reboot first: on a fresh-from-the-image install the wizard's Qt dependency pulls half of KDE forward, and that partial upgrade can fail on Fedora package conflicts; the reboot puts you on the new kernel, which is the one the schema boot entry is made for. `schema-migrate` refuses to profile or deploy while the default boot entry is not the running kernel.
 
 ## Known limitations
 
