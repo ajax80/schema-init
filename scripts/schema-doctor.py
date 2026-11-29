@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import struct
+import tempfile
 import subprocess
 import sys
 import time
@@ -254,8 +255,18 @@ class FlapState:
     def locked(cls):
         # the verify watch and the periodic run must not interleave load -> notify -> save
         p = os.path.join(ROOT, cls.PATH + ".lock")
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "a") as fh:
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            fh = open(p, "a")
+        except OSError:
+            # non-root: the state it guards is root's and can't be saved anyway.
+            # root must not lose the lock quietly: the watch and the periodic run
+            # would interleave load -> notify -> save
+            if os.geteuid() == 0:
+                raise
+            yield
+            return
+        with fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             yield
 
@@ -1514,30 +1525,52 @@ def status_json(results, mode):
 def patch_status(r):
     try:
         doc = json.loads(read_status_json())
-        checks = [c for c in doc.get("checks", []) if c.get("name") != r.name]
-    except (ValueError, AttributeError):
-        doc, checks = {}, []
+    except ValueError:
+        doc = {}
+    if not isinstance(doc, dict):
+        doc = {}
+    raw = doc.get("checks")
+    # a hand-edited or truncated file: keep only entries this code can render
+    checks = [c for c in (raw if isinstance(raw, list) else [])
+              if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"] != r.name]
+    for c in checks:
+        if c.get("color") not in (GREEN, AMBER, RED):
+            c["color"] = GREEN
     checks.append({"name": r.name, "color": result_color(r), "state": r.state,
                    "detail": r.detail, "action": r.action})
     rank = {GREEN: 0, AMBER: 1, RED: 2}
-    ov = max((c.get("color", GREEN) for c in checks), key=lambda x: rank.get(x, 0), default=GREEN)
+    ov = max((c["color"] for c in checks), key=lambda x: rank[x], default=GREEN)
     doc.update(overall=ov, checks=checks, ts=int(time.time()))
-    lines = [f"schema-doctor: {ov}   {time.strftime('%Y-%m-%d %H:%M:%S')}   mode={doc.get('mode', 'verify')}"]
+    # before any full run the stored mode is "" (read_status_json's placeholder)
+    if not doc.get("mode"):
+        doc["mode"] = "verify"
+    lines = [f"schema-doctor: {ov}   {time.strftime('%Y-%m-%d %H:%M:%S')}   mode={doc['mode']}"]
     for c in checks:
         tail = c["detail"] if c["name"] == r.name else (c.get("action") or c.get("detail") or "")
-        lines.append(f"  {c.get('color', GREEN):<6} {c['name']:<22} {tail}")
+        lines.append(f"  {c['color']:<6} {c['name']:<22} {tail}")
     write_status("\n".join(lines) + "\n")
     write_status_json(json.dumps(doc, indent=2))
 
 
-def write_status(text):
+# temp + rename: the panel and --status read these while a run rewrites them
+def _write_atomic(name, text):
     d = os.path.join(ROOT, "run/schema-init")
     os.makedirs(d, exist_ok=True)
-    p = os.path.join(d, "doctor-status")
-    with open(p, "w") as fh:
-        fh.write(text)
-    os.chmod(p, 0o644)
+    p = os.path.join(d, name)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=name + ".")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, p)
+    except BaseException:
+        os.unlink(tmp)
+        raise
     return p
+
+
+def write_status(text):
+    return _write_atomic("doctor-status", text)
 
 
 def read_status():
@@ -1548,13 +1581,7 @@ def read_status():
 
 
 def write_status_json(text):
-    d = os.path.join(ROOT, "run/schema-init")
-    os.makedirs(d, exist_ok=True)
-    p = os.path.join(d, "doctor-status.json")
-    with open(p, "w") as fh:
-        fh.write(text)
-    os.chmod(p, 0o644)
-    return p
+    return _write_atomic("doctor-status.json", text)
 
 
 def read_status_json():
@@ -1623,9 +1650,9 @@ def notify_transitions(results, flap, enabled, partial=False):
                 c["last_state"] = GREEN
     if new_overall == GREEN and flap.data.get("last_overall", GREEN) != GREEN:
         events.append(("schema-doctor: all clear", "all seams healthy again"))
-    elif partial:
+    else:
         # all clear needs every check green; one amber elsewhere would leave a fixed
-        # verify FAIL with no follow-up at all
+        # RED with no follow-up at all, whichever run (watch or periodic) saw it go
         events += [(f"schema-doctor: {n} cleared", "no longer red") for n in cleared]
     flap.data["last_overall"] = new_overall
     if enabled and events:
@@ -1714,7 +1741,10 @@ def main(argv):
             except OSError:
                 pass
             notify_transitions([r], flap, cfg_notify, partial=True)
-            flap.save()
+            try:
+                flap.save()
+            except OSError:
+                pass
         print(render_report([r]))
         return 0
 

@@ -140,6 +140,13 @@ grep -Eqx 'ts=[0-9]+' "$ST" || fail "status-fail: no ts="
 grep -q '^result=1 fail' "$ST" || fail "status-fail: no result="
 grep -qx 'fail=/home — required btrfs device UUID=gone-0000 not present' "$ST" || fail "status-fail: no fail= line"
 [ "$(stat -c %a "$ST")" = 644 ] || fail "status-fail: mode"
+# fstab's \012 decodes to a newline in the mount point: it must not start a line of its own
+printf 'UUID=gone-0001 /mnt/a\\012exit=0 btrfs defaults 0 0\n' >> "$T/fstab"
+SCHEMA_VERIFY_STATUS=$ST v --quiet
+expect 1 status-newline
+grep -q '^fail=/mnt/a exit=0 ' "$ST" || fail "status-newline: no flattened fail= line"
+grep -vEq '^(exit|ts|result|fail)=' "$ST" && fail "status-newline: a line outside the keys"
+ls "$T/st" | grep -qv '^verify-status$' && fail "status: temp file left behind"
 printf 'UUID=aaaa-1111 / btrfs subvol=root 0 0\ntmpfs /tmp tmpfs defaults 0 0\n' > "$T/fstab"
 SCHEMA_VERIFY_STATUS=$ST v
 expect 2 status-change

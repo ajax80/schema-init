@@ -146,4 +146,58 @@ for _ in range(2):
 check("stale entry: later cycles stay quiet", sent == [], str(sent))
 check("full run zeroes entries it didn't run", sd.FlapState.load().data["checks"]["gone-check"]["last_state"] == sd.GREEN)
 
+# #614 minors
+RS = os.path.join(TMP, "run/schema-init")
+status("exit=1\nts=1\nresult=1 fail\nfail=x\n")
+red = run()
+for bad in ('{"checks": 5}', '[1, 2]', '{"checks": [{"color": "RED"}, "x", {"name": 3}]}', '"s"', '{trunc'):
+    open(SJ, "w").write(bad)
+    try:
+        sd.patch_status(red); d = json.load(open(SJ))
+        ok = [c["name"] for c in d["checks"]] == ["verify"] and d["overall"] == sd.RED
+    except Exception as e:
+        ok = False
+    check("patch_status survives a malformed status, RED verify lifts the overall: %s" % bad, ok)
+status("exit=0\nts=2\nresult=0 fail\n")
+for col in ('["x"]', '{"a": 1}', 'null', '"PURPLE"'):
+    open(SJ, "w").write('{"checks": [{"name": "a", "color": %s}]}' % col)
+    try:
+        sd.patch_status(run()); d = json.load(open(SJ))
+        ok = d["overall"] == sd.GREEN and "schema-doctor: GREEN" in open(os.path.join(RS, "doctor-status")).read()
+    except Exception as e:
+        ok = False
+    check("patch_status: an entry's color %s reads as GREEN, no crash" % col, ok)
+os.unlink(SJ)
+sd.patch_status(red)
+txt = open(os.path.join(RS, "doctor-status")).read()
+check("patch_status before any full run: mode=verify, not empty", "mode=verify" in txt and
+      json.load(open(SJ))["mode"] == "verify", txt.splitlines()[0])
+check("status writes leave no temp files", sorted(n for n in os.listdir(RS) if n.startswith("doctor-status"))
+      == ["doctor-status", "doctor-status.json"], str(os.listdir(RS)))
+
+# a periodic (full) run that sees a RED clear while another check is amber says so too
+fresh()
+flap = sd.FlapState.load()
+sd.notify_transitions([sd.CheckResult("power", "", "reported", color=sd.AMBER),
+                       sd.CheckResult("verify", "", "reported", color=sd.RED)], flap, True)
+sent.clear()
+sd.notify_transitions([sd.CheckResult("power", "", "reported", color=sd.AMBER),
+                       sd.CheckResult("verify", "", "clean")], flap, True)
+check("periodic: a fixed RED beside an amber gets 'cleared'", sent == [("schema-doctor: verify cleared", "no longer red")], str(sent))
+
+# non-root: a lock file it can't create is no crash
+if os.getuid() != 0:
+    import shutil
+    ro = tempfile.mkdtemp(); os.chmod(ro, 0o500)
+    saved = sd.ROOT; sd.ROOT = ro
+    try:
+        with sd.FlapState.locked():
+            ok = True
+    except OSError:
+        ok = False
+    finally:
+        sd.ROOT = saved
+        os.chmod(ro, 0o700); shutil.rmtree(ro)
+    check("non-root lock: an unwritable lock is skipped, no crash", ok)
+
 print("PASS" if all(results) else "FAIL"); sys.exit(0 if all(results) else 1)
