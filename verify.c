@@ -721,13 +721,19 @@ static void status_write(const char *path, int code, const char *result, char *c
     if (!sl || (size_t)(sl - path) >= sizeof dir) return;
     snprintf(dir, sizeof dir, "%.*s", (int)(sl - path), path);
     if (dir[0]) mkdir(dir, 0755);
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+    /* unique: two verify runs at once must not share one temp file */
+    snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    int fd = mkostemp(tmp, O_CLOEXEC);
     if (fd < 0) return;
     FILE *f = fdopen(fd, "w");
     if (!f) { close(fd); unlink(tmp); return; }
     fprintf(f, "exit=%d\nts=%lld\nresult=%s\n", code, (long long)time(NULL), result);
-    for (int i = 0; i < nfails && i < 5; i++) fprintf(f, "fail=%s\n", fails[i]);
+    /* one key per line: a newline in a FAIL (an fstab path) would forge one */
+    for (int i = 0; i < nfails && i < 5; i++) {
+        fputs("fail=", f);
+        for (const char *p = fails[i]; *p; p++) fputc(*p == '\n' || *p == '\r' ? ' ' : *p, f);
+        fputc('\n', f);
+    }
     fchmod(fd, 0644);
     if (fclose(f) != 0 || rename(tmp, path) != 0) unlink(tmp);
 }
