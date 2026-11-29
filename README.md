@@ -76,7 +76,7 @@ Your existing boot entries (systemd, or the stock init on Devuan, Void or Artix)
 | Distro | Architectures | Tested on | Packaged |
 |---|---|---|---|
 | Fedora 44 KDE | x86_64 | real hardware: desktops and laptops, the author's daily driver | COPR (stable = releases, dev = master), installer ISO |
-| Raspberry Pi OS (Debian 13) | armhf (ARMv6, every Pi), arm64 | real hardware: a Pi Zero W (armhf) and an arm64 Pi | signed apt repo (stable, dev) |
+| Raspberry Pi OS (Debian 13) | armhf (ARMv6, every Pi), arm64 | real hardware: a Pi Zero W (armhf) and a Pi 3 Model B (arm64) | signed apt repo (stable, dev) |
 | Devuan | x86_64 | UEFI VMs; LCOS 0.9.3 on a real laptop | from source, `install.sh` |
 | Void (glibc, musl) | x86_64 | UEFI VMs (glibc with Xfce, musl headless) | from source, `install.sh` |
 | Artix | x86_64 | UEFI VMs, Xfce | from source, `install.sh` |
