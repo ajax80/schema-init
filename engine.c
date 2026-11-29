@@ -1880,6 +1880,14 @@ static void tick_service(service_t *svc,
             break;
 
         case STATE_FULL_TRUST:
+            /* a oneshot with no limit (systemd's default, which schema-import
+             * writes) past the engine's window: say so once, kill nothing */
+            if (svc->start_timeout_sec == 0 && (svc->flags & SVC_ONESHOT) && !(svc->flags & SVC_TIMER) &&
+                svc->child_pid > 0 && !svc->slow_logged &&
+                now_mono.tv_sec - svc->spawn_time_mono.tv_sec >= ONESHOT_START_TIMEOUT) {
+                svc->slow_logged = 1;
+                service_log(svc, "start-slow");
+            }
             if (svc->start_timeout_sec > 0 && svc->child_pid > 0 && !notify_paused_since && !svc->notify_ready &&
                 now_mono.tv_sec - svc->spawn_time_mono.tv_sec >= svc->start_timeout_sec) {
                 /* stuck in FULL_TRUST past its window — kill it.

@@ -1774,9 +1774,13 @@ def _misc_losses(name, sections, svc):
         warns.append("PermissionsStartOnly=yes: ExecReload= runs as the service's user, not root")
     if low(svc, "IgnoreSIGPIPE") in _FALSE[1:]:
         lines.append("ignore_sigpipe=0")
+    # systemd: private for system services, inherit under the user manager; a
+    # bad value keeps that default. The engine's unset is inherit.
     km = low(svc, "KeyringMode")
-    if km in ("private", "shared"):
-        lines.append("keyring_mode=%s" % km)
+    if km == "shared":
+        lines.append("keyring_mode=shared")
+    elif km == "private" or (km != "inherit" and not _USER):
+        lines.append("keyring_mode=private")
     for k, out in (("StandardOutput", "stdout"), ("StandardError", "stderr")):
         v = _get_last(svc, k)
         kind, _, path = v.partition(":")
@@ -1846,6 +1850,14 @@ def _start_limits(sections, svc, stype, restarts, lines_so_far):
             else:
                 warns.append("%s=%s not enforced on Type=dbus: up to 90 s to promote" % (tkey, tval))
         # simple/exec: systemd's start is done at fork/exec, the timeout never runs
+    elif stype == "forking":
+        # systemd's DefaultTimeoutStartSec=: a launcher that never exits waits
+        # forever on the engine's unset. Not on notify: with no READY=1 the
+        # engine promotes it on the stable timer (10 s), long before 90 s.
+        lines.append("start_timeout_sec=90")
+    elif stype == "oneshot":
+        # systemd: no limit on a oneshot; the engine's unset kills it at 90 s
+        lines.append("start_timeout_sec=0")
     # [Unit] StartLimit*=, or the old [Service] spellings; the last one wins
     both = sections.get("Unit", []) + svc
     burst, ival = _get_last(both, "StartLimitBurst"), ""

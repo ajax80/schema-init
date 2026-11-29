@@ -2205,6 +2205,7 @@ int service_spawn(service_t *svc) {
     svc->start_time = svc->last_start;
     clock_gettime(CLOCK_MONOTONIC, &svc->spawn_time_mono);
     svc->wd_fired = 0;
+    svc->slow_logged = 0;
     svc->kill_sent = (struct timespec){0, 0};
     if (!svc->boot_spawn.tv_sec && !svc->boot_spawn.tv_nsec)
         svc->boot_spawn = svc->spawn_time_mono;

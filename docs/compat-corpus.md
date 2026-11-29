@@ -250,7 +250,7 @@ engine skips the drop.
 | directive | maps to | warned |
 |---|---|---|
 | `OOMScoreAdjust=` | `oom_score_adj=` | out of -1000..1000; in user mode, below schema-user's own score (the kernel refuses an unprivileged lower one) |
-| `TimeoutStartSec=` / `TimeoutSec=` | `start_timeout_sec=` on notify, oneshot and forking (until READY=1, the exit, or the pid file's adoption, as systemd), and on dbus past its worst healthy promotion (90 s); `infinity` is `0`. A start timeout now follows an explicit `restart=` (the engine used to excise), as systemd's `Restart=` does | dbus under 90 s, since the timer would kill a healthy service. Simple/exec say nothing: systemd's start ends at fork, so the timeout never runs there either. No `Type=` with `BusName=` is dbus, as in systemd |
+| `TimeoutStartSec=` / `TimeoutSec=` | `start_timeout_sec=` on notify, oneshot and forking (until READY=1, the exit, or the pid file's adoption, as systemd), and on dbus past its worst healthy promotion (90 s); `infinity` is `0`. A start timeout now follows an explicit `restart=` (the engine used to excise), as systemd's `Restart=` does. Unset, systemd's defaults are written: oneshot `0` (the engine's own unset is 90 s), forking `90` | Unset on notify writes nothing: without READY=1 the engine promotes on its 10 s stable timer, so a 90 s window never runs. Also dbus under 90 s, since the timer would kill a healthy service. Simple/exec say nothing: systemd's start ends at fork, so the timeout never runs there either. No `Type=` with `BusName=` is dbus, as in systemd |
 | `StartLimitBurst=` / `StartLimitIntervalSec=` | `max_restarts=` burst−1 (systemd counts the first start), only with `Restart=` on; `infinity` is a window that never closes, the strictest | always: the window isn't kept (the count resets after a 5-minute run). Interval or burst 0 (or past 10000), systemd's "no limit", keeps the engine's 5 restarts then a 300 s pause. Nothing is written when `RestartSec=` spaces the starts past the window (systemd never hits the limit). `StartLimitAction=` other than `none` |
 
 Run 5: 559/559 probed, 0 NOT-ENFORCED unwarned. `OOMScoreAdjust=` is in
@@ -295,9 +295,7 @@ the importer maps `StandardOutput=`/`StandardError=` (`null`, `file:`, `append:`
 `truncate:`), `KeyringMode=private`/`shared` and `IgnoreSIGPIPE=no` onto them.
 `StandardError=journal` under a redirected stdout writes `stderr=log`, because the
 engine's unset stderr follows stdout as systemd's `inherit` does. What stays warned
-is the `+console`, `tty`, `socket` and `fd` forms. One default still differs:
-systemd gives a system service a private session keyring when `KeyringMode=` is
-unset, while the engine keeps the inherited one. tests/test_schema_user.sh checks
+is the `+console`, `tty`, `socket` and `fd` forms. tests/test_schema_user.sh checks
 each key in a running service: the bytes in the files, the SigIgn mask, and the
 session keyring serial.
 
@@ -307,9 +305,9 @@ session keyring serial.
    `plymouth-quit`, snapd's and dnf's offline-upgrade cleanup: none is imported or
    exists here. An engine key would also need a standby state for the target, so it
    doesn't start at boot like every other `.svc`.
-2. Open questions on the defaults, where the engine and systemd differ with no
-   directive in the unit. systemd times out a notify unit at 90 s
-   (`DefaultTimeoutStartSec=`), while the engine's default for daemons is no limit.
-   systemd gives a oneshot no start timeout, while the engine kills and excises it
-   at 90 s. And with `KeyringMode=` unset, systemd gives a system service a private
-   session keyring, while an imported one keeps the inherited keyring.
+2. Defaults settled (2026-11-29): the engine's own stay, and the importer writes
+   systemd's into each unit it translates. Unset `KeyringMode=` on a system unit is
+   `keyring_mode=private`; unset `TimeoutStartSec=` is `start_timeout_sec=0` on a
+   oneshot (systemd sets no limit; a run past 90 s logs `start-slow`) and `90` on
+   forking. Notify gets none: with no READY=1 the engine promotes on the 10 s stable
+   timer, so neither systemd's window nor an explicit one past 10 s can fire.

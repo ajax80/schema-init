@@ -255,6 +255,7 @@ static const struct { const char *key; int kind; rail_chip_t chip; const char *w
     { "spawn",               K_SPAWN, CHIP_NONE, "" },
     { "spawn-fail",          K_CHIP,  CHIP_CUT, "" },
     { "standby",             K_QUIET, CHIP_NONE, "stopped by design; counted as WAITING" },
+    { "start-slow",          K_QUIET, CHIP_NONE, "a oneshot with no limit still running past 90 s; nothing is killed" },
     { "start-timeout",       K_QUIET, CHIP_NONE, "a cause: the retry or 76-excised that follows shows it as the reason" },
     { "stop-cmd",            K_QUIET, CHIP_NONE, "stop-cmd-done or a failure follows" },
     { "stop-cmd-done",       K_QUIET, CHIP_NONE, "a clean stop command" },

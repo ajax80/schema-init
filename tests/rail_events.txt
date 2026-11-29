@@ -67,6 +67,7 @@ socket-wake
 spawn
 spawn-fail
 standby
+start-slow
 start-timeout
 stop-cmd
 stop-cmd-done

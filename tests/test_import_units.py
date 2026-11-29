@@ -1196,19 +1196,19 @@ _F_FSTRIM_S = ("[Service]\nType=oneshot\nExecStart=/usr/bin/fstrim --listed-in /
                "--quiet-unsupported\nProtectKernelTunables=yes\n")
 # 4.1: ExecReload=/bin/kill -HUP $MAINPID is reload_signal=HUP; 4.2: Restart=on-failure is restart=;
 # 4.3: KillMode=process is kill_mode=process (a stop keeps the sessions)
-check("Fedora sshd.service output unchanged but for reload_signal, restart, kill_mode, syscall_deny", si.unit_to_svc("sshd", si.parse_unit(_F_SSHD)) ==
+check("Fedora sshd.service output unchanged but for reload_signal, restart, kill_mode, syscall_deny, keyring_mode", si.unit_to_svc("sshd", si.parse_unit(_F_SSHD)) ==
       'name=sshd\nexec=/usr/sbin/sshd\nargs=-D\nargs=$OPTIONS\nenv=OPTIONS=\nenv_file=-/etc/sysconfig/sshd\nexpand_args=1\nreload_signal=HUP\nnotify=1\n'
-      'restart=on-failure\nrestart_sec=42\nkill_mode=process\nneeds_root=1\ncritical=0\nno_new_privs=0\nprivate_tmp=0\nprotect_system=0\nprotect_home=0\nsyscall_deny=0\n')
-check("Fedora chronyd.service output unchanged but for syscall_deny, bounding_caps", si.unit_to_svc("chronyd", si.parse_unit(_F_CHRONY)) ==
+      'restart=on-failure\nrestart_sec=42\nkill_mode=process\nneeds_root=1\ncritical=0\nno_new_privs=0\nprivate_tmp=0\nprotect_system=0\nprotect_home=0\nsyscall_deny=0\nkeyring_mode=private\n')
+check("Fedora chronyd.service output unchanged but for syscall_deny, bounding_caps, keyring_mode", si.unit_to_svc("chronyd", si.parse_unit(_F_CHRONY)) ==
       '# schema-import WARN: ProtectSystem=strict mapped to protect_system=full (/ not read-only)\nname=chronyd\n'
       'exec=/usr/sbin/chronyd\nargs=-n\nargs=$OPTIONS\nenv=OPTIONS=\nenv_file=-/etc/sysconfig/chronyd\nexpand_args=1\nnotify=1\n'
       'no_restart=1\nneeds_root=1\ncritical=0\nno_new_privs=0\nprivate_tmp=1\nprotect_system=full\nprotect_home=1\nsyscall_deny=0\n'
-      'bounding_caps=~CAP_AUDIT_CONTROL,CAP_AUDIT_READ\n')
-check("Fedora fstrim.timer output unchanged but for randomized_delay_sec, syscall_deny",
+      'bounding_caps=~CAP_AUDIT_CONTROL,CAP_AUDIT_READ\nkeyring_mode=private\n')
+check("Fedora fstrim.timer output unchanged but for randomized_delay_sec, syscall_deny, keyring_mode, start_timeout_sec",
       si.timer_to_svc("fstrim", si.parse_unit(_F_FSTRIM_T), si.parse_unit(_F_FSTRIM_S)) ==
       '# schema-import: dropped AccuracySec\nname=fstrim\nexec=/usr/bin/fstrim\nargs=--listed-in\n'
       'args=/etc/fstab:/proc/self/mountinfo\nargs=--verbose\nargs=--quiet-unsupported\nneeds_root=1\ncritical=0\nno_new_privs=0\n'
-      'private_tmp=0\nprotect_system=0\nprotect_home=0\nsyscall_deny=0\nprotect_kernel_tunables=1\non_calendar=Mon 00:00\npersistent=1\n'
+      'private_tmp=0\nprotect_system=0\nprotect_home=0\nsyscall_deny=0\nprotect_kernel_tunables=1\nkeyring_mode=private\nstart_timeout_sec=0\non_calendar=Mon 00:00\npersistent=1\n'
       'randomized_delay_sec=6000\n')
 
 # --- audit 4.5: kernel-surface knobs ---
@@ -2015,6 +2015,13 @@ check("TimeoutSec= sets start too; the later wins", "start_timeout_sec=7\n" in _
     "Type=notify\nTimeoutStartSec=30\nTimeoutSec=7\n"))
 check("TimeoutStartSec=infinity on a oneshot -> start_timeout_sec=0 (no limit)", "start_timeout_sec=0\n" in _sl(
     "Type=oneshot\nTimeoutStartSec=infinity\n"))
+check("TimeoutStartSec= unset on forking -> 90 (systemd's DefaultTimeoutStartSec=)",
+      "start_timeout_sec=90\n" in _sl("Type=forking\nPIDFile=/run/a.pid\n"))
+check("TimeoutStartSec= unset on notify writes nothing: the stable timer promotes it at 10 s",
+      all("start_timeout_sec" not in _sl(b) for b in ("Type=notify\n", "Type=notify-reload\n")))
+check("TimeoutStartSec= unset on a oneshot -> 0: systemd sets no limit", "start_timeout_sec=0\n" in _sl("Type=oneshot\n"))
+check("TimeoutStartSec= unset on simple/exec/dbus writes nothing",
+      all("start_timeout_sec" not in _sl(b) for b in ("", "Type=exec\n", "Type=dbus\nBusName=org.a\n")))
 check("TimeoutStartSec= on Type=simple writes nothing, says nothing: systemd's start ends at fork",
       "start_timeout_sec" not in _sl("TimeoutStartSec=5\n") and "TimeoutStartSec" not in _sl("TimeoutStartSec=5\n"))
 check("TimeoutStartSec= past the worst promotion (dbus 90 s) maps: NetworkManager's 600",
@@ -2092,6 +2099,12 @@ check("StandardOutput=File: (any case) maps", "stdout=file:/x\n" in _sl("Standar
 check("StandardOutput= path over 128 bytes (UTF-8) is warned", "stdout=" not in _sl("StandardOutput=file:/" + "é" * 70 + "\n"))
 check("KeyringMode=shared -> keyring_mode=shared", "keyring_mode=shared\n" in _sl("KeyringMode=shared\n"))
 check("KeyringMode=inherit writes nothing", "keyring" not in _sl("KeyringMode=inherit\n"))
+check("KeyringMode= unset -> keyring_mode=private (systemd's system default)", "keyring_mode=private\n" in _sl(""))
+check("KeyringMode= bad value keeps the default, private", "keyring_mode=private\n" in _sl("KeyringMode=bogus\n"))
+si.set_user_mode(si.user_context("/h", 1000, "u", {"XDG_RUNTIME_DIR": "/r"}))
+check("user mode: KeyringMode= unset writes nothing (systemd's user manager inherits)", "keyring" not in _sl(""))
+check("user mode: KeyringMode=private still maps", "keyring_mode=private\n" in _sl("KeyringMode=private\n"))
+si.set_user_mode(None)
 check("IgnoreSIGPIPE=no -> ignore_sigpipe=0", "ignore_sigpipe=0\n" in _sl("IgnoreSIGPIPE=no\n")
       and "IgnoreSIGPIPE" not in _sl("IgnoreSIGPIPE=no\n"))
 check("RuntimeDirectoryPreserve= with no RuntimeDirectory= says nothing",
