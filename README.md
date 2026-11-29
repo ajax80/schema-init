@@ -140,8 +140,8 @@ To record earlyoom kills too, run it with `-N /usr/local/bin/schema-recorder-ear
 
 `schema-user` runs the same engine as PID 1, as you, for your own services: same `.svc` syntax, `schema-ctl --user` to drive it. schema-logind starts one at your first session and stops it after your last; with `loginctl enable-linger` it starts at boot and runs with nobody logged in.
 
-- **Your systemd user units come along.** `schema-import --user` translates them, and it runs Quadlet, so a rootless podman `.container` file in `~/.config/containers/systemd/` becomes a supervised service with no extra step: restarted on a crash, its `Memory=`/`--cpus`/`--pids-limit` checked to have actually landed, removed on stop. `systemctl --user daemon-reload` picks up edits.
-- **Upgrades don't restart anything.** `dnf upgrade` swaps every running `schema-user` onto the new binary in place, as it does PID 1: same pid, and every service and container keeps running. A new binary that refuses its config leaves the old one running.
+- **Your systemd user units come along.** `schema-import --user` translates them, and it runs Quadlet, so a rootless podman `.container` file in `~/.config/containers/systemd/` becomes a supervised service with no extra step: restarted on a crash when it sets `Restart=`, as on systemd; its `Memory=`/`--cpus`/`--pids-limit` checked to have actually landed; removed on stop. `systemctl --user daemon-reload` picks up edits (then restart the service to apply them).
+- **Upgrades don't restart anything.** On Fedora, `dnf upgrade` swaps every running `schema-user` onto the new binary in place, as it does PID 1: same pid, and every service and container keeps running. A new binary that refuses its config leaves the old one running. The Devuan, Void and Artix install scripts don't do this yet: log out and back in after one.
 - **`podman exec` from a login shell works**, with podman's own scope request honoured.
 
 See [the per-user supervisor](docs/operations.md#per-user-supervisor-schema-user) and [rootless podman / Quadlet](docs/svc-reference.md#rootless-podman--quadlet).
