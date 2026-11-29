@@ -12,6 +12,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <syslog.h>
+#include <sys/file.h>
+#include <signal.h>
 #include "schema.h"
 #include "schema_shm.h"
 
@@ -573,6 +576,281 @@ __attribute__((unused)) static const char *power_action(int argc, char **argv) {
     return NULL;
 }
 
+
+/* A template instance (akmods@<kver>.service) has no .svc: schema-import skips
+ * templates. Package scriptlets still start them (95-akmodsposttrans builds
+ * the nvidia kmod for a new kernel that way), and the shim used to answer
+ * rc=0 having done nothing. A oneshot template whose unit uses only the keys
+ * below is run here, once, as systemd would; anything else is refused aloud. */
+#define INST_MAX_CMDS 16
+#define INST_MAX_ARGS 32
+
+struct inst_cmd { int ignore_fail; int argc; char *argv[INST_MAX_ARGS + 1]; };
+struct inst_unit { int ncmd; struct inst_cmd cmd[INST_MAX_CMDS]; };
+
+__attribute__((unused)) static void shim_note(int prio, const char *fmt, const char *a, const char *b) {
+    fprintf(stderr, "systemctl: ");
+    fprintf(stderr, fmt, a, b ? b : "");
+    fputc('\n', stderr);
+    /* scriptlets often send our stderr to /dev/null (95-akmodsposttrans does) */
+    openlog("schema-systemctl", 0, LOG_DAEMON);
+    syslog(prio, fmt, a, b ? b : "");
+    closelog();
+}
+
+/* "akmods@7.3.6.service" -> prefix "akmods", inst "7.3.6"; 0 = an instance */
+__attribute__((unused)) static int inst_split(const char *unit, char *prefix, size_t pn,
+                                              char *inst, size_t in) {
+    char base[256];
+    const char *at;
+    size_t len = strlen(unit);
+    if (len >= sizeof base) return -1;
+    memcpy(base, unit, len + 1);
+    if (ends_with(base, ".service")) base[len - 8] = '\0';
+    else if (strchr(base, '.')) return -1;
+    at = strchr(base, '@');
+    if (!at || at == base || !at[1] || strchr(at + 1, '@')) return -1;
+    if ((size_t)(at - base) >= pn || strlen(at + 1) >= in) return -1;
+    snprintf(prefix, pn, "%.*s", (int)(at - base), base);
+    snprintf(inst, in, "%s", at + 1);
+    return 0;
+}
+
+/* systemd's unit_name_unescape: \xNN, and '-' stands for '/' */
+__attribute__((unused)) static void inst_unescape(const char *in, char *out, size_t n) {
+    size_t k = 0;
+    while (*in && k + 1 < n) {
+        unsigned v;
+        if (in[0] == '\\' && in[1] == 'x' && sscanf(in + 2, "%2x", &v) == 1 && in[2] && in[3]) {
+            out[k++] = (char)v; in += 4;
+        } else {
+            out[k++] = *in == '-' ? '/' : *in; in++;
+        }
+    }
+    out[k] = '\0';
+}
+
+/* the template file, in systemd's system search order; 0 = found and no
+ * drop-in that could change what it runs */
+__attribute__((unused)) static int inst_template(const char *prefix, const char *inst,
+                                                 char *out, size_t n) {
+    static const char *dirs[] = { "/etc/systemd/system", "/run/systemd/system",
+        "/usr/local/lib/systemd/system", "/usr/lib/systemd/system" };
+    const char *root = getenv("SCHEMA_UNIT_ROOT");
+    char p[PATH_MAX];
+    int i, found = 0;
+    if (!root) root = "";
+    for (i = 0; i < 4; i++) {
+        snprintf(p, sizeof p, "%s%s/%s@%s.service", root, dirs[i], prefix, inst);
+        if (access(p, F_OK) == 0) return -1;
+        snprintf(p, sizeof p, "%s%s/%s@.service.d", root, dirs[i], prefix);
+        if (access(p, F_OK) == 0) return -1;
+        snprintf(p, sizeof p, "%s%s/%s@%s.service.d", root, dirs[i], prefix, inst);
+        if (access(p, F_OK) == 0) return -1;
+        snprintf(p, sizeof p, "%s%s/%s@.service", root, dirs[i], prefix);
+        if (!found && access(p, R_OK) == 0) { snprintf(out, n, "%s", p); found = 1; }
+    }
+    return found ? 0 : -1;
+}
+
+/* specifiers in one word; NULL = one this runner doesn't know */
+__attribute__((unused)) static char *inst_expand(const char *w, const char *prefix, const char *inst) {
+    char ui[256], up[256], out[1024];
+    size_t k = 0;
+    inst_unescape(inst, ui, sizeof ui);
+    inst_unescape(prefix, up, sizeof up);
+    for (; *w; w++) {
+        char tmp[600];
+        const char *add = tmp;
+        if (*w != '%') { tmp[0] = *w; tmp[1] = '\0'; }
+        else switch (*++w) {
+            case 'i': add = inst; break;
+            case 'I': add = ui; break;
+            case 'p': add = prefix; break;
+            case 'P': add = up; break;
+            case 'n': snprintf(tmp, sizeof tmp, "%s@%s.service", prefix, inst); break;
+            case 'N': snprintf(tmp, sizeof tmp, "%s@%s", prefix, inst); break;
+            case '%': add = "%"; break;
+            default: return NULL;
+        }
+        size_t l = strlen(add);
+        if (k + l >= sizeof out) return NULL;
+        memcpy(out + k, add, l); k += l;
+    }
+    out[k] = '\0';
+    return strdup(out);
+}
+
+/* one Exec*= value -> argv, systemd quoting; -1 = refused */
+__attribute__((unused)) static int inst_parse_exec(const char *v, struct inst_cmd *c,
+                                                   const char *prefix, const char *inst) {
+    char word[1024];
+    memset(c, 0, sizeof *c);
+    for (; *v == '-' || *v == '@' || *v == ':' || *v == '+' || *v == '!'; v++) {
+        if (*v != '-') return -1;
+        c->ignore_fail = 1;
+    }
+    while (*v) {
+        size_t k = 0;
+        int any = 0;
+        while (*v == ' ' || *v == '\t') v++;
+        if (!*v) break;
+        while (*v && *v != ' ' && *v != '\t') {
+            char q = 0;
+            if (*v == '"' || *v == '\'') q = *v++;
+            any = 1;
+            for (; *v && (q ? *v != q : (*v != ' ' && *v != '\t' && *v != '"' && *v != '\'')); v++) {
+                char ch = *v;
+                if (ch == '$') { if (v[1] != '$') return -1; v++; }
+                if (ch == '\\') {
+                    if (!v[1]) return -1;
+                    ch = *++v;
+                    if (ch == 'n') ch = '\n';
+                    else if (ch == 't') ch = '\t';
+                }
+                if (k + 1 >= sizeof word) return -1;
+                word[k++] = ch;
+            }
+            if (q) { if (*v != q) return -1; v++; }
+        }
+        if (!any) continue;
+        word[k] = '\0';
+        if (c->argc >= INST_MAX_ARGS) return -1;
+        if (!(c->argv[c->argc] = inst_expand(word, prefix, inst))) return -1;
+        c->argc++;
+    }
+    return c->argc > 0 && c->argv[0][0] == '/' ? 0 : -1;
+}
+
+/* the commands to run, Pre then Start then Post; NULL reason = ok, else the
+ * first thing that makes the runner refuse the unit */
+__attribute__((unused)) static const char *inst_load(const char *path, const char *prefix,
+                                                     const char *inst, struct inst_unit *u) {
+    static char why[300];
+    static const char *unit_ok[] = { "Description", "Documentation", "After", "Before",
+                                     "Wants", NULL };
+    static const char *svc_ok[] = { "Type", "RemainAfterExit", "ExecStartPre", "ExecStart",
+                                    "ExecStartPost", "TimeoutSec", "TimeoutStartSec", NULL };
+    struct inst_cmd pre[INST_MAX_CMDS], start[INST_MAX_CMDS], post[INST_MAX_CMDS];
+    int np = 0, ns = 0, npost = 0, oneshot = 0, i;
+    char line[2048], sect[64] = "";
+    FILE *f = fopen(path, "r");
+    if (!f) return "unreadable";
+    memset(u, 0, sizeof *u);
+    while (fgets(line, sizeof line, f)) {
+        char *k = line, *v, *e;
+        line[strcspn(line, "\r\n")] = '\0';
+        while (*k == ' ' || *k == '\t') k++;
+        if (!*k || *k == '#' || *k == ';') continue;
+        if (line[strlen(line) - 1] == '\\') { fclose(f); return "continued line"; }
+        if (*k == '[') { snprintf(sect, sizeof sect, "%.63s", k); continue; }
+        if (!(v = strchr(k, '='))) continue;
+        for (e = v; e > k && (e[-1] == ' ' || e[-1] == '\t'); e--) ;
+        *e = '\0';
+        for (v++; *v == ' ' || *v == '\t'; v++) ;
+        const char **ok = strcmp(sect, "[Unit]") == 0 ? unit_ok
+                        : strcmp(sect, "[Service]") == 0 ? svc_ok : NULL;
+        if (!ok) continue;
+        for (i = 0; ok[i] && strcmp(ok[i], k) != 0; i++) ;
+        if (!ok[i]) { snprintf(why, sizeof why, "%s= in %s", k, sect); fclose(f); return why; }
+        if (strcmp(k, "Type") == 0) oneshot = strcmp(v, "oneshot") == 0;
+        if (strncmp(k, "ExecStart", 9) != 0) continue;
+        struct inst_cmd *list = k[9] == '\0' ? start : strcmp(k + 9, "Pre") == 0 ? pre : post;
+        int *cnt = k[9] == '\0' ? &ns : strcmp(k + 9, "Pre") == 0 ? &np : &npost;
+        if (!*v) { *cnt = 0; continue; }
+        if (*cnt >= INST_MAX_CMDS || inst_parse_exec(v, &list[*cnt], prefix, inst) != 0) {
+            snprintf(why, sizeof why, "%s=%.200s", k, v); fclose(f); return why;
+        }
+        (*cnt)++;
+    }
+    fclose(f);
+    if (!oneshot) return "not Type=oneshot";
+    if (!ns) return "no ExecStart=";
+    if (np + ns + npost > INST_MAX_CMDS) return "too many commands";
+    for (i = 0; i < np; i++) u->cmd[u->ncmd++] = pre[i];
+    for (i = 0; i < ns; i++) u->cmd[u->ncmd++] = start[i];
+    for (i = 0; i < npost; i++) u->cmd[u->ncmd++] = post[i];
+    return NULL;
+}
+
+__attribute__((unused)) static const char *inst_log_path(void) {
+    const char *e = getenv("SCHEMA_INSTANCE_LOG");
+    return (e && *e) ? e : "/var/log/schema-init/systemctl-instances.log";
+}
+
+/* the commands in order, as systemd's manager would: clean env, cwd /, stdin
+ * /dev/null, output to the log; a failure stops the rest unless '-' */
+__attribute__((unused)) static int inst_exec_all(const struct inst_unit *u, const char *unit) {
+    int i, logfd = open(inst_log_path(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
+    for (i = 0; i < u->ncmd; i++) {
+        pid_t pid = fork();
+        if (pid < 0) return 1;
+        if (pid == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) dup2(dn, 0);
+            if (logfd >= 0) { dup2(logfd, 1); dup2(logfd, 2); }
+            if (chdir("/") != 0) _exit(127);
+            umask(022);
+            clearenv();
+            setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin", 1);
+            setenv("LANG", "C.UTF-8", 1);
+            execv(u->cmd[i].argv[0], u->cmd[i].argv);
+            _exit(127);
+        }
+        int st;
+        if (waitpid(pid, &st, 0) < 0) return 1;
+        int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (logfd >= 0)
+            dprintf(logfd, "%s: %s exited %d\n", unit, u->cmd[i].argv[0],
+                    WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+        if (!ok && !u->cmd[i].ignore_fail) { if (logfd >= 0) close(logfd); return 1; }
+    }
+    if (logfd >= 0) close(logfd);
+    return 0;
+}
+
+/* start/restart of a template instance. rc as systemctl: 0 started (or
+ * queued with --no-block), 1 failed, 5 refused/not found. One run at a time
+ * per instance: a second request while it runs is that same job. */
+__attribute__((unused)) static int inst_run(const char *unit, int no_block) {
+    char prefix[128], inst[128], path[PATH_MAX], name[300], lock[PATH_MAX];
+    struct inst_unit u;
+    const char *why;
+    if (inst_split(unit, prefix, sizeof prefix, inst, sizeof inst) != 0) return -1;
+    snprintf(name, sizeof name, "%s@%s.service", prefix, inst);
+    if (inst_template(prefix, inst, path, sizeof path) != 0) {
+        shim_note(LOG_WARNING, "%s: no template unit, or one with a drop-in; not run", name, NULL);
+        return 5;
+    }
+    if ((why = inst_load(path, prefix, inst, &u))) {
+        shim_note(LOG_WARNING, "%s: not run, the template has %s", name, why);
+        return 5;
+    }
+    snprintf(lock, sizeof lock, "%s/instance-%s.lock", shim_state_dir(), name);
+    int lfd = open(lock, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd < 0) { shim_note(LOG_WARNING, "%s: cannot open its lock %s", name, lock); return 1; }
+    if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        close(lfd);
+        shim_note(LOG_NOTICE, "%s: already running%s", name, NULL);
+        return 0;
+    }
+    shim_note(LOG_NOTICE, "%s: running %s", name, u.cmd[0].argv[0]);
+    if (!no_block) { int rc = inst_exec_all(&u, name); close(lfd); return rc; }
+    pid_t pid = fork();
+    if (pid < 0) { close(lfd); return 1; }
+    if (pid == 0) {
+        /* detached, so it outlives the rpm transaction that asked for it; the
+         * lock fd goes with it */
+        setsid();
+        signal(SIGHUP, SIG_IGN);
+        if (fork() != 0) _exit(0);
+        _exit(inst_exec_all(&u, name));
+    }
+    close(lfd);
+    waitpid(pid, NULL, 0);
+    return 0;
+}
+
 __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
     shim_user = 0;
     const char *power = power_action(argc, argv);
@@ -580,9 +858,10 @@ __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
     if (power) return *power ? (run_ctl(power, power_force ? "--force" : NULL) == 0 ? 0 : 1) : 0;
     if (argc < 2) return 0;
     int j;
-    int now = 0, global = 0;
+    int now = 0, global = 0, no_block = 0;
     for (j = 1; j < argc; j++) {
         if (strcmp(argv[j], "--now") == 0) now = 1;
+        else if (strcmp(argv[j], "--no-block") == 0) no_block = 1;
         else if (strcmp(argv[j], "--user") == 0) shim_user = 1;
         else if (strcmp(argv[j], "--global") == 0) global = 1;
     }
@@ -820,15 +1099,28 @@ __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
             ctlverb = "restart";
         for (i = verb_idx + 1; i < argc; i++) {
             if (argv[i][0] == '-') continue;
+            int starts = strcmp(verb, "start") == 0 || strcmp(verb, "restart") == 0 ||
+                         strcmp(verb, "reload-or-restart") == 0;
+            if (starts && !shim_user && strchr(argv[i], '@')) {
+                int rc = inst_run(argv[i], no_block);
+                if (rc > 0) fail = rc;
+                if (rc >= 0) continue;
+            }
             /* a timer's .svc is the job itself: start/restart would fire it,
              * stop still stops it */
-            if (!unit_supported(argv[i])) continue;
+            if (!unit_supported(argv[i])) {
+                if (starts) shim_note(LOG_WARNING, "%s: not managed by schema-init, nothing started", argv[i], NULL);
+                continue;
+            }
             if ((ends_with(argv[i], ".timer") || ends_with(argv[i], ".socket")) &&
                 strcmp(verb, "stop") != 0) continue;
             char name[256];
             svc_name_for(argv[i], name, sizeof name);
             if (skip_bus && svc_is_bus(name)) continue;
-            if (!svc_exists(name)) continue;
+            if (!svc_exists(name)) {
+                if (starts) shim_note(LOG_WARNING, "%s: no .svc for it, nothing started", argv[i], NULL);
+                continue;
+            }
             if ((strcmp(verb, "try-restart") == 0 || strcmp(verb, "reload") == 0 ||
                  strcmp(verb, "reload-or-restart") == 0 || strcmp(verb, "try-reload-or-restart") == 0)
                 && !ctl_is_active(name)) continue;
