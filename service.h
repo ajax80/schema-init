@@ -93,6 +93,17 @@ static inline int ready_timer_due(long ran_s, int stable_secs, int has_bus_name,
     return ran_s >= stable_secs;
 }
 
+/* notify=1 with no READY=1 yet: dependents wait for it, not the stable timer
+ * (which started them before READY). Past the wait it promotes anyway with
+ * ready-missing and keeps running, since a READY the engine couldn't
+ * attribute (a send-and-exit helper) must not cost a healthy daemon; an
+ * explicit start_timeout_sec kills it instead, as systemd does.
+ * Pure — unit-tested in tests/test_ready_timer.c. */
+#define NOTIFY_READY_WAIT_SECS 90
+static inline int notify_wait_over(long ran_s, int start_timeout_sec) {
+    return start_timeout_sec == 0 && ran_s >= NOTIFY_READY_WAIT_SECS;
+}
+
 #define WAKE_NONE        INT64_MAX
 #define WAKE_CAL_CAP_MS  60000
 

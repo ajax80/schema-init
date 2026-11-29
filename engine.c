@@ -1944,6 +1944,13 @@ static void tick_service(service_t *svc,
                 } else if (svc->ready_path[0] && ready_path_fresh(svc)) {
                     ready = READY_PATH;
                     svc->ready_path_verified = 1;
+                } else if (svc->notify && !svc->ready_bus_name[0]) {
+                    if (!notify_paused_since &&
+                        notify_wait_over(now_mono.tv_sec - svc->spawn_time_mono.tv_sec, svc->start_timeout_sec)) {
+                        elog(stdout, "%s: no READY=1 in %d s, promoted anyway\n", svc->name, NOTIFY_READY_WAIT_SECS);
+                        service_log(svc, "ready-missing");
+                        ready = READY_TIMER;
+                    }
                 } else if (svc->pid_file[0]) {
                     if (svc->fork_state == 1) ready = READY_PIDFILE;
                 } else if (ready_timer_due(now_mono.tv_sec - svc->spawn_time_mono.tv_sec, svc->stable_secs,

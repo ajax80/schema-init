@@ -1855,8 +1855,9 @@ def _start_limits(sections, svc, stype, restarts, lines_so_far):
         # systemd's DefaultTimeoutStartSec= (a host's own system.conf value is
         # not read): a launcher that never exits, or a notify unit whose verify_*
         # limits make READY=1 its only road to ready, waits forever on the
-        # engine's unset. Other notify units without READY=1 promote on the
-        # stable timer (10 s), long before 90 s.
+        # engine's unset. Other notify units are held 90 s for READY=1 and
+        # then promoted anyway (ready-missing), never killed, unless the unit
+        # sets TimeoutStartSec=.
         lines.append("start_timeout_sec=90")
     elif stype == "oneshot":
         # systemd: no limit on a oneshot; the engine's unset kills it at 90 s

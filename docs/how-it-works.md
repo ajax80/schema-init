@@ -43,7 +43,7 @@ Three probe families:
 | **F9** | After death | Retry budget, cooldown window, memory, escalation path |
 | **F6** | After recovery fails | Last-chance: can we even attempt a restart? |
 
-FULL_TRUST promotes to FUNDAMENTAL on the first readiness signal the service has: `READY=1` over `sd_notify` (`notify=1`), its bus name appearing (`ready_bus_name=`), a path appearing (`ready_path=`), a forking daemon's launcher exiting 0 with a valid `pid_file=`, and otherwise surviving `stable_secs` (default 10).
+FULL_TRUST promotes to FUNDAMENTAL on the first readiness signal the service has: `READY=1` over `sd_notify` (`notify=1`), its bus name appearing (`ready_bus_name=`), a path appearing (`ready_path=`), a forking daemon's launcher exiting 0 with a valid `pid_file=`, and otherwise surviving `stable_secs` (default 10). A `notify=1` service with no `ready_path=` waits for `READY=1` instead of `stable_secs`: up to 90 s, then it promotes with `ready-missing` (or is killed at an explicit `start_timeout_sec`).
 
 Services marked `critical=1` never reach EXCISED — they enter DORMANT and retry at 1-hour intervals indefinitely. Non-critical services excise after 5 dormant cycles (~75 minutes). A dep marked `critical=1` that is EXCISED still blocks its dependents. A non-critical EXCISED dep is skipped — dependents proceed without it.
 

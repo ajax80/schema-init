@@ -2019,7 +2019,7 @@ check("TimeoutStartSec=infinity on a oneshot -> start_timeout_sec=0 (no limit)",
     "Type=oneshot\nTimeoutStartSec=infinity\n"))
 check("TimeoutStartSec= unset on forking -> 90 (systemd's DefaultTimeoutStartSec=)",
       "start_timeout_sec=90\n" in _sl("Type=forking\nPIDFile=/run/a.pid\n"))
-check("TimeoutStartSec= unset on notify writes nothing: the stable timer promotes it at 10 s",
+check("TimeoutStartSec= unset on notify writes nothing: the engine holds it 90 s for READY=1, then promotes",
       all("start_timeout_sec" not in _sl(b) for b in ("Type=notify\n", "Type=notify-reload\n")))
 check("TimeoutStartSec= unset on a oneshot -> 0: systemd sets no limit", "start_timeout_sec=0\n" in _sl("Type=oneshot\n"))
 check("TimeoutStartSec= unset on simple/exec/dbus writes nothing",

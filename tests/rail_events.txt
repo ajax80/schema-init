@@ -52,6 +52,7 @@ pid_file-missing
 pid_file-no-cgroup
 promote
 readiness-lost
+ready-missing
 reclaim
 reload-cmd
 reload-done
