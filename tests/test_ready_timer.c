@@ -26,9 +26,9 @@ int main(void) {
     assert(!notify_wait_over(STABLE_SECS, 0));
     assert(!notify_wait_over(NOTIFY_READY_WAIT_SECS - 1, 0));
     assert(notify_wait_over(NOTIFY_READY_WAIT_SECS, 0));
-    /* an explicit start timeout kills instead: never promoted without READY */
-    assert(!notify_wait_over(NOTIFY_READY_WAIT_SECS, 30));
-    assert(!notify_wait_over(NOTIFY_READY_WAIT_SECS * 2, 300));
+    /* an explicit start_timeout_sec (0 = infinity included): never promoted without READY */
+    assert(!notify_wait_over(NOTIFY_READY_WAIT_SECS, 1));
+    assert(!notify_wait_over(NOTIFY_READY_WAIT_SECS * 10, 1));
 
     printf("test_ready_timer: ok\n");
     return 0;

@@ -239,7 +239,7 @@ static const struct { const char *key; int kind; rail_chip_t chip; const char *w
     { "pid_file-missing",    K_QUIET, CHIP_NONE, "a cause, logged before the restart decision: the retry or 76-* after it shows it" },
     { "pid_file-no-cgroup",  K_CHIP,  CHIP_CUT, "" },
     { "promote",             K_READY, CHIP_NONE, "" },
-    { "ready-missing",       K_QUIET, CHIP_NONE, "promote follows; the console line and analyze's timer bar show it" },
+    { "ready-missing",       K_QUIET, CHIP_NONE, "promote follows; the console line and analyze's no-ready row show it" },
     { "readiness-lost",      K_QUIET, CHIP_NONE, "a cause: the retry or 76-* excise that follows shows it as the reason" },
     { "reclaim",             K_QUIET, CHIP_NONE, "pressure handling, shown on schema-board" },
     { "reload-cmd",          K_QUIET, CHIP_NONE, "reload-done or reload-fail follows" },
