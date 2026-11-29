@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <time.h>
+#include <sys/wait.h>
 
 static void test_strip_suffix(void) {
     char b[256];
@@ -607,6 +609,216 @@ static void test_passthrough(void) {
     unsetenv("SCHEMA_REAL_SYSTEMCTL");
 }
 
+
+static void write_file(const char *path, const char *body) {
+    FILE *f = fopen(path, "w"); assert(f); fputs(body, f); fclose(f);
+}
+
+static int slurp_has(const char *path, const char *needle) {
+    char buf[4096] = { 0 };
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    return strstr(buf, needle) != NULL;
+}
+
+static void test_instance_parse(void) {
+    char p[128], in[128], u[128];
+    struct inst_cmd c;
+    assert(inst_split("akmods@7.3.6-3.x86_64.service", p, sizeof p, in, sizeof in) == 0);
+    assert(strcmp(p, "akmods") == 0 && strcmp(in, "7.3.6-3.x86_64") == 0);
+    assert(inst_split("getty@tty1", p, sizeof p, in, sizeof in) == 0);
+    assert(strcmp(in, "tty1") == 0);
+    assert(inst_split("foo@.service", p, sizeof p, in, sizeof in) != 0);
+    assert(inst_split("@x.service", p, sizeof p, in, sizeof in) != 0);
+    assert(inst_split("foo@x.timer", p, sizeof p, in, sizeof in) != 0);
+    assert(inst_split("foo.service", p, sizeof p, in, sizeof in) != 0);
+    /* no suffix: a dotted instance is still a .service, another type isn't */
+    assert(inst_split("akmods@7.3.6-3.fc44.x86_64", p, sizeof p, in, sizeof in) == 0);
+    assert(strcmp(in, "7.3.6-3.fc44.x86_64") == 0);
+    assert(inst_split("foo@x.socket", p, sizeof p, in, sizeof in) != 0);
+    assert(inst_split("foo@../../x", p, sizeof p, in, sizeof in) != 0);
+    inst_unescape("dev-sda\\x2d1", u, sizeof u);
+    assert(strcmp(u, "dev/sda-1") == 0);
+
+    /* the real akmods@ line: quotes join into one word, %i is the instance */
+    assert(inst_parse_exec("/usr/bin/systemd-inhibit --mode=block --who=\"akmods\" "
+                           "--why=\"Akmods Transaction running\" /usr/sbin/akmods "
+                           "--from-kernel-posttrans --kernels %i", &c, "akmods", "7.3.6") == 0);
+    assert(c.argc == 8 && !c.ignore_fail);
+    assert(strcmp(c.argv[2], "--who=akmods") == 0);
+    assert(strcmp(c.argv[3], "--why=Akmods Transaction running") == 0);
+    assert(strcmp(c.argv[7], "7.3.6") == 0);
+    assert(inst_parse_exec("-/bin/echo %n %N %p %I %%", &c, "a", "x-y") == 0);
+    assert(c.ignore_fail && strcmp(c.argv[1], "a@x-y.service") == 0);
+    assert(strcmp(c.argv[2], "a@x-y") == 0 && strcmp(c.argv[3], "a") == 0);
+    assert(strcmp(c.argv[4], "x/y") == 0 && strcmp(c.argv[5], "%") == 0);
+    assert(inst_parse_exec("/bin/echo 'a b' c\\ d", &c, "a", "i") == 0);
+    assert(c.argc == 3 && strcmp(c.argv[1], "a b") == 0 && strcmp(c.argv[2], "c d") == 0);
+    /* what the runner can't do as systemd would is refused, never approximated */
+    assert(inst_parse_exec("+/bin/true", &c, "a", "i") != 0);
+    assert(inst_parse_exec("@/bin/true x", &c, "a", "i") != 0);
+    assert(inst_parse_exec("!/bin/true", &c, "a", "i") != 0);
+    assert(inst_parse_exec("/bin/echo $HOME", &c, "a", "i") != 0);
+    assert(inst_parse_exec("/bin/echo $$x", &c, "a", "i") == 0 && strcmp(c.argv[1], "$x") == 0);
+    assert(inst_parse_exec("/bin/echo %H", &c, "a", "i") != 0);
+    assert(inst_parse_exec("true", &c, "a", "i") != 0);
+    assert(inst_parse_exec("/bin/echo \"open", &c, "a", "i") != 0);
+    assert(inst_parse_exec("/bin/echo a\\x20b", &c, "a", "i") != 0);
+    assert(inst_parse_exec("/bin/echo a\\", &c, "a", "i") != 0);
+}
+
+static void test_instance_run(void) {
+    char root[300], dir[400], unit[500], mark[400], log[400], tmpl[1200];
+    setup_sandbox();
+    make_ctl_stub("none");
+    snprintf(root, sizeof root, "%s/root", sandbox);
+    snprintf(dir, sizeof dir, "%s/usr/lib/systemd/system", root);
+    char cmd[600];
+    snprintf(cmd, sizeof cmd, "mkdir -p %s %s/etc/systemd/system", dir, root);
+    assert(system(cmd) == 0);
+    setenv("SCHEMA_UNIT_ROOT", root, 1);
+    snprintf(log, sizeof log, "%s/inst.log", sandbox);
+    setenv("SCHEMA_INSTANCE_LOG", log, 1);
+    char rdir[400];
+    snprintf(rdir, sizeof rdir, "%s/run-inst", sandbox);
+    setenv("SCHEMA_INSTANCE_RUN_DIR", rdir, 1);
+    snprintf(mark, sizeof mark, "%s/mark", sandbox);
+
+    snprintf(unit, sizeof unit, "%s/job@.service", dir);
+    snprintf(tmpl, sizeof tmpl,
+        "[Unit]\nDescription=job\nWants=x.target\nAfter=x.target\n\n"
+        "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+        "ExecStartPre=/bin/sh -c \"echo pre >> %s\"\n"
+        "ExecStart=/bin/sh -c \"echo start %%i $${HOME:-nohome} >> %s\"\n"
+        "ExecStart=/usr/bin/env\n"
+        "ExecStart=-/bin/false\n"
+        "ExecStartPost=/bin/sh -c \"echo post >> %s\"\n"
+        "\n[Install]\nWantedBy=multi-user.target\n", mark, mark, mark);
+    write_file(unit, tmpl);
+
+    /* blocking: every command, in order, with %i and a clean environment */
+    assert(run("start", "job@7.3.6.service") == 0);
+    assert(slurp_has(mark, "pre\nstart 7.3.6 nohome\npost\n"));
+    assert(slurp_has(log, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n"));
+    assert(!slurp_has(log, "SCHEMA_STATE_DIR="));
+    assert(slurp_has(log, "job@7.3.6.service: /bin/false exited 1"));
+
+    /* --no-block returns at once and the job still runs, detached */
+    unlink(mark);
+    assert(run3("restart", "--no-block", "job@k2") == 0);
+    int tries;
+    for (tries = 0; tries < 100 && !slurp_has(mark, "post"); tries++) usleep(20000);
+    assert(slurp_has(mark, "start k2"));
+
+    /* a failing command without '-' fails the job and stops the rest */
+    write_file(unit, "[Service]\nType=oneshot\nExecStart=/bin/false\nExecStartPost=/bin/sh -c 'echo no > /dev/null'\n");
+    assert(run("start", "job@x") == 1);
+
+    /* refused: exit 0 like any unmanaged unit (a failing %pre aborts the
+     * package), and nothing runs */
+    char body[600];
+    const char *refused[] = {
+        "[Service]\nExecStart=/bin/sh -c 'echo ran > %s'\n",
+        "[Service]\nType=oneshot\nUser=nobody\nExecStart=/bin/sh -c 'echo ran > %s'\n",
+        "[Unit]\nConditionPathExists=/x\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ran > %s'\n",
+        "[Service]\nType=oneshot\nTimeoutStartSec=5\nExecStart=/bin/sh -c 'echo ran > %s'\n",
+        NULL };
+    int r;
+    for (r = 0; refused[r]; r++) {
+        unlink(mark);
+        snprintf(body, sizeof body, refused[r], mark);
+        write_file(unit, body);
+        assert(run("start", "job@x") == 0);
+        assert(!slurp_has(mark, "ran"));
+    }
+    /* a header with trailing blanks is still its section */
+    unlink(mark);
+    snprintf(body, sizeof body, "[Unit]  \nConditionPathExists=/x\n[Service] \nType=oneshot\nExecStart=/bin/sh -c 'echo ran > %s'\n", mark);
+    write_file(unit, body);
+    assert(run("start", "job@x") == 0);
+    assert(!slurp_has(mark, "ran"));
+    snprintf(body, sizeof body, "[Service] \nType=oneshot\nExecStart=/bin/sh -c 'echo ran > %s'\n", mark);
+    write_file(unit, body);
+    assert(run("start", "job@x") == 0);
+    assert(slurp_has(mark, "ran"));
+    unlink(mark);
+    snprintf(cmd, sizeof cmd, "mkdir -p %s/etc/systemd/system/job@.service.d", root);
+    assert(system(cmd) == 0);
+    assert(run("start", "job@x") == 0);
+    assert(!slurp_has(mark, "ran"));
+    assert(run("start", "nope@x") == 0);
+
+    /* a running instance is the job a second start asks for */
+    snprintf(cmd, sizeof cmd, "rm -r %s/etc/systemd/system/job@.service.d", root);
+    assert(system(cmd) == 0);
+    char lock[400];
+    snprintf(lock, sizeof lock, "%s/job@x.service.lock", rdir);
+    int lfd = open(lock, O_WRONLY | O_CREAT, 0600);
+    assert(lfd >= 0 && flock(lfd, LOCK_EX) == 0);
+    unlink(mark);
+    snprintf(tmpl, sizeof tmpl, "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo ran > %s'\n", mark);
+    write_file(unit, tmpl);
+    assert(run3("start", "--no-block", "job@x") == 0);
+    usleep(200000);
+    assert(!slurp_has(mark, "ran"));
+    close(lfd);
+    assert(run("start", "job@x") == 0);
+    assert(slurp_has(mark, "ran"));
+
+    /* a blocking start while the job runs waits for it and takes its result */
+    write_file(unit, "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'sleep 1; exit 3'\n");
+    pid_t bg = fork();
+    assert(bg >= 0);
+    if (bg == 0) _exit(run("start", "job@w"));
+    usleep(300000);
+    assert(run("start", "job@w") == 1);
+    int bst;
+    assert(waitpid(bg, &bst, 0) == bg && WEXITSTATUS(bst) == 1);
+
+    /* RemainAfterExit=yes: active after success, so start doesn't run it
+     * again; restart does; stop makes start run it again */
+    unlink(mark);
+    snprintf(body, sizeof body, "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sh -c 'echo ran >> %s'\n", mark);
+    write_file(unit, body);
+    assert(run("start", "job@r") == 0);
+    assert(run("start", "job@r") == 0);
+    assert(slurp_has(mark, "ran\n") && !slurp_has(mark, "ran\nran"));
+    assert(run("restart", "job@r") == 0);
+    assert(slurp_has(mark, "ran\nran\n") && !slurp_has(mark, "ran\nran\nran"));
+    assert(run("stop", "job@r") == 0);
+    assert(run("start", "job@r") == 0);
+    assert(slurp_has(mark, "ran\nran\nran\n"));
+
+    /* --no-block: the caller's stdout is not held open by the detached job */
+    write_file(unit, "[Service]\nType=oneshot\nExecStart=/bin/sleep 3\n");
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    pid_t nb = fork();
+    assert(nb >= 0);
+    if (nb == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1); dup2(pfd[1], 2); close(pfd[1]);
+        _exit(run3("restart", "--no-block", "job@nb"));
+    }
+    close(pfd[1]);
+    char drain[256];
+    time_t t0 = time(NULL);
+    while (read(pfd[0], drain, sizeof drain) > 0) ;
+    assert(time(NULL) - t0 < 2);
+    close(pfd[0]);
+    assert(waitpid(nb, &bst, 0) == nb && WEXITSTATUS(bst) == 0);
+
+    /* stop / try-restart of an instance stay no-ops; --user is untouched */
+    assert(run("stop", "job@x") == 0);
+    assert(run("try-restart", "job@x") == 0);
+    unsetenv("SCHEMA_UNIT_ROOT");
+    unsetenv("SCHEMA_INSTANCE_LOG");
+    unsetenv("SCHEMA_INSTANCE_RUN_DIR");
+}
+
 int main(void) {
     test_strip_suffix();
     test_supported();
@@ -628,5 +840,8 @@ int main(void) {
     printf("passthrough systemctl-shim tests passed\n");
     test_user();
     printf("user systemctl-shim tests passed\n");
+    test_instance_parse();
+    test_instance_run();
+    printf("instance systemctl-shim tests passed\n");
     return 0;
 }
