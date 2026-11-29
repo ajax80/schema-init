@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.36
+Version:        0.4.37
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -580,6 +580,31 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Sun Nov 29 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.37-1
+- PID 1 loads up to 512 services (was 128; every Fedora 44 unit is 211).
+  The service tables are allocated, not static, and locked as they are
+  used (MCL_ONFAULT), so a small box uses less memory than before: 2.6 MB
+  RSS with 12 services, was 8.2 MB. The shm export moves to layout 4; a
+  schema-board started before the upgrade may show garbage rows until it
+  is restarted (#609)
+- New bounding_caps= key (list, ~list or empty): the capability bounding
+  set. schema-import maps CapabilityBoundingSet= onto it; 92 of 92 corpus
+  units that use it are now enforced (#610)
+- schema-import maps OOMScoreAdjust= to oom_score_adj=, TimeoutStartSec=
+  to start_timeout_sec= (notify/oneshot, and dbus/forking where longer
+  than their healthy promotion) and StartLimitBurst= to max_restarts=
+  (the window is not kept, and that is warned) (#611)
+- schema-import no longer drops any directive silently: every one in the
+  Fedora, Debian, Ubuntu and Arch corpus is mapped, warned or known inert.
+  PermissionsStartOnly=yes runs ExecStartPre= as root (#612)
+- New engine keys stdout=/stderr= (log, null, file:, append:, truncate:;
+  stderr also inherit), keyring_mode= (private, shared) and
+  ignore_sigpipe=, mapped from StandardOutput=, StandardError=,
+  KeyringMode= and IgnoreSIGPIPE=. Written only when not the default (#613)
+- schema-ctl verify writes /run/schema-init/verify-status, and the new
+  schema-doctor-verify watch turns a FAIL into a schema-doctor popup
+  (unaccepted changes show amber, no popup). The desktop Restart is not
+  gated: it stays instant (#614)
 * Thu Nov 26 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.36-1
 - 0.4.35 was tagged but not released: its new dir_owner= key was written
   empty for every service, so schema-ctl verify saw a change on all of them
