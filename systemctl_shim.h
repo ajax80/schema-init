@@ -586,7 +586,7 @@ __attribute__((unused)) static const char *power_action(int argc, char **argv) {
 #define INST_MAX_ARGS 32
 
 struct inst_cmd { int ignore_fail; int argc; char *argv[INST_MAX_ARGS + 1]; };
-struct inst_unit { int ncmd; struct inst_cmd cmd[INST_MAX_CMDS]; };
+struct inst_unit { int ncmd, remain; struct inst_cmd cmd[INST_MAX_CMDS]; };
 
 __attribute__((unused)) static void shim_note(int prio, const char *fmt, const char *a, const char *b) {
     fprintf(stderr, "systemctl: ");
@@ -607,7 +607,15 @@ __attribute__((unused)) static int inst_split(const char *unit, char *prefix, si
     if (len >= sizeof base) return -1;
     memcpy(base, unit, len + 1);
     if (ends_with(base, ".service")) base[len - 8] = '\0';
-    else if (strchr(base, '.')) return -1;
+    else {
+        /* systemd adds .service unless the name ends in another unit type;
+         * an instance like a kernel version has dots of its own */
+        static const char *types[] = { ".socket", ".timer", ".path", ".target", ".mount",
+            ".automount", ".swap", ".slice", ".scope", ".device", NULL };
+        int t;
+        for (t = 0; types[t]; t++) if (ends_with(base, types[t])) return -1;
+    }
+    if (strchr(base, '/')) return -1;
     at = strchr(base, '@');
     if (!at || at == base || !at[1] || strchr(at + 1, '@')) return -1;
     if ((size_t)(at - base) >= pn || strlen(at + 1) >= in) return -1;
@@ -703,10 +711,11 @@ __attribute__((unused)) static int inst_parse_exec(const char *v, struct inst_cm
                 char ch = *v;
                 if (ch == '$') { if (v[1] != '$') return -1; v++; }
                 if (ch == '\\') {
-                    if (!v[1]) return -1;
                     ch = *++v;
                     if (ch == 'n') ch = '\n';
                     else if (ch == 't') ch = '\t';
+                    /* \xNN, octal, \; ... : refused rather than half-decoded */
+                    else if (ch != '\\' && ch != '"' && ch != '\'' && ch != ' ') return -1;
                 }
                 if (k + 1 >= sizeof word) return -1;
                 word[k++] = ch;
@@ -730,7 +739,7 @@ __attribute__((unused)) static const char *inst_load(const char *path, const cha
     static const char *unit_ok[] = { "Description", "Documentation", "After", "Before",
                                      "Wants", NULL };
     static const char *svc_ok[] = { "Type", "RemainAfterExit", "ExecStartPre", "ExecStart",
-                                    "ExecStartPost", "TimeoutSec", "TimeoutStartSec", NULL };
+                                    "ExecStartPost", NULL };
     struct inst_cmd pre[INST_MAX_CMDS], start[INST_MAX_CMDS], post[INST_MAX_CMDS];
     int np = 0, ns = 0, npost = 0, oneshot = 0, i;
     char line[2048], sect[64] = "";
@@ -743,7 +752,12 @@ __attribute__((unused)) static const char *inst_load(const char *path, const cha
         while (*k == ' ' || *k == '\t') k++;
         if (!*k || *k == '#' || *k == ';') continue;
         if (line[strlen(line) - 1] == '\\') { fclose(f); return "continued line"; }
-        if (*k == '[') { snprintf(sect, sizeof sect, "%.63s", k); continue; }
+        if (*k == '[') {
+            char *close = strchr(k, ']');
+            if (close) close[1] = '\0';
+            snprintf(sect, sizeof sect, "%.63s", k);
+            continue;
+        }
         if (!(v = strchr(k, '='))) continue;
         for (e = v; e > k && (e[-1] == ' ' || e[-1] == '\t'); e--) ;
         *e = '\0';
@@ -754,6 +768,8 @@ __attribute__((unused)) static const char *inst_load(const char *path, const cha
         for (i = 0; ok[i] && strcmp(ok[i], k) != 0; i++) ;
         if (!ok[i]) { snprintf(why, sizeof why, "%s= in %s", k, sect); fclose(f); return why; }
         if (strcmp(k, "Type") == 0) oneshot = strcmp(v, "oneshot") == 0;
+        if (strcmp(k, "RemainAfterExit") == 0)
+            u->remain = !strcmp(v, "yes") || !strcmp(v, "true") || !strcmp(v, "1") || !strcmp(v, "on");
         if (strncmp(k, "ExecStart", 9) != 0) continue;
         struct inst_cmd *list = k[9] == '\0' ? start : strcmp(k + 9, "Pre") == 0 ? pre : post;
         int *cnt = k[9] == '\0' ? &ns : strcmp(k + 9, "Pre") == 0 ? &np : &npost;
@@ -809,46 +825,98 @@ __attribute__((unused)) static int inst_exec_all(const struct inst_unit *u, cons
     return 0;
 }
 
-/* start/restart of a template instance. rc as systemctl: 0 started (or
- * queued with --no-block), 1 failed, 5 refused/not found. One run at a time
- * per instance: a second request while it runs is that same job. */
-__attribute__((unused)) static int inst_run(const char *unit, int no_block) {
-    char prefix[128], inst[128], path[PATH_MAX], name[300], lock[PATH_MAX];
+/* /run: an instance's lock, last result and RemainAfterExit "active" mark
+ * last until reboot, as systemd's job and unit state do */
+__attribute__((unused)) static const char *inst_run_dir(void) {
+    const char *e = getenv("SCHEMA_INSTANCE_RUN_DIR");
+    if (e && *e) return e;
+    mkdir("/run/schema-init", 0755);
+    return "/run/schema-init/instances";
+}
+
+/* the job, with the lock held: its result for anyone waiting on it */
+__attribute__((unused)) static int inst_job(const struct inst_unit *u, const char *name,
+                                            const char *base) {
+    char p[PATH_MAX];
+    int rc = inst_exec_all(u, name);
+    snprintf(p, sizeof p, "%s.rc", base);
+    FILE *f = fopen(p, "w");
+    if (f) { fprintf(f, "%d\n", rc); fclose(f); }
+    snprintf(p, sizeof p, "%s.active", base);
+    if (rc == 0 && u->remain) { int fd = open(p, O_WRONLY | O_CREAT, 0644); if (fd >= 0) close(fd); }
+    return rc;
+}
+
+/* start/restart of a template instance. -1 = not an instance (caller goes
+ * on); else systemctl's rc. A unit the runner refuses exits 0 with the
+ * reason, as any other unmanaged unit does: a %pre that fails aborts the
+ * package. A start while the job runs is that job: --no-block returns at
+ * once, a blocking start waits for its result. */
+__attribute__((unused)) static int inst_run(const char *unit, int no_block, int restart) {
+    char prefix[128], inst[128], path[PATH_MAX], name[300], base[PATH_MAX], p[PATH_MAX];
     struct inst_unit u;
-    const char *why;
+    const char *why, *dir;
     if (inst_split(unit, prefix, sizeof prefix, inst, sizeof inst) != 0) return -1;
     snprintf(name, sizeof name, "%s@%s.service", prefix, inst);
     if (inst_template(prefix, inst, path, sizeof path) != 0) {
         shim_note(LOG_WARNING, "%s: no template unit, or one with a drop-in; not run", name, NULL);
-        return 5;
+        return 0;
     }
     if ((why = inst_load(path, prefix, inst, &u))) {
         shim_note(LOG_WARNING, "%s: not run, the template has %s", name, why);
-        return 5;
-    }
-    snprintf(lock, sizeof lock, "%s/instance-%s.lock", shim_state_dir(), name);
-    int lfd = open(lock, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
-    if (lfd < 0) { shim_note(LOG_WARNING, "%s: cannot open its lock %s", name, lock); return 1; }
-    if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
-        close(lfd);
-        shim_note(LOG_NOTICE, "%s: already running%s", name, NULL);
         return 0;
     }
+    dir = inst_run_dir();
+    mkdir(dir, 0755);
+    snprintf(base, sizeof base, "%s/%s", dir, name);
+    snprintf(p, sizeof p, "%s.active", base);
+    if (!restart && access(p, F_OK) == 0) return 0;
+    snprintf(p, sizeof p, "%s.lock", base);
+    int lfd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd < 0) { shim_note(LOG_WARNING, "%s: cannot open its lock %s", name, p); return 1; }
+    if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        int rc = 0;
+        shim_note(LOG_NOTICE, "%s: already running%s", name, no_block ? "" : ", waiting for it");
+        if (!no_block) {
+            FILE *f;
+            if (flock(lfd, LOCK_EX) != 0) rc = 1;
+            snprintf(p, sizeof p, "%s.rc", base);
+            if (!rc && (f = fopen(p, "r"))) { if (fscanf(f, "%d", &rc) != 1) rc = 1; fclose(f); }
+        }
+        close(lfd);
+        return rc;
+    }
+    snprintf(p, sizeof p, "%s.active", base);
+    unlink(p);
     shim_note(LOG_NOTICE, "%s: running %s", name, u.cmd[0].argv[0]);
-    if (!no_block) { int rc = inst_exec_all(&u, name); close(lfd); return rc; }
+    if (!no_block) { int rc = inst_job(&u, name, base); close(lfd); return rc; }
     pid_t pid = fork();
     if (pid < 0) { close(lfd); return 1; }
     if (pid == 0) {
         /* detached, so it outlives the rpm transaction that asked for it; the
-         * lock fd goes with it */
+         * lock fd goes with it. Our caller's stdio must not stay open in it,
+         * or a caller reading our output through a pipe waits for the job. */
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
         setsid();
         signal(SIGHUP, SIG_IGN);
-        if (fork() != 0) _exit(0);
-        _exit(inst_exec_all(&u, name));
+        pid_t g = fork();
+        if (g < 0) { shim_note(LOG_WARNING, "%s: fork failed, not run%s", name, NULL); _exit(1); }
+        if (g > 0) _exit(0);
+        _exit(inst_job(&u, name, base));
     }
     close(lfd);
-    waitpid(pid, NULL, 0);
+    int st;
+    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 1;
     return 0;
+}
+
+/* stop: the instance isn't active any more, so the next start runs it */
+__attribute__((unused)) static void inst_stop(const char *unit) {
+    char prefix[128], inst[128], p[PATH_MAX];
+    if (inst_split(unit, prefix, sizeof prefix, inst, sizeof inst) != 0) return;
+    snprintf(p, sizeof p, "%s/%s@%s.service.active", inst_run_dir(), prefix, inst);
+    unlink(p);
 }
 
 __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
@@ -1101,8 +1169,9 @@ __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
             if (argv[i][0] == '-') continue;
             int starts = strcmp(verb, "start") == 0 || strcmp(verb, "restart") == 0 ||
                          strcmp(verb, "reload-or-restart") == 0;
+            if (!shim_user && strchr(argv[i], '@') && strcmp(verb, "stop") == 0) inst_stop(argv[i]);
             if (starts && !shim_user && strchr(argv[i], '@')) {
-                int rc = inst_run(argv[i], no_block);
+                int rc = inst_run(argv[i], no_block, strcmp(verb, "start") != 0);
                 if (rc > 0) fail = rc;
                 if (rc >= 0) continue;
             }
