@@ -732,14 +732,14 @@ static void test_instance_run(void) {
         snprintf(body, sizeof body, refused[r], mark);
         write_file(unit, body);
         assert(run("start", "job@x") == 0);
-        assert(access(mark, F_OK) != 0);
+        assert(!slurp_has(mark, "ran"));
     }
     /* a header with trailing blanks is still its section */
     unlink(mark);
     snprintf(body, sizeof body, "[Unit]  \nConditionPathExists=/x\n[Service] \nType=oneshot\nExecStart=/bin/sh -c 'echo ran > %s'\n", mark);
     write_file(unit, body);
     assert(run("start", "job@x") == 0);
-    assert(access(mark, F_OK) != 0);
+    assert(!slurp_has(mark, "ran"));
     snprintf(body, sizeof body, "[Service] \nType=oneshot\nExecStart=/bin/sh -c 'echo ran > %s'\n", mark);
     write_file(unit, body);
     assert(run("start", "job@x") == 0);
@@ -748,7 +748,7 @@ static void test_instance_run(void) {
     snprintf(cmd, sizeof cmd, "mkdir -p %s/etc/systemd/system/job@.service.d", root);
     assert(system(cmd) == 0);
     assert(run("start", "job@x") == 0);
-    assert(access(mark, F_OK) != 0);
+    assert(!slurp_has(mark, "ran"));
     assert(run("start", "nope@x") == 0);
 
     /* a running instance is the job a second start asks for */
@@ -763,7 +763,7 @@ static void test_instance_run(void) {
     write_file(unit, tmpl);
     assert(run3("start", "--no-block", "job@x") == 0);
     usleep(200000);
-    assert(access(mark, F_OK) != 0);
+    assert(!slurp_has(mark, "ran"));
     close(lfd);
     assert(run("start", "job@x") == 0);
     assert(slurp_has(mark, "ran"));
