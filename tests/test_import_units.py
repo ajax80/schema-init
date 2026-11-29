@@ -394,6 +394,8 @@ def pod(args, tail=""):
         "[X-Container]\nImage=img\n[Service]\nType=notify\nExecStart=/usr/bin/podman run --name x %s -d img%s\n"
         "[Install]\nWantedBy=x\n" % (args, tail)))
 check("verify_keys_forms: --memory=64m", "verify_memory_max=67108864\n" in pod("--memory=64m"))
+check("notify with verify_* limits and no TimeoutStartSec= -> start_timeout_sec=90: READY=1 is its only road to ready",
+      "start_timeout_sec=90\n" in pod("--memory=64m") and "start_timeout_sec" not in pod(""))
 check("verify_keys_forms: -m 1g", "verify_memory_max=1073741824\n" in pod("-m 1g"))
 check("verify_keys_forms: --memory 512k", "verify_memory_max=524288\n" in pod("--memory 512k"))
 check("verify_keys_forms: --cpus=1.5", "verify_cpu_max=150000 100000\n" in pod("--cpus=1.5"))

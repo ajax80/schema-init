@@ -1850,10 +1850,13 @@ def _start_limits(sections, svc, stype, restarts, lines_so_far):
             else:
                 warns.append("%s=%s not enforced on Type=dbus: up to 90 s to promote" % (tkey, tval))
         # simple/exec: systemd's start is done at fork/exec, the timeout never runs
-    elif stype == "forking":
-        # systemd's DefaultTimeoutStartSec=: a launcher that never exits waits
-        # forever on the engine's unset. Not on notify: with no READY=1 the
-        # engine promotes it on the stable timer (10 s), long before 90 s.
+    elif stype == "forking" or (stype in ("notify", "notify-reload")
+                                and any(l.startswith("verify_") for l in lines_so_far)):
+        # systemd's DefaultTimeoutStartSec= (a host's own system.conf value is
+        # not read): a launcher that never exits, or a notify unit whose verify_*
+        # limits make READY=1 its only road to ready, waits forever on the
+        # engine's unset. Other notify units without READY=1 promote on the
+        # stable timer (10 s), long before 90 s.
         lines.append("start_timeout_sec=90")
     elif stype == "oneshot":
         # systemd: no limit on a oneshot; the engine's unset kills it at 90 s
