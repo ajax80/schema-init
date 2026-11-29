@@ -93,6 +93,18 @@ static inline int ready_timer_due(long ran_s, int stable_secs, int has_bus_name,
     return ran_s >= stable_secs;
 }
 
+/* notify=1 with no READY=1 yet: dependents wait for it, not the stable timer
+ * (which started them before READY). Past the wait it promotes anyway with
+ * ready-missing and keeps running, since a READY the engine couldn't
+ * attribute (a send-and-exit helper) must not cost a healthy daemon; an
+ * explicit start_timeout_sec kills it at that limit instead, and an explicit
+ * 0 (TimeoutStartSec=infinity) waits for READY=1 for good, as systemd does.
+ * Pure — unit-tested in tests/test_ready_timer.c. */
+#define NOTIFY_READY_WAIT_SECS 90
+static inline int notify_wait_over(long ran_s, int start_timeout_set) {
+    return !start_timeout_set && ran_s >= NOTIFY_READY_WAIT_SECS;
+}
+
 #define WAKE_NONE        INT64_MAX
 #define WAKE_CAL_CAP_MS  60000
 
@@ -129,6 +141,7 @@ static inline int wake_timeout(int64_t best, int tick, int tick_ms) {
 #define READY_PIDFILE   6
 #define READY_SOCKET    7
 #define READY_CONDITION 8
+#define READY_MISSING   9   /* notify=1 promoted with no READY=1 after the wait */
 
 #define SVC_ONESHOT     (1 << 0)  /* 88 on clean exit, don't restart      */
 #define SVC_NEEDS_ROOT  (1 << 1)  /* F8_PERM_AUTH requires uid 0          */
@@ -341,7 +354,7 @@ typedef struct {
     char             out_path[2][128]; /* the file of SVC_OUT_FILE/APPEND/TRUNCATE */
     uint8_t          sigpipe_dfl;      /* ignore_sigpipe=0: SIGPIPE back to SIG_DFL before exec */
     uint8_t          keyring_mode;     /* keyring_mode=: SVC_KEYRING_* */
-    int              notify;           /* notify=1: gets NOTIFY_SOCKET; READY=1 promotes (fallback: stable_secs) */
+    int              notify;           /* notify=1: gets NOTIFY_SOCKET; READY=1 promotes (fallback: ready_path, else the 90 s wait) */
     int              fdstore_max;      /* fdstore=N: PID 1 keeps up to N fds the daemon sends (FDSTORE=1) */
     int              notify_ready;     /* READY=1 received since the last spawn */
     char             ready_bus_name[256]; /* promote once this system-bus name has an owner in our cgroup */
@@ -416,6 +429,7 @@ typedef struct {
     uint64_t         prevent_sigs;
     uint8_t          wd_fired;         /* watchdog SIGABRT sent this run: its death is a watchdog death */
     uint8_t          slow_logged;      /* start-slow logged this run */
+    uint8_t          start_timeout_set;/* start_timeout_sec= given (0 included): notify never promotes without READY=1 */
     uint8_t          kill_mode;        /* kill_mode= (KILL_MODE_*); DEFAULT keeps the pre-4.3 behaviour */
     int              kill_signal;      /* kill_signal=, 0 = SIGTERM */
     int              final_kill_signal;/* final_kill_signal=, 0 = SIGKILL */

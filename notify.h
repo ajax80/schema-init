@@ -117,8 +117,8 @@ static inline int notify_cgroup_text_matches(const char *text, const char *cg_pa
 
 /* Read /proc/<pid>/cgroup into TEXT. Returns 1 on success. A sender that has
  * already exited cannot be attributed (its pid may be reused), so a
- * send-and-exit helper like `systemd-notify --no-block` falls back to
- * stable_secs; plain `systemd-notify --ready` waits and is attributed. */
+ * send-and-exit helper like `systemd-notify --no-block` is held the 90 s
+ * READY wait (NOTIFY_READY_WAIT_SECS); plain `systemd-notify --ready` waits and is attributed. */
 static inline int notify_read_cgroup(pid_t pid, char *text, size_t sz) {
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/cgroup", (int)pid);

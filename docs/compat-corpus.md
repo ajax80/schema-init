@@ -250,7 +250,7 @@ engine skips the drop.
 | directive | maps to | warned |
 |---|---|---|
 | `OOMScoreAdjust=` | `oom_score_adj=` | out of -1000..1000; in user mode, below schema-user's own score (the kernel refuses an unprivileged lower one) |
-| `TimeoutStartSec=` / `TimeoutSec=` | `start_timeout_sec=` on notify, oneshot and forking (until READY=1, the exit, or the pid file's adoption, as systemd), and on dbus past its worst healthy promotion (90 s); `infinity` is `0`. A start timeout now follows an explicit `restart=` (the engine used to excise), as systemd's `Restart=` does. Unset, systemd's defaults are written: oneshot `0` (the engine's own unset is 90 s), forking `90`, and notify `90` when `verify_*` limits make READY=1 its only road to ready (a host's changed `DefaultTimeoutStartSec=` is not read) | Unset on other notify units writes nothing: without READY=1 the engine promotes on its 10 s stable timer, so a 90 s window never runs. Also dbus under 90 s, since the timer would kill a healthy service. Simple/exec say nothing: systemd's start ends at fork, so the timeout never runs there either. No `Type=` with `BusName=` is dbus, as in systemd |
+| `TimeoutStartSec=` / `TimeoutSec=` | `start_timeout_sec=` on notify, oneshot and forking (until READY=1, the exit, or the pid file's adoption, as systemd), and on dbus past its worst healthy promotion (90 s); `infinity` is `0`. A start timeout now follows an explicit `restart=` (the engine used to excise), as systemd's `Restart=` does. Unset, systemd's defaults are written: oneshot `0` (the engine's own unset is 90 s), forking `90`, and notify `90` when `verify_*` limits make READY=1 its only road to ready (a host's changed `DefaultTimeoutStartSec=` is not read) | Unset on other notify units writes nothing: the engine holds them 90 s for READY=1, then promotes with `ready-missing` instead of killing (systemd fails them). Also dbus under 90 s, since the timer would kill a healthy service. Simple/exec say nothing: systemd's start ends at fork, so the timeout never runs there either. No `Type=` with `BusName=` is dbus, as in systemd |
 | `StartLimitBurst=` / `StartLimitIntervalSec=` | `max_restarts=` burst−1 (systemd counts the first start), only with `Restart=` on; `infinity` is a window that never closes, the strictest | always: the window isn't kept (the count resets after a 5-minute run). Interval or burst 0 (or past 10000), systemd's "no limit", keeps the engine's 5 restarts then a 300 s pause. Nothing is written when `RestartSec=` spaces the starts past the window (systemd never hits the limit). `StartLimitAction=` other than `none` |
 
 Run 5: 559/559 probed, 0 NOT-ENFORCED unwarned. `OOMScoreAdjust=` is in
@@ -312,5 +312,6 @@ session keyring serial.
    forking (Quadlet pods included: a slow infra-image pull now times out at 90 s,
    as under systemd, where the rootless-podman design let it stay starting).
    Notify gets `90` only with `verify_*` limits, where READY=1 is the only road to
-   ready; otherwise the engine promotes on the 10 s stable timer without READY=1,
-   so neither systemd's window nor an explicit one past 10 s can fire.
+   ready. Other notify units (2026-11-29, #619): dependents wait up to 90 s for
+   READY=1 instead of the 10 s stable timer; then the service promotes with
+   `ready-missing` and keeps running. An explicit `TimeoutStartSec=` kills, as systemd.

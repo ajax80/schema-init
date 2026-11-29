@@ -1944,6 +1944,10 @@ static void tick_service(service_t *svc,
                 } else if (svc->ready_path[0] && ready_path_fresh(svc)) {
                     ready = READY_PATH;
                     svc->ready_path_verified = 1;
+                } else if (svc->notify && !svc->ready_bus_name[0] && !svc->ready_path[0]) {
+                    if (!notify_paused_since &&
+                        notify_wait_over(now_mono.tv_sec - svc->spawn_time_mono.tv_sec, svc->start_timeout_set))
+                        ready = READY_MISSING;
                 } else if (svc->pid_file[0]) {
                     if (svc->fork_state == 1) ready = READY_PIDFILE;
                 } else if (ready_timer_due(now_mono.tv_sec - svc->spawn_time_mono.tv_sec, svc->stable_secs,
@@ -1958,6 +1962,11 @@ static void tick_service(service_t *svc,
                     if (svc->inst.state != prev) {
                         clock_gettime(CLOCK_MONOTONIC, &svc->stable_time);
                         mark_boot_ready(svc, ready);
+                        /* here, not where ready is set: a held promotion retries every tick */
+                        if (ready == READY_MISSING) {
+                            elog(stdout, "%s: no READY=1 in %d s, promoted anyway\n", svc->name, NOTIFY_READY_WAIT_SECS);
+                            service_log(svc, "ready-missing");
+                        }
                         service_log(svc, "promote");
                     }
                 }
@@ -2222,6 +2231,7 @@ static const char *an_how(const service_t *s) {
         case READY_BUS:    return "bus-name";
         case READY_PATH:   return "ready_path";
         case READY_TIMER:  return "timer";
+        case READY_MISSING: return "no-ready";
         case READY_EXIT:   return "exit";
         case READY_PIDFILE: return "pid_file";
         case READY_SOCKET: return "socket";
@@ -2378,7 +2388,7 @@ static void ctl_analyze(int fd, const char *arg) {
         changed = 0;
         for (i = 0; i < n; i++) {
             const service_t *s = &services[idx[i]];
-            if (counted[idx[i]] && s->boot_how == READY_TIMER && ts_set(s->boot_ready)
+            if (counted[idx[i]] && (s->boot_how == READY_TIMER || s->boot_how == READY_MISSING) && ts_set(s->boot_ready)
                 && !an_gates_counted(idx[i], counted)) {
                 counted[idx[i]] = 0;
                 changed = 1;
@@ -2419,7 +2429,7 @@ static void ctl_analyze(int fd, const char *arg) {
         double sp = an_spawn(s), rd = an_ready(s);
         int a = (int)(sp / scale * ANALYZE_BAR), b = (int)(rd / scale * ANALYZE_BAR + 0.999);
         char bar[ANALYZE_BAR * 3 + 1], *p = bar;
-        const char *fill = s->boot_how == READY_TIMER && ts_set(s->boot_ready) ? "░" : "█";
+        const char *fill = (s->boot_how == READY_TIMER || s->boot_how == READY_MISSING) && ts_set(s->boot_ready) ? "░" : "█";
         int c;
         if (b <= a) b = a + 1;
         if (b > ANALYZE_BAR) b = ANALYZE_BAR;

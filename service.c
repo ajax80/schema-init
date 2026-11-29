@@ -4031,7 +4031,9 @@ static int svc_parse_line(service_t *svc, struct parse_ctx *pc, char *line, cons
         int v = atoi(val);
         svc->restart_sec = v < 0 ? 0 : v > 3600 ? 3600 : v;
     } else if (strcmp(line, "start_timeout_sec") == 0) {
-        svc->start_timeout_sec = atoi(val);
+        /* empty (a drop-in's reset) goes back to unset */
+        svc->start_timeout_set = *val != 0;
+        svc->start_timeout_sec = *val ? atoi(val) : -1;
     } else if (strcmp(line, "nice") == 0 || strcmp(line, "io_class") == 0 ||
                strcmp(line, "io_priority") == 0 || strcmp(line, "sched_policy") == 0 ||
                strcmp(line, "sched_priority") == 0) {
@@ -4398,7 +4400,8 @@ static int svc_finalize(service_t *svc, struct parse_ctx *pc, const char *path) 
     }
 
     /* default start timeout: protect oneshots (but not timers, which may
-     * legitimately run long); daemons rely on stable_secs instead */
+     * legitimately run long); daemons promote on stable_secs, notify
+     * ones on READY=1 or the 90 s wait (NOTIFY_READY_WAIT_SECS) */
     if (svc->start_timeout_sec == -1) {
         svc->start_timeout_sec =
             ((svc->flags & SVC_ONESHOT) && !(svc->flags & SVC_TIMER))
