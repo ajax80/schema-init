@@ -89,6 +89,7 @@ typedef struct {
     X(PID,  reload_pid)          \
     X(TS,   reload_start)        \
     X(U8,   wd_fired)            \
+    X(U8,   slow_logged)         \
     X(TS,   kill_sent)           \
     X(U8,   rt_made)             \
     X(PID,  main_pid)            \

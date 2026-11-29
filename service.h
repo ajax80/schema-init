@@ -415,6 +415,7 @@ typedef struct {
     uint8_t          prevent_codes[256 / 8];   /* restart_prevent_exit_status= */
     uint64_t         prevent_sigs;
     uint8_t          wd_fired;         /* watchdog SIGABRT sent this run: its death is a watchdog death */
+    uint8_t          slow_logged;      /* start-slow logged this run */
     uint8_t          kill_mode;        /* kill_mode= (KILL_MODE_*); DEFAULT keeps the pre-4.3 behaviour */
     int              kill_signal;      /* kill_signal=, 0 = SIGTERM */
     int              final_kill_signal;/* final_kill_signal=, 0 = SIGKILL */
