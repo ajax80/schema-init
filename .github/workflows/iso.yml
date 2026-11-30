@@ -84,11 +84,13 @@ jobs:
           retention-days: 90
 
   # attest in a job of its own: the build runs PR code in a privileged container,
-  # so it gets no id-token; this one runs only for a tag or a dispatch, on the
-  # bytes the build kept
+  # so it gets no id-token. Tags only: a dispatch from a branch builds and keeps an
+  # ISO but gets no attestation, so the repository's identity never vouches for
+  # branch code. The release test installs the ISO of a run that went green,
+  # attest included.
   attest:
     needs: iso
-    if: github.event_name != 'pull_request'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-26.04
     permissions:
       actions: read
