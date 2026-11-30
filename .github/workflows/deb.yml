@@ -52,10 +52,22 @@ jobs:
         run: |
           su ci -c "umask 022; cd /build/src && sh tools/deb-changelog.sh $CHANNEL && dpkg-buildpackage -b -us -uc"
           mkdir out && mv /build/schema-init_*.deb out/
+      # the same commit built again at another path must give the same bytes: the
+      # first step of reproducible builds (docs/verifying-releases.md)
+      - name: reproducible
+        run: |
+          mkdir /build2 && cp -a . /build2/again && chown -R ci /build2
+          su ci -c "umask 022; cd /build2/again && sh tools/deb-changelog.sh $CHANNEL >/dev/null && DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -b -us -uc >/dev/null"
+          cmp out/schema-init_*.deb /build2/schema-init_*.deb
+      # here, in the container that built it: the static archives resolve to these packages
+      - name: sbom
+        run: |
+          git config --global --add safe.directory "$PWD"
+          d=$(ls out/*.deb); python3 tools/sbom.py "$d" "${d%.deb}.spdx.json"
       - uses: actions/upload-artifact@v7
         with:
           name: deb-${{ matrix.arch }}
-          path: out/*.deb
+          path: out/*
           if-no-files-found: error
           retention-days: 7
 
@@ -176,6 +188,11 @@ jobs:
         run: |
           sudo chroot "$ROOTFS" su ci -c "umask 022; cd /build/src && sh tools/deb-changelog.sh $CHANNEL && dpkg-buildpackage -b -us -uc"
           mkdir out && cp "$ROOTFS"/build/schema-init_*.deb out/
+      # in the chroot that built it: the static archives resolve to Raspbian's packages
+      - name: sbom (qemu)
+        run: |
+          sudo chroot "$ROOTFS" su ci -c 'cd /build/src && d=$(ls ../schema-init_*.deb) && python3 tools/sbom.py "$d" /build/sbom.spdx.json'
+          d=$(ls out/*.deb); sudo cp "$ROOTFS/build/sbom.spdx.json" "${d%.deb}.spdx.json"
       - name: ARMv6 gate
         run: sh tools/check-armv6.sh out/*.deb
       # The buildd rootfs has no systemd, so apt resolves Depends from the Raspbian mirror.
@@ -191,13 +208,17 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: deb-armhf
-          path: out/*.deb
+          path: out/*
           if-no-files-found: error
           retention-days: 7
 
   publish:
     needs: [native, install, armhf]
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -209,6 +230,30 @@ jobs:
           name: debs-${{ env.CHANNEL }}
           path: debs/schema-init_*.deb
           if-no-files-found: error
+      # apart from the debs: schema-init-apt publishes debs-<channel> whole
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sbom-${{ env.CHANNEL }}
+          path: debs/schema-init_*.spdx.json
+          if-no-files-found: error
+      # signed by this workflow's identity; `gh attestation verify <deb> -R ajax80/schema-init`
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: debs/schema-init_*.deb
+      - id: sboms
+        run: for a in amd64 arm64 armhf; do echo "$a=$(ls debs/schema-init_*_$a.spdx.json)" >> "$GITHUB_OUTPUT"; done
+      - uses: actions/attest-sbom@v4
+        with:
+          subject-path: debs/schema-init_*_amd64.deb
+          sbom-path: ${{ steps.sboms.outputs.amd64 }}
+      - uses: actions/attest-sbom@v4
+        with:
+          subject-path: debs/schema-init_*_arm64.deb
+          sbom-path: ${{ steps.sboms.outputs.arm64 }}
+      - uses: actions/attest-sbom@v4
+        with:
+          subject-path: debs/schema-init_*_armhf.deb
+          sbom-path: ${{ steps.sboms.outputs.armhf }}
       - name: dispatch to schema-init-apt
         if: github.ref == 'refs/heads/master'
         env:

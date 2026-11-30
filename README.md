@@ -18,6 +18,7 @@
 | | |
 |---|---|
 | [Installing](docs/install.md) | ISO, in-place conversion, building from source, GRUB, filesystem setup |
+| [Verifying a release](docs/verifying-releases.md) | Checksums, build attestations and SBOMs: checking that what you install was built from this repository |
 | [How it works](docs/how-it-works.md) | The state machine, `.svc` files, states, shutdown, the shared-memory interface |
 | [Service file reference](docs/svc-reference.md) | Every `.svc` key |
 | [The reclaimed daemons](docs/components.md) | schema-udev, schema-doctor, schema-logind, schema-dbus, running packaged software |

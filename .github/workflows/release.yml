@@ -1,0 +1,72 @@
+name: release
+
+# Publishing a GitHub release (gh release, with a personal token: one made with
+# GITHUB_TOKEN starts no workflow) attaches what lets anyone check it:
+#   - schema-init-<ver>.tar.gz, the source from the tag, with a build attestation
+#   - the tag run's debs and their SBOMs (attested when deb.yml built them)
+#   - SHA256SUMS over every asset, ISO included, with a build attestation: the ISO
+#     is built on the maintainer's machine, so this pins its hash at publish time
+# docs/verifying-releases.md says how to check each. workflow_dispatch redoes a
+# release that already exists (an older one, or a failed run).
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: release tag, e.g. v0.4.37
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  assets:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      # a dispatch input goes into ref: and file names
+      - name: tag
+        run: |
+          printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "not a release tag: $TAG"; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+      - name: source tarball
+        run: |
+          v=${TAG#v}
+          # git archive stamps the commit time on every entry; gzip -n drops its own
+          git archive --format=tar --prefix="schema-init-$v/" "$TAG" | gzip -n -9 > "schema-init-$v.tar.gz"
+          echo "SRC=schema-init-$v.tar.gz" >> "$GITHUB_ENV"
+      # the bytes deb.yml built and tested at the tag, not a rebuild
+      - name: debs and SBOMs from the tag run
+        run: |
+          sha=$(git rev-parse "$TAG^{commit}")
+          run=$(gh run list --workflow deb.yml --event push --branch "$TAG" --commit "$sha" --status success \
+              --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          [ -n "$run" ] || { echo "no green deb.yml run for $TAG at $sha"; exit 1; }
+          gh run download "$run" -n debs-stable -D debs
+          gh run download "$run" -n sbom-stable -D debs || echo "no SBOMs in run $run (a tag from before them)"
+      - name: release assets already there (the ISO)
+        run: mkdir up && { gh release download "$TAG" -D up -p '*.iso' || echo "no ISO on $TAG"; }
+      - name: SHA256SUMS
+        run: |
+          mkdir sums && cp "$SRC" debs/* sums/ && cp -r up/. sums/
+          (cd sums && sha256sum -- *) > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            ${{ env.SRC }}
+            SHA256SUMS
+      - name: upload
+        run: gh release upload "$TAG" --clobber SHA256SUMS "$SRC" debs/*
