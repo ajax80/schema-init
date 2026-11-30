@@ -140,7 +140,7 @@ instance itself, as root, as systemd's manager would (#617, #625).
 
 - **What it trusts:** the template file from the four systemd system unit
   directories, in systemd's order. It must be root-owned and not group- or
-  world-writable, and so must its directory, or it is refused (this PR). A
+  world-writable, and so must its directory, or it is refused (#626). A
   drop-in or a concrete `foo@bar.service` refuses the unit rather than being
   half-applied.
 - **What it runs:** only `Type=oneshot` with `Description`, `Documentation`,
