@@ -933,6 +933,20 @@ static void test_instance_wants_stop(void) {
     assert(time(NULL) - t0 < 5);
     assert(waitpid(bg, &st, 0) == bg && WIFEXITED(st) && WEXITSTATUS(st) == 1);
 
+    /* a template others can write is refused: its commands run as root */
+    unlink(mark);
+    UNIT("job@.service", "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo w >> %s'\n", mark);
+    snprintf(p, sizeof p, "%s/job@.service", dir);
+    assert(chmod(p, 0666) == 0);
+    assert(run("start", "job@w2") == 0);
+    assert(!slurp_has(mark, "w"));
+    assert(chmod(p, 0644) == 0 && chmod(dir, 0777) == 0);
+    assert(run("start", "job@w2") == 0);
+    assert(!slurp_has(mark, "w"));
+    assert(chmod(dir, 0755) == 0);
+    assert(run("start", "job@w2") == 0);
+    assert(slurp_has(mark, "w"));
+
     /* a stop mark left over from a job that is over doesn't stop the next one */
     snprintf(p, sizeof p, "%s/job@m.service.stop", rdir);
     write_file(p, "");

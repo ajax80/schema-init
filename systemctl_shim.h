@@ -668,7 +668,19 @@ __attribute__((unused)) static int inst_template(const char *prefix, const char 
         snprintf(p, sizeof p, "%s%s/%s@.service", root, dirs[i], prefix);
         if (!found && access(p, R_OK) == 0) { snprintf(out, n, "%s", p); found = 1; }
     }
-    return found ? 0 : -1;
+    if (!found) return -1;
+    /* its commands run as root: trust it as the .svc loader trusts a .svc,
+     * the file and its directory root-owned (or ours, for the tests) and
+     * writable by no one else */
+    for (i = 0; i < 2; i++) {
+        struct stat st;
+        char d[PATH_MAX], *slash;
+        snprintf(d, sizeof d, "%s", out);
+        if (i && (slash = strrchr(d, '/'))) *slash = '\0';
+        if (stat(d, &st) != 0 || (st.st_uid != 0 && st.st_uid != geteuid()) || (st.st_mode & 022))
+            return -2;
+    }
+    return 0;
 }
 
 /* specifiers in one word; NULL = one this runner doesn't know */
@@ -989,7 +1001,12 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
     const char *why, *dir;
     if (inst_split(unit, prefix, sizeof prefix, inst, sizeof inst) != 0) return -1;
     snprintf(name, sizeof name, "%s@%s.service", prefix, inst);
-    if (inst_template(prefix, inst, path, sizeof path) != 0) {
+    int t = inst_template(prefix, inst, path, sizeof path);
+    if (t == -2) {
+        shim_note(LOG_WARNING, "%s: not run, %s is not root-owned or is writable by others", name, path);
+        return 0;
+    }
+    if (t != 0) {
         shim_note(LOG_WARNING, "%s: no template unit, or one with a drop-in; not run", name, NULL);
         return 0;
     }
