@@ -32,10 +32,10 @@ for cfg in efi-grub bios-grub eltorito-grub; do
     n=$(grep -cE '^\s*linux(efi)?\s' "$T/$cfg.cfg" || true)
     [ "$n" -gt 0 ] || { bad "$cfg.cfg has no boot entries"; continue; }
     miss=$(grep -E '^\s*linux(efi)?\s' "$T/$cfg.cfg" | grep -vcF -- "$want" || true)
-    [ "$miss" = 0 ] && echo "ok: $cfg.cfg: $n entries carry $want" || bad "$cfg.cfg: $miss of $n entries lack $want"
+    if [ "$miss" = 0 ]; then echo "ok: $cfg.cfg: $n entries carry $want"; else bad "$cfg.cfg: $miss of $n entries lack $want"; fi
 done
 
-cmp -s "$T/schema.ks" "$HERE/schema.ks" && echo "ok: /schema.ks is this tree's" || bad "/schema.ks differs from $HERE/schema.ks"
+if cmp -s "$T/schema.ks" "$HERE/schema.ks"; then echo "ok: /schema.ks is this tree's"; else bad "/schema.ks differs from $HERE/schema.ks"; fi
 
 ls=$(xorriso -indev "$ISO" -find /schema -type f 2>/dev/null)
 for f in /schema/bin/schema-init /schema/bin/schema-udev /schema/kernel-install/99-schema-init.install; do
