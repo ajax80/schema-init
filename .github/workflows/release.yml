@@ -4,8 +4,9 @@ name: release
 # GITHUB_TOKEN starts no workflow) attaches what lets anyone check it:
 #   - schema-init-<ver>.tar.gz, the source from the tag, with a build attestation
 #   - the tag run's debs, their SBOMs and .buildinfo (attested when deb.yml built them)
-#   - SHA256SUMS over every asset, ISO included, with a build attestation: the ISO
-#     is built on the maintainer's machine, so this pins its hash at publish time
+#   - the installer ISO the release test installed: the tag's iso.yml run (attested
+#     there), or one attached by hand when that run is ambiguous
+#   - SHA256SUMS over every asset, ISO included, with a build attestation
 # docs/verifying-releases.md says how to check each.
 #
 # To redo a release (an older one, or a failed run), dispatch it ON THE TAG, so the
@@ -67,6 +68,24 @@ jobs:
               find up -maxdepth 1 \( -name 'schema-init_*.deb' -o -name 'schema-init_*.spdx.json' -o -name 'schema-init_*.buildinfo' \) -exec cp {} debs/ \;
               ls debs/*.deb > /dev/null
           fi
+      # the ISO the release test installed. One already attached wins: a redo (the
+      # one this job attached), or one attached by hand. Else the tag's iso.yml run,
+      # only if it is the one green run and its first attempt: a re-run rebuilds
+      # other bytes than the ones installed (the build isn't reproducible).
+      - name: ISO
+        run: |
+          mkdir iso
+          if cp up/schema-netinst44-installer-*.iso iso/ 2>/dev/null; then
+              echo "keeping the attached ISO"; exit 0
+          fi
+          sha=$(git rev-parse "$TAG^{commit}")
+          runs=$(gh run list --workflow iso.yml --event push --branch "$TAG" --commit "$sha" --status success \
+              --limit 2 --json databaseId,attempt --jq '.[] | "\(.databaseId) \(.attempt)"')
+          [ -n "$runs" ] || { echo "no green iso.yml run for $TAG at $sha (still running?) and no ISO attached"; exit 1; }
+          [ "$(wc -l <<<"$runs")" = 1 ] && [ "${runs#* }" = 1 ] ||
+              { echo "iso.yml ran more than once at $TAG ($runs): attach the ISO the release test installed, then redo"; exit 1; }
+          gh run download "${runs% *}" -n iso -D iso
+          rm -f iso/SHA256SUMS
       # a redo keeps the pinned tarball when its tar is the same: another gzip may
       # compress the same tar to other bytes
       - name: keep the pinned tarball
@@ -74,7 +93,7 @@ jobs:
           if [ -f "up/$SRC" ] && cmp -s <(gunzip -c "up/$SRC") <(gunzip -c "$SRC"); then cp "up/$SRC" "$SRC"; fi
       - name: SHA256SUMS
         run: |
-          mkdir sums && cp -r up/. sums/ && rm -f sums/SHA256SUMS && cp "$SRC" debs/* sums/
+          mkdir sums && cp -r up/. sums/ && rm -f sums/SHA256SUMS && cp "$SRC" debs/* iso/* sums/
           (cd sums && sha256sum -- *) > SHA256SUMS
           # a redo: what the last run pinned must not have changed under it
           if [ -f up/SHA256SUMS ]; then
@@ -88,4 +107,4 @@ jobs:
             ${{ env.SRC }}
             SHA256SUMS
       - name: upload
-        run: gh release upload "$TAG" --clobber SHA256SUMS "$SRC" debs/*
+        run: gh release upload "$TAG" --clobber SHA256SUMS "$SRC" debs/* iso/*
