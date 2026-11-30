@@ -13,7 +13,7 @@ You need the [GitHub CLI](https://cli.github.com/) (`gh`) for the attestation ch
 
 ## Source tarball and debs
 
-Each release from v0.4.38 on carries `schema-init-<version>.tar.gz`, the three debs (`amd64`, `arm64`, `armhf`), an SBOM for each deb, and `SHA256SUMS`.
+Each release from v0.4.38 on carries `schema-init-<version>.tar.gz`, the three debs (`amd64`, `arm64`, `armhf`), an SBOM and a `.buildinfo` for each deb, and `SHA256SUMS` over every file on the release.
 
 ```sh
 gh release download v0.4.38 -R ajax80/schema-init
@@ -48,9 +48,10 @@ There's no SBOM for the RPMs or the ISO yet.
 The installer ISO is built on the maintainer's own machine, not in CI, so nothing can attest how it was built. What the release does prove:
 
 - `SHA256SUMS` is written by `release.yml` at the moment the release is published. It reads the ISO from the release and hashes it.
-- `SHA256SUMS` carries a build attestation from that workflow.
+- `SHA256SUMS` carries a build attestation from that workflow, naming the tag and its commit.
+- The workflow can be run again for a release (to redo a failed run), but a redo refuses to go on if any file already listed in `SHA256SUMS` has changed. So a swapped ISO can't be re-pinned that way.
 
-So `sha256sum -c SHA256SUMS` plus `gh attestation verify SHA256SUMS -R ajax80/schema-init` prove the ISO is the one that was published with the release, and that nobody has swapped it since. They don't prove what went into it. For that, build your own from the tag with [`distros/fedora-installer/build-iso.sh`](../distros/fedora-installer/README.md) and compare what it installs.
+So `sha256sum -c SHA256SUMS` plus `gh attestation verify SHA256SUMS -R ajax80/schema-init --source-ref refs/tags/<tag>` prove the ISO is the one that was there when the release was published. Someone with write access to the repository could still change the workflow itself, and the attestation would show that changed workflow. They don't prove what went into the ISO. For that, build your own from the tag with [`distros/fedora-installer/build-iso.sh`](../distros/fedora-installer/README.md) and compare what it installs.
 
 ## RPMs (dnf, COPR)
 
@@ -81,5 +82,5 @@ gh attestation verify schema-init_*.deb -R ajax80/schema-init
 
 ## Not yet
 
-- **Reproducible builds, beyond the debs.** Every amd64 and arm64 deb is built twice in CI, at two different paths, and the run fails unless the bytes match. So in a `debian:trixie` container with the package versions the SBOM names, building the tag yourself (`sh tools/deb-changelog.sh stable && dpkg-buildpackage -b -us -uc`) should give the same deb. That hasn't been checked on another machine yet. The RPMs, the armhf deb and the ISO haven't been checked for reproducibility at all.
+- **Reproducible builds, beyond the debs.** Every amd64 and arm64 deb is built twice in CI, at two different paths, and the run fails unless the bytes match. Each deb's `.buildinfo` records the exact version of every package in the build environment (compiler, binutils, dpkg, debhelper, the `-dev` libraries). With those versions installed in `debian:trixie` (for example from snapshot.debian.org), building the tag yourself with `sh tools/deb-changelog.sh stable && dpkg-buildpackage -b -us -uc` should give the same deb. That hasn't been checked on another machine yet. The RPMs, the armhf deb and the ISO haven't been checked for reproducibility at all.
 - **Releases before v0.4.38** have only the ISO. Their debs and RPMs are signed by apt and COPR as above.

@@ -3,19 +3,18 @@ name: release
 # Publishing a GitHub release (gh release, with a personal token: one made with
 # GITHUB_TOKEN starts no workflow) attaches what lets anyone check it:
 #   - schema-init-<ver>.tar.gz, the source from the tag, with a build attestation
-#   - the tag run's debs and their SBOMs (attested when deb.yml built them)
+#   - the tag run's debs, their SBOMs and .buildinfo (attested when deb.yml built them)
 #   - SHA256SUMS over every asset, ISO included, with a build attestation: the ISO
 #     is built on the maintainer's machine, so this pins its hash at publish time
-# docs/verifying-releases.md says how to check each. workflow_dispatch redoes a
-# release that already exists (an older one, or a failed run).
+# docs/verifying-releases.md says how to check each.
+#
+# To redo a release (an older one, or a failed run), dispatch it ON THE TAG, so the
+# attestation names the tag and its commit: gh workflow run release.yml --ref v0.4.38
+# A redo never re-pins: an asset already in the release's SHA256SUMS must still match.
 on:
   release:
     types: [released]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: release tag, e.g. v0.4.37
-        required: true
 
 permissions:
   contents: read
@@ -31,15 +30,16 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ github.event.release.tag_name || github.ref_name }}
     steps:
-      # a dispatch input goes into ref: and file names
       - name: tag
+        env:
+          REF: ${{ github.ref }}
         run: |
           printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "not a release tag: $TAG"; exit 1; }
+          [ "$REF" = "refs/tags/$TAG" ] || { echo "run on the tag: gh workflow run release.yml --ref $TAG (got $REF)"; exit 1; }
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG }}
           fetch-depth: 0
       - name: source tarball
         run: |
@@ -47,21 +47,40 @@ jobs:
           # git archive stamps the commit time on every entry; gzip -n drops its own
           git archive --format=tar --prefix="schema-init-$v/" "$TAG" | gzip -n -9 > "schema-init-$v.tar.gz"
           echo "SRC=schema-init-$v.tar.gz" >> "$GITHUB_ENV"
-      # the bytes deb.yml built and tested at the tag, not a rebuild
-      - name: debs and SBOMs from the tag run
+      # every asset already on the release: the ISO, anything else attached, and on a
+      # redo the files this job made last time (SHA256SUMS, debs, SBOMs)
+      - name: release assets
+        run: mkdir up && gh release download "$TAG" -D up
+      # the bytes deb.yml built and tested at the tag, not a rebuild; a redo after the
+      # run's artifacts expired takes the ones already attached
+      - name: debs, SBOMs, buildinfo from the tag run
         run: |
           sha=$(git rev-parse "$TAG^{commit}")
           run=$(gh run list --workflow deb.yml --event push --branch "$TAG" --commit "$sha" --status success \
               --limit 1 --json databaseId --jq '.[0].databaseId // empty')
           [ -n "$run" ] || { echo "no green deb.yml run for $TAG at $sha"; exit 1; }
-          gh run download "$run" -n debs-stable -D debs
-          gh run download "$run" -n sbom-stable -D debs || echo "no SBOMs in run $run (a tag from before them)"
-      - name: release assets already there (the ISO)
-        run: mkdir up && { gh release download "$TAG" -D up -p '*.iso' || echo "no ISO on $TAG"; }
+          mkdir debs
+          if gh run download "$run" -n debs-stable -D debs; then
+              gh run download "$run" -n sbom-stable -D debs || echo "no SBOMs in run $run (a tag from before them)"
+          else
+              echo "run $run's artifacts are gone: using the debs on the release"
+              find up -maxdepth 1 \( -name 'schema-init_*.deb' -o -name 'schema-init_*.spdx.json' -o -name 'schema-init_*.buildinfo' \) -exec cp {} debs/ \;
+              ls debs/*.deb > /dev/null
+          fi
+      # a redo keeps the pinned tarball when its tar is the same: another gzip may
+      # compress the same tar to other bytes
+      - name: keep the pinned tarball
+        run: |
+          if [ -f "up/$SRC" ] && cmp -s <(gunzip -c "up/$SRC") <(gunzip -c "$SRC"); then cp "up/$SRC" "$SRC"; fi
       - name: SHA256SUMS
         run: |
-          mkdir sums && cp "$SRC" debs/* sums/ && cp -r up/. sums/
+          mkdir sums && cp -r up/. sums/ && rm -f sums/SHA256SUMS && cp "$SRC" debs/* sums/
           (cd sums && sha256sum -- *) > SHA256SUMS
+          # a redo: what the last run pinned must not have changed under it
+          if [ -f up/SHA256SUMS ]; then
+              join -j2 <(sort -k2 up/SHA256SUMS) <(sort -k2 SHA256SUMS) | awk '$2 != $3 { print; bad=1 } END { exit bad }' \
+                  || { echo "an asset differs from the release's SHA256SUMS: not re-pinning"; exit 1; }
+          fi
           cat SHA256SUMS
       - uses: actions/attest-build-provenance@v4
         with:

@@ -16,12 +16,17 @@ def field(f):
 
 
 def owner(path):
-    # dpkg -S: "pkg:arch: /path"; the path may be a symlink dpkg knows by another name
+    # dpkg -S lines: "pkg[:arch][, pkg2]: /path", or "diversion by X from/to: /path";
+    # the path may be a symlink dpkg knows by another name
     for p in (path, os.path.realpath(path)):
         try:
-            return sh("dpkg-query", "-S", p).split(":")[0]
+            out = sh("dpkg-query", "-S", p)
         except subprocess.CalledProcessError:
             continue
+        for ln in out.splitlines():
+            who, sep, where = ln.partition(": ")
+            if sep and where == p and not who.startswith("diversion by "):
+                return who.split(", ")[0].split(":")[0]
     sys.exit("sbom: no package owns %s" % path)
 
 
@@ -43,7 +48,8 @@ root = ref(name)
 pkgs = [{
     "SPDXID": root, "name": name, "versionInfo": ver,
     "downloadLocation": "https://github.com/ajax80/schema-init",
-    "filesAnalyzed": False, "licenseDeclared": "AGPL-3.0-or-later",
+    # the console font is Terminus-derived (fonts/OFL.terminus), as schema-init.spec says
+    "filesAnalyzed": False, "licenseDeclared": "AGPL-3.0-or-later AND OFL-1.1",
     "licenseConcluded": "NOASSERTION", "copyrightText": "NOASSERTION",
     "checksums": [{"algorithm": "SHA256", "checksumValue": sha}],
     "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
@@ -59,7 +65,8 @@ distro = next((ln.split("=", 1)[1].strip().strip('"') for ln in open("/etc/os-re
 
 def add(p, version, rel, comment):
     # a range (runtime Depends) is no SPDX version or purl version: it stays in the comment
-    purl = "pkg:deb/%s/%s%s?arch=%s" % (distro, p, "@" + version if version else "", arch)
+    # pinned ones carry the build's arch; a Depends may be Architecture: all, so none
+    purl = "pkg:deb/%s/%s%s" % (distro, p, "@%s?arch=%s" % (version, arch) if version else "")
     pkgs.append({
         "SPDXID": ref(p), "name": p, "versionInfo": version or "NOASSERTION",
         "downloadLocation": "NOASSERTION", "filesAnalyzed": False,
@@ -81,11 +88,15 @@ for p, archives in sorted(static.items()):
     add(p, pkg_version(p), "STATIC_LINK", "linked into the static PID 1: " + ", ".join(archives))
 
 # everything else is a runtime dependency resolved by apt (a version range, not a pin)
+# one entry per name (SPDXIDs must be unique), every clause and alternative in its comment
+deps = {}
 for dep in field("Depends").split(","):
-    alt = dep.split("|")[0].strip()
-    m = re.match(r"[a-z0-9][a-z0-9+.-]*", alt)
+    dep = dep.strip()
+    m = re.match(r"[a-z0-9][a-z0-9+.-]*", dep)
     if m and m.group(0) not in static:
-        add(m.group(0), None, "DEPENDS_ON", "runtime Depends: " + alt)
+        deps.setdefault(m.group(0), []).append(dep)
+for p, clauses in deps.items():
+    add(p, None, "DEPENDS_ON", "runtime Depends: " + ", ".join(clauses))
 
 doc = {
     "spdxVersion": "SPDX-2.3", "dataLicense": "CC0-1.0", "SPDXID": "SPDXRef-DOCUMENT",

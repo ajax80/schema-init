@@ -51,7 +51,7 @@ jobs:
       - name: build deb
         run: |
           su ci -c "umask 022; cd /build/src && sh tools/deb-changelog.sh $CHANNEL && dpkg-buildpackage -b -us -uc"
-          mkdir out && mv /build/schema-init_*.deb out/
+          mkdir out && mv /build/schema-init_*.deb /build/schema-init_*.buildinfo out/
       # the same commit built again at another path must give the same bytes: the
       # first step of reproducible builds (docs/verifying-releases.md)
       - name: reproducible
@@ -187,7 +187,7 @@ jobs:
       - name: build deb (qemu)
         run: |
           sudo chroot "$ROOTFS" su ci -c "umask 022; cd /build/src && sh tools/deb-changelog.sh $CHANNEL && dpkg-buildpackage -b -us -uc"
-          mkdir out && cp "$ROOTFS"/build/schema-init_*.deb out/
+          mkdir out && cp "$ROOTFS"/build/schema-init_*.deb "$ROOTFS"/build/schema-init_*.buildinfo out/
       # in the chroot that built it: the static archives resolve to Raspbian's packages
       - name: sbom (qemu)
         run: |
@@ -230,11 +230,14 @@ jobs:
           name: debs-${{ env.CHANNEL }}
           path: debs/schema-init_*.deb
           if-no-files-found: error
-      # apart from the debs: schema-init-apt publishes debs-<channel> whole
+      # apart from the debs: schema-init-apt publishes debs-<channel> whole.
+      # .buildinfo: the full toolchain each deb was built with, to rebuild it
       - uses: actions/upload-artifact@v7
         with:
           name: sbom-${{ env.CHANNEL }}
-          path: debs/schema-init_*.spdx.json
+          path: |
+            debs/schema-init_*.spdx.json
+            debs/schema-init_*.buildinfo
           if-no-files-found: error
       # signed by this workflow's identity; `gh attestation verify <deb> -R ajax80/schema-init`
       - uses: actions/attest-build-provenance@v4
