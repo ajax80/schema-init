@@ -669,16 +669,25 @@ __attribute__((unused)) static int inst_template(const char *prefix, const char 
         if (!found && access(p, R_OK) == 0) { snprintf(out, n, "%s", p); found = 1; }
     }
     if (!found) return -1;
-    /* its commands run as root: trust it as the .svc loader trusts a .svc,
-     * the file and its directory root-owned (or ours, for the tests) and
-     * writable by no one else */
-    for (i = 0; i < 2; i++) {
-        struct stat st;
-        char d[PATH_MAX], *slash;
-        snprintf(d, sizeof d, "%s", out);
-        if (i && (slash = strrchr(d, '/'))) *slash = '\0';
-        if (stat(d, &st) != 0 || (st.st_uid != 0 && st.st_uid != geteuid()) || (st.st_mode & 022))
+    /* its commands run as root: trust it as the .svc loader trusts a .svc.
+     * The file it resolves to must be a regular file, and it and every
+     * directory above it root-owned and writable by no one else, so no one
+     * can swap it or a directory on its path. The euid counts as root only
+     * under the test hook (SCHEMA_UNIT_ROOT), and the walk stops there. */
+    char real[PATH_MAX], top[PATH_MAX] = "/";
+    struct stat st;
+    if (stat(out, &st) != 0) return -1;
+    if (!S_ISREG(st.st_mode)) return -3;
+    if (!realpath(out, real)) return -2;
+    if (*root && !realpath(root, top)) return -2;
+    for (;;) {
+        if (stat(real, &st) != 0 || (st.st_mode & 022) ||
+            (st.st_uid != 0 && !(*root && st.st_uid == geteuid())))
             return -2;
+        if (strcmp(real, top) == 0 || strcmp(real, "/") == 0) break;
+        char *slash = strrchr(real, '/');
+        if (slash == real) slash[1] = '\0';
+        else *slash = '\0';
     }
     return 0;
 }
@@ -1003,7 +1012,12 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
     snprintf(name, sizeof name, "%s@%s.service", prefix, inst);
     int t = inst_template(prefix, inst, path, sizeof path);
     if (t == -2) {
-        shim_note(LOG_WARNING, "%s: not run, %s is not root-owned or is writable by others", name, path);
+        shim_note(LOG_WARNING, "%s: not run, %s or a directory above it is not root-owned "
+                  "or is writable by others", name, path);
+        return 0;
+    }
+    if (t == -3) {
+        shim_note(LOG_WARNING, "%s: not run, the template is masked%s", name, "");
         return 0;
     }
     if (t != 0) {

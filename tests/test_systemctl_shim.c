@@ -41,6 +41,9 @@ static void test_supported(void) {
 static char sandbox[256];
 
 static void setup_sandbox(void) {
+    /* the template runner refuses group-writable templates: Fedora's user
+     * umask 0002 would make every test template one */
+    umask(022);
     char tmpl[] = "/tmp/shimtestXXXXXX";
     char *d = mkdtemp(tmpl);
     assert(d);
@@ -946,6 +949,25 @@ static void test_instance_wants_stop(void) {
     assert(chmod(dir, 0755) == 0);
     assert(run("start", "job@w2") == 0);
     assert(slurp_has(mark, "w"));
+    /* a symlinked template is judged by where it points: a writable
+     * directory there is refused too */
+    char vend[400], vfile[500];
+    snprintf(vend, sizeof vend, "%s/vendor", root);
+    snprintf(vfile, sizeof vfile, "%s/job@.service", vend);
+    assert(mkdir(vend, 0777) == 0 && chmod(vend, 0777) == 0);
+    assert(rename(p, vfile) == 0 && symlink(vfile, p) == 0);
+    unlink(mark);
+    assert(run("start", "job@w2") == 0);
+    assert(!slurp_has(mark, "w"));
+    assert(chmod(vend, 0755) == 0);
+    assert(run("start", "job@w2") == 0);
+    assert(slurp_has(mark, "w"));
+    /* a masked template is masked, not a trust failure */
+    assert(unlink(p) == 0 && symlink("/dev/null", p) == 0);
+    unlink(mark);
+    assert(run("start", "job@w2") == 0);
+    assert(!slurp_has(mark, "w"));
+    assert(unlink(p) == 0 && rename(vfile, p) == 0);
 
     /* a stop mark left over from a job that is over doesn't stop the next one */
     snprintf(p, sizeof p, "%s/job@m.service.stop", rdir);

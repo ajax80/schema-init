@@ -34,8 +34,8 @@ desktops and small servers; none of it is meant to face the network.
 | **A3** | a lingering user with no session | background jobs left behind after logout |
 | **A4** | a crafted **boot entry or root filesystem** that verify is asked to inspect | a snapshot entry, or a foreign root on another disk |
 | **A5** | a crafted **unit file** in any installed package | a systemd unit from a third-party RPM: the package's file trigger imports it as root with no admin step; a template unit's commands, which the systemctl shim runs as root when a scriptlet starts an instance of it |
-| **A7** | a **pull request**, or a compromised download path | a contributor's PR code in CI; a mirror or CDN serving other bytes for a release or the ISO's Fedora base |
 | **A6** | physical access to the console | out of scope beyond the session rules below |
+| **A7** | a **pull request**, or a compromised download path | a contributor's PR code in CI; a mirror or CDN serving other bytes for a release or the ISO's Fedora base |
 
 Out of scope: an attacker who already has root and holds no boundary the project
 claims; the network (nothing here listens, see below); bugs in the software
@@ -56,7 +56,7 @@ schema-init launches; the kernel.
 | `schema-udev` | root | kernel uevents; rules files | netlink group 1, sender pid 0 only (`schema-udev.c:59`); rules from root-owned dirs |
 | `schema-coredump` | root, as `core_pattern` pipe | a crashing process's `/proc/<pid>/comm`, `exe`, `cmdline` and `cgroup` (A1, A2); the core itself is streamed into zstd unparsed | the kernel pipe |
 | `schema-user` | the user | that user's own `.svc` files | `$XDG_RUNTIME_DIR/schema-user/services` |
-| systemctl shim, template-instance runner (`systemctl_shim.h` `inst_*`) | root: whoever runs `systemctl start/restart foo@bar` (in practice package scriptlets, e.g. `95-akmodsposttrans.install`); a non-root caller can't take the instance lock in `/run/schema-init/instances` and nothing runs | the template `foo@.service` from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` `systemd/system` (A5), and the units its `Wants=` names | files on disk; state and locks in `/run/schema-init/instances` (root 0755, locks 0600) |
+| systemctl shim, template-instance runner (`systemctl_shim.h` `inst_*`) | root: whoever runs `systemctl start/restart foo@bar` (in practice package scriptlets, e.g. `95-akmodsposttrans.install`); a non-root caller can't take the instance lock in `/run/schema-init/instances`, so nothing runs (pointing the test hooks at its own directories, it runs its own template as itself: no privilege) | the template `foo@.service` from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` `systemd/system` (A5), and the units its `Wants=` names | files on disk; state and locks in `/run/schema-init/instances` (root 0755, locks 0600) |
 | `schema-import` | root: run by an admin, **and by RPM file triggers** whenever any package installs a unit or a D-Bus service file | systemd unit files and D-Bus `.service` files (A5) | files on disk |
 | passwordless sudo grants | root | argv to `schema-flip-apply` (ISO, the login user, 20 subcommands) and `schema-migrate` (`%wheel`, 10 flags), plus the state they read | `/etc/sudoers.d/schema-flip`, `/etc/sudoers.d/schema-wizard` |
 | socket activation (`listen=`) | root binds, hands off | none read by PID 1 | the admin chooses the port; the fd goes to the service unread |
@@ -139,8 +139,10 @@ Package scriptlets start them anyway (akmods builds kmods for a new kernel with
 instance itself, as root, as systemd's manager would (#617, #625).
 
 - **What it trusts:** the template file from the four systemd system unit
-  directories, in systemd's order. It must be root-owned and not group- or
-  world-writable, and so must its directory, or it is refused (#626). A
+  directories, in systemd's order. The regular file it resolves to (through any
+  symlink) must be root-owned and not group- or world-writable, and so must
+  every directory above it, or it is refused (#626). A masked template is
+  refused as masked. A
   drop-in or a concrete `foo@bar.service` refuses the unit rather than being
   half-applied.
 - **What it runs:** only `Type=oneshot` with `Description`, `Documentation`,
@@ -356,7 +358,7 @@ Every boundary fix needs a test that fails without the fix.
 | #583 lingering-user authz opt-in | logind | `tests/test_logind_authz.py` (`linger_case`) |
 | #590 verify sandbox | verify | `sudo make verify-sandbox-live` (18 hostile probes and an unbuildable-sandbox case), CI job `verify-sandbox` |
 | #625 template runner: `stop` ends a running job (SIGTERM/SIGKILL its group, no re-mark active), Ctrl-C doesn't leave it running unlocked, a stale stop mark can't wedge the instance | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`; each case checked to fail with its fix reverted |
-| #626 template must be root-owned and not writable by others | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`: a 0666 template, then a 0777 directory, are refused |
+| #626 template (resolved through symlinks) and every directory above it must be root-owned and not writable by others | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`: a 0666 template, a 0777 directory, and a symlink into a 0777 directory are refused |
 | #624 ISO attestation outside the privileged PR build | CI | none automated; checked by dispatch run 46483046804 (`gh attestation verify` passes, a fake ISO fails) |
 
 The three added in #600 were each checked to fail with their fix removed. `test_ctl_gate.c`
@@ -371,7 +373,7 @@ schema-udev, schema-coredump, verify, the systemctl shim, the release workflows,
 or anything else running as root on another party's input:
 
 1. **Name the boundary.** Which row of the components table does this touch?
-   Who is on the other side (A1–A5)?
+   Who is on the other side (A1–A7)?
 2. **Identity from the kernel only:** `SO_PEERCRED`, `SCM_CREDENTIALS`, D-Bus
    `GetConnectionUnixUser`, cgroups. Never a uid, pid or name from the message.
 3. **Fail closed.** An error or an unknown caller is a denial, and an unknown
