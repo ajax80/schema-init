@@ -118,9 +118,11 @@ echo "=== injecting kickstart + payload into the ISO ==="
 # --add drops the payload tree onto the ISO; the boot media mounts at
 # /run/install/repo at install time, but ONLY in the installer environment —
 # schema.ks stages it across the chroot with a %post --nochroot copy.
-# mkefiboot inside mkksiso needs root; output is then handed back to the user.
-sudo mkksiso --ks "$HERE/schema.ks" --add "$PAYLOAD" "$BASE_ISO" "$OUT"
-sudo chown "$(id -u):$(id -g)" "$OUT"
+# mkefiboot inside mkksiso needs root (loop mount); output is then handed back to
+# the user. CI runs this as root in a privileged container, without sudo.
+SUDO=sudo; [ "$(id -u)" = 0 ] && SUDO=
+$SUDO mkksiso --ks "$HERE/schema.ks" --add "$PAYLOAD" "$BASE_ISO" "$OUT"
+$SUDO chown "$(id -u):$(id -g)" "$OUT"
 
 echo "=== done: $OUT ==="
 echo "Write to USB with:  sudo dd if='$OUT' of=/dev/sdX bs=4M status=progress oflag=direct; sync"
