@@ -32,10 +32,6 @@ jobs:
     container:
       image: registry.fedoraproject.org/fedora:44
       options: --privileged
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     steps:
       # git before checkout, or checkout falls back to a tarball with no history
       # for make srpm's rev-list --count
@@ -78,11 +74,6 @@ jobs:
         run: distros/fedora-installer/check-iso.sh "$ISO"
       - name: sha256
         run: (cd out && sha256sum -- *.iso | tee SHA256SUMS)
-      # signed by this workflow's identity: `gh attestation verify <iso> -R ajax80/schema-init`
-      - if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: ${{ env.ISO }}
       - if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
@@ -91,3 +82,26 @@ jobs:
           # an ISO does not compress
           compression-level: 0
           retention-days: 90
+
+  # attest in a job of its own: the build runs PR code in a privileged container,
+  # so it gets no id-token; this one runs only for a tag or a dispatch, on the
+  # bytes the build kept
+  attest:
+    needs: iso
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: iso
+          path: out
+      - name: hash
+        run: (cd out && sha256sum -c SHA256SUMS)
+      # signed by this workflow's identity: `gh attestation verify <iso> -R ajax80/schema-init`
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: out/*.iso

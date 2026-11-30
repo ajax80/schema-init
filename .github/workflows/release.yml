@@ -51,7 +51,11 @@ jobs:
       # every asset already on the release: the ISO, anything else attached, and on a
       # redo the files this job made last time (SHA256SUMS, debs, SBOMs)
       - name: release assets
-        run: mkdir up && gh release download "$TAG" -D up
+        # gh fails on a release with no assets, the usual case now the ISO comes from CI
+        run: |
+          mkdir up
+          n=$(gh release view "$TAG" --json assets --jq '.assets | length')
+          [ "$n" = 0 ] || gh release download "$TAG" -D up
       # the bytes deb.yml built and tested at the tag, not a rebuild; a redo after the
       # run's artifacts expired takes the ones already attached
       - name: debs, SBOMs, buildinfo from the tag run
