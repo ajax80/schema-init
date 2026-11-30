@@ -51,7 +51,11 @@ jobs:
       # every asset already on the release: the ISO, anything else attached, and on a
       # redo the files this job made last time (SHA256SUMS, debs, SBOMs)
       - name: release assets
-        run: mkdir up && gh release download "$TAG" -D up
+        # gh fails on a release with no assets, the usual case now the ISO comes from CI
+        run: |
+          mkdir up
+          n=$(gh release view "$TAG" --json assets --jq '.assets | length')
+          [ "$n" = 0 ] || gh release download "$TAG" -D up
       # the bytes deb.yml built and tested at the tag, not a rebuild; a redo after the
       # run's artifacts expired takes the ones already attached
       - name: debs, SBOMs, buildinfo from the tag run
@@ -70,8 +74,9 @@ jobs:
           fi
       # the ISO the release test installed. One already attached wins: a redo (the
       # one this job attached), or one attached by hand. Else the tag's iso.yml run,
-      # only if it is the one green run and its first attempt: a re-run rebuilds
-      # other bytes than the ones installed (the build isn't reproducible).
+      # only if it is the one green run and its iso job ran once: re-running that job
+      # rebuilds other bytes than the ones installed (the build isn't reproducible).
+      # Re-running only attest leaves the bytes alone.
       - name: ISO
         run: |
           mkdir iso
@@ -80,11 +85,12 @@ jobs:
           fi
           sha=$(git rev-parse "$TAG^{commit}")
           runs=$(gh run list --workflow iso.yml --event push --branch "$TAG" --commit "$sha" --status success \
-              --limit 2 --json databaseId,attempt --jq '.[] | "\(.databaseId) \(.attempt)"')
-          [ -n "$runs" ] || { echo "no green iso.yml run for $TAG at $sha (still running?) and no ISO attached"; exit 1; }
-          [ "$(wc -l <<<"$runs")" = 1 ] && [ "${runs#* }" = 1 ] ||
-              { echo "iso.yml ran more than once at $TAG ($runs): attach the ISO the release test installed, then redo"; exit 1; }
-          gh run download "${runs% *}" -n iso -D iso
+              --limit 2 --json databaseId --jq '.[].databaseId')
+          [ -n "$runs" ] || { echo "no green iso.yml run for $TAG at $sha (still running, or its attest failed?) and no ISO attached"; exit 1; }
+          [ "$(wc -l <<<"$runs")" = 1 ] || { echo "iso.yml ran more than once at $TAG ($(echo $runs)): attach the ISO the release test installed, then redo"; exit 1; }
+          built=$(gh api "repos/$GH_REPO/actions/runs/$runs/jobs?filter=latest" --jq '.jobs[] | select(.name == "iso") | .run_attempt')
+          [ "$built" = 1 ] || { echo "run $runs rebuilt its ISO (iso job attempt $built): attach the ISO the release test installed, then redo"; exit 1; }
+          gh run download "$runs" -n iso -D iso
           rm -f iso/SHA256SUMS
       # a redo keeps the pinned tarball when its tar is the same: another gzip may
       # compress the same tar to other bytes
