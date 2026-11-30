@@ -41,6 +41,9 @@ static void test_supported(void) {
 static char sandbox[256];
 
 static void setup_sandbox(void) {
+    /* the template runner refuses group-writable templates: Fedora's user
+     * umask 0002 would make every test template one */
+    umask(022);
     char tmpl[] = "/tmp/shimtestXXXXXX";
     char *d = mkdtemp(tmpl);
     assert(d);
@@ -610,6 +613,15 @@ static void test_passthrough(void) {
 }
 
 
+/* chmod through an fd: the test owns its sandbox, but CodeQL can't know that */
+static int fd_chmod(const char *path, mode_t m) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC), r;
+    if (fd < 0) return -1;
+    r = fchmod(fd, m);
+    close(fd);
+    return r;
+}
+
 static void write_file(const char *path, const char *body) {
     FILE *f = fopen(path, "w"); assert(f); fputs(body, f); fclose(f);
 }
@@ -932,6 +944,39 @@ static void test_instance_wants_stop(void) {
     assert(run("stop", "job@b") == 0);
     assert(time(NULL) - t0 < 5);
     assert(waitpid(bg, &st, 0) == bg && WIFEXITED(st) && WEXITSTATUS(st) == 1);
+
+    /* a template others can write is refused: its commands run as root */
+    unlink(mark);
+    UNIT("job@.service", "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo w >> %s'\n", mark);
+    snprintf(p, sizeof p, "%s/job@.service", dir);
+    assert(fd_chmod(p, 0666) == 0);
+    assert(run("start", "job@w2") == 0);
+    assert(!slurp_has(mark, "w"));
+    assert(fd_chmod(p, 0644) == 0 && fd_chmod(dir, 0777) == 0);
+    assert(run("start", "job@w2") == 0);
+    assert(!slurp_has(mark, "w"));
+    assert(fd_chmod(dir, 0755) == 0);
+    assert(run("start", "job@w2") == 0);
+    assert(slurp_has(mark, "w"));
+    /* a symlinked template is judged by where it points: a writable
+     * directory there is refused too */
+    char vend[400], vfile[500];
+    snprintf(vend, sizeof vend, "%s/vendor", root);
+    snprintf(vfile, sizeof vfile, "%s/job@.service", vend);
+    assert(mkdir(vend, 0777) == 0 && fd_chmod(vend, 0777) == 0);
+    assert(rename(p, vfile) == 0 && symlink(vfile, p) == 0);
+    unlink(mark);
+    assert(run("start", "job@w2") == 0);
+    assert(!slurp_has(mark, "w"));
+    assert(fd_chmod(vend, 0755) == 0);
+    assert(run("start", "job@w2") == 0);
+    assert(slurp_has(mark, "w"));
+    /* a masked template is masked, not a trust failure */
+    assert(unlink(p) == 0 && symlink("/dev/null", p) == 0);
+    unlink(mark);
+    assert(run("start", "job@w2") == 0);
+    assert(!slurp_has(mark, "w"));
+    assert(unlink(p) == 0 && rename(vfile, p) == 0);
 
     /* a stop mark left over from a job that is over doesn't stop the next one */
     snprintf(p, sizeof p, "%s/job@m.service.stop", rdir);

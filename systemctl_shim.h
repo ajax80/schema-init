@@ -668,7 +668,32 @@ __attribute__((unused)) static int inst_template(const char *prefix, const char 
         snprintf(p, sizeof p, "%s%s/%s@.service", root, dirs[i], prefix);
         if (!found && access(p, R_OK) == 0) { snprintf(out, n, "%s", p); found = 1; }
     }
-    return found ? 0 : -1;
+    if (!found) return -1;
+    /* its commands run as root: trust it as the .svc loader trusts a .svc.
+     * The file it resolves to must be a regular file, and it and every
+     * directory above it root-owned and writable by no one else, so no one
+     * can swap it or a directory on its path. The euid counts as root only
+     * under the test hook (SCHEMA_UNIT_ROOT), and the walk stops there. */
+    char real[PATH_MAX], top[PATH_MAX] = "/";
+    struct stat st;
+    if (stat(out, &st) != 0) return -1;
+    if (!S_ISREG(st.st_mode)) return -3;
+    if (!realpath(out, real)) return -2;
+    if (*root && !realpath(root, top)) return -2;
+    for (;;) {
+        if (stat(real, &st) != 0 || (st.st_mode & 022) ||
+            (st.st_uid != 0 && !(*root && st.st_uid == geteuid())))
+            return -2;
+        if (strcmp(real, top) == 0 || strcmp(real, "/") == 0) break;
+        char *slash = strrchr(real, '/');
+        if (slash == real) slash[1] = '\0';
+        else *slash = '\0';
+    }
+    /* hand back the checked path, not the one that resolved to it: a path
+     * with no symlink in it, all of it root's, is the file inst_load opens */
+    if (!realpath(out, real)) return -2;
+    snprintf(out, n, "%s", real);
+    return 0;
 }
 
 /* specifiers in one word; NULL = one this runner doesn't know */
@@ -754,8 +779,18 @@ __attribute__((unused)) static const char *inst_load(const char *path, const cha
     char before[INST_MAX_WANTS * 2][256];
     int np = 0, ns = 0, npost = 0, nbefore = 0, oneshot = 0, i;
     char line[2048], sect[64] = "";
-    FILE *f = fopen(path, "r");
-    if (!f) return "unreadable";
+    struct stat st;
+    /* the path inst_template checked; no symlink, and the same checks on
+     * what was opened, so the file read is the file that was judged */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return "unreadable";
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 022) ||
+        (st.st_uid != 0 && !(getenv("SCHEMA_UNIT_ROOT") && st.st_uid == geteuid()))) {
+        close(fd);
+        return "a file that changed under the trust check";
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return "unreadable"; }
     memset(u, 0, sizeof *u);
     while (fgets(line, sizeof line, f)) {
         char *k = line, *v, *e;
@@ -989,7 +1024,17 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
     const char *why, *dir;
     if (inst_split(unit, prefix, sizeof prefix, inst, sizeof inst) != 0) return -1;
     snprintf(name, sizeof name, "%s@%s.service", prefix, inst);
-    if (inst_template(prefix, inst, path, sizeof path) != 0) {
+    int t = inst_template(prefix, inst, path, sizeof path);
+    if (t == -2) {
+        shim_note(LOG_WARNING, "%s: not run, %s or a directory above it is not root-owned "
+                  "or is writable by others", name, path);
+        return 0;
+    }
+    if (t == -3) {
+        shim_note(LOG_WARNING, "%s: not run, the template is masked%s", name, "");
+        return 0;
+    }
+    if (t != 0) {
         shim_note(LOG_WARNING, "%s: no template unit, or one with a drop-in; not run", name, NULL);
         return 0;
     }

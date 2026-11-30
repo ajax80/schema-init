@@ -1,8 +1,11 @@
 # Threat model
 
 What schema-init defends, against whom, where the trust boundaries are, and what
-holds them. Written against master `1431e6f` (2026-11-25). When a boundary below
-changes, this file changes in the same PR (see the checklist at the end).
+holds them. First written against master `1431e6f` (2026-11-25); brought up to
+date with master `b6d18d3` (2026-11-30): the systemctl shim's template-instance
+runner, `stdout=`/`stderr=` files and `dir_owner=`, and the release artifacts.
+When a boundary below changes, this file changes in the same PR (see the
+checklist at the end).
 
 schema-init is PID 1 and also replaces logind, udev and the D-Bus broker. A bug in
 any of them can hand out root, a device, or the power button. Its users are
@@ -30,8 +33,9 @@ desktops and small servers; none of it is meant to face the network.
 | **A2** | code running as a service's user, or as root with a reduced capability set | a compromised daemon; a buggy service |
 | **A3** | a lingering user with no session | background jobs left behind after logout |
 | **A4** | a crafted **boot entry or root filesystem** that verify is asked to inspect | a snapshot entry, or a foreign root on another disk |
-| **A5** | a crafted **unit file** in any installed package | a systemd unit from a third-party RPM: the package's file trigger imports it as root with no admin step |
+| **A5** | a crafted **unit file** in any installed package | a systemd unit from a third-party RPM: the package's file trigger imports it as root with no admin step; a template unit's commands, which the systemctl shim runs as root when a scriptlet starts an instance of it |
 | **A6** | physical access to the console | out of scope beyond the session rules below |
+| **A7** | a **pull request**, or a compromised download path | a contributor's PR code in CI; a mirror or CDN serving other bytes for a release or the ISO's Fedora base |
 
 Out of scope: an attacker who already has root and holds no boundary the project
 claims; the network (nothing here listens, see below); bugs in the software
@@ -52,6 +56,7 @@ schema-init launches; the kernel.
 | `schema-udev` | root | kernel uevents; rules files | netlink group 1, sender pid 0 only (`schema-udev.c:59`); rules from root-owned dirs |
 | `schema-coredump` | root, as `core_pattern` pipe | a crashing process's `/proc/<pid>/comm`, `exe`, `cmdline` and `cgroup` (A1, A2); the core itself is streamed into zstd unparsed | the kernel pipe |
 | `schema-user` | the user | that user's own `.svc` files | `$XDG_RUNTIME_DIR/schema-user/services` |
+| systemctl shim, template-instance runner (`systemctl_shim.h` `inst_*`) | root: whoever runs `systemctl start/restart foo@bar` (in practice package scriptlets, e.g. `95-akmodsposttrans.install`); a non-root caller can't take the instance lock in `/run/schema-init/instances`, so nothing runs (pointing the test hooks at its own directories, it runs its own template as itself: no privilege) | the template `foo@.service` from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` `systemd/system` (A5), and the units its `Wants=` names | files on disk; state and locks in `/run/schema-init/instances` (root 0755, locks 0600) |
 | `schema-import` | root: run by an admin, **and by RPM file triggers** whenever any package installs a unit or a D-Bus service file | systemd unit files and D-Bus `.service` files (A5) | files on disk |
 | passwordless sudo grants | root | argv to `schema-flip-apply` (ISO, the login user, 20 subcommands) and `schema-migrate` (`%wheel`, 10 flags), plus the state they read | `/etc/sudoers.d/schema-flip`, `/etc/sudoers.d/schema-wizard` |
 | socket activation (`listen=`) | root binds, hands off | none read by PID 1 | the admin chooses the port; the fd goes to the service unread |
@@ -109,13 +114,60 @@ ioctl handles. `listen=` binds what the admin configured and passes it on.
   `DynamicUser=` maps to `dynamic_user=1`, an allocated
   uid (#540), with a warning that the two settings it implies, RemoveIPC and
   RestrictSUIDSGID, are not added. Secrets are no longer copied 0600 → 0644 (#477).
-- **`exec=`:** runs through `execv`, with no PATH search. A relative path is a
+- **`exec=`:** runs through `execv`, with no PATH search. A relative path is
   refused at load, and verify fails the next boot on it. A service already
   running with one is kept through a re-exec or reload, with a warning (#596).
+- **`dir_owner=`** (#605): the `*Directory=` trees PID 1 creates and hands to
+  another owner are chowned with `O_NOFOLLOW` opens and `AT_SYMLINK_NOFOLLOW`,
+  never following a symlink or crossing into another mount (`chown_tree`).
+- **Residual, `stdout=`/`stderr=` files** (#613): `file:`, `append:` and
+  `truncate:` paths are opened in the child **as root, before the uid drop**,
+  following symlinks, with `O_CREAT` and mode 0644, as systemd does. A path
+  inside a directory the service's own user can write lets that user point
+  root's open (and `truncate:`) at another file. Keep such paths in root-owned
+  directories.
 - **Residual:** the RPM file trigger imports every unit a package ships, as root,
   with no admin step. A package that ships a hostile unit gets a service doing
   what the unit says, as it would under systemd. The importer is a translator,
   not a vetting tool.
+
+### The systemctl shim's template-instance runner (A5)
+
+schema-import skips templates, so `systemctl start foo@bar.service` has no `.svc`.
+Package scriptlets start them anyway (akmods builds kmods for a new kernel with
+`systemctl restart akmods@<kver>.service --no-block`), so the shim runs such an
+instance itself, as root, as systemd's manager would (#617, #625).
+
+- **What it trusts:** the template file from the four systemd system unit
+  directories, in systemd's order. The regular file it resolves to (through any
+  symlink) must be root-owned and not group- or world-writable, and so must
+  every directory above it, or it is refused (#626). A masked template is
+  refused as masked. A
+  drop-in or a concrete `foo@bar.service` refuses the unit rather than being
+  half-applied.
+- **What it runs:** only `Type=oneshot` with `Description`, `Documentation`,
+  `After`, `Before`, `Wants`, `Type`, `RemainAfterExit` and
+  `ExecStartPre/ExecStart/ExecStartPost`. Anything else, `User=` and every
+  sandboxing key included, refuses the unit. Exec lines must name an absolute
+  path. `$VAR`, unknown specifiers and escapes, and the `+ ! @ :` prefixes are
+  refused rather than approximated. Commands run as root with all capabilities
+  (what systemd does for a unit with no `User=`), a clean environment (`PATH`,
+  `LANG`), cwd `/`, stdin `/dev/null`, output to a 0640 root log.
+- **`Wants=`:** starts other units as `systemctl start` would: another
+  template instance by this same runner (the same checks), a unit with a `.svc`
+  through PID 1's control socket, anything else not at all. Followed four deep.
+- **`stop`:** signals only the process group named in the job's pid file,
+  which root writes in a root-owned directory and removes **before** reaping the
+  child, so the pid can't be reused under it. SIGTERM, SIGKILL after 90 s.
+- **Environment:** `SCHEMA_UNIT_ROOT`, `SCHEMA_INSTANCE_RUN_DIR`,
+  `SCHEMA_INSTANCE_LOG`, `SCHEMA_INSTANCE_STOP_SEC` (and `SCHEMA_CTL`, as before)
+  are test hooks honoured in production: the shim trusts root's environment.
+  `sudo` resets it by default.
+- **Residual:** a package's template unit gets its commands run as root with no
+  admin step, when a scriptlet asks. The package's scriptlets already run as
+  root, so this is no new privilege, and it is what systemd does. A start has no
+  timeout (a oneshot's default under systemd too): a hung job holds its instance
+  until `stop` or reboot.
 
 ### `schema-ctl verify` and the boot entries it inspects (A4)
 
@@ -243,6 +295,26 @@ never boot, so their `init=` is untrusted.
   trigger without a password. A bug in how those programs read their argv or
   state is root for that group.
 
+### Release artifacts (A7)
+
+- **What a release carries and how it is checked:** `docs/verifying-releases.md`.
+  The source tarball and `SHA256SUMS` are attested by `release.yml`, the debs by
+  `deb.yml`, and from v0.4.38 the ISO by `iso.yml`, all in GitHub's transparency
+  log under this repository's workflow identity. RPMs are signed by COPR.
+- **PR code in CI** (#623, #624): every PR builds the ISO in a privileged
+  container, so that job holds no `id-token` or `attestations` permission. The
+  attestation is a job of its own that runs only for a `v*` tag, on the bytes
+  the build kept. A fork's PR gets a read-only token and no OIDC token anyway.
+- **Download paths:** the ISO's Fedora netinst base is pinned by SHA-256 in
+  `iso.yml`; a mirror serving other bytes fails the build. `release.yml`
+  attaches the ISO the release test installed: one already attached wins, else
+  the tag's only green `iso.yml` run whose build job ran once (a re-run would
+  be other bytes).
+- **Residual:** anyone with write access to the repository can change the
+  workflows, and an attestation then vouches for the changed workflow. RPMs,
+  the armhf deb and the ISO aren't checked for reproducibility. A `--source-ref`
+  is needed to tie an attestation to a tag.
+
 ### PID 1 availability (everyone)
 
 - PID 1's umask is forced to 022, because an initrd's systemd hands over umask 0,
@@ -285,6 +357,9 @@ Every boundary fix needs a test that fails without the fix.
 | #572 logind extra-name bus policy | logind / D-Bus | `tests/test_logind_authz.py` |
 | #583 lingering-user authz opt-in | logind | `tests/test_logind_authz.py` (`linger_case`) |
 | #590 verify sandbox | verify | `sudo make verify-sandbox-live` (18 hostile probes and an unbuildable-sandbox case), CI job `verify-sandbox` |
+| #625 template runner: `stop` ends a running job (SIGTERM/SIGKILL its group, no re-mark active), Ctrl-C doesn't leave it running unlocked, a stale stop mark can't wedge the instance | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`; each case checked to fail with its fix reverted |
+| #626 template (resolved through symlinks) and every directory above it must be root-owned and not writable by others | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`: a 0666 template, a 0777 directory, and a symlink into a 0777 directory are refused |
+| #624 ISO attestation outside the privileged PR build | CI | none automated; checked by dispatch run 46483046804 (`gh attestation verify` passes, a fake ISO fails) |
 
 The three added in #600 were each checked to fail with their fix removed. `test_ctl_gate.c`
 covers only the allowlist; the engine calling it is covered by the QEMU boot, so a run without
@@ -294,11 +369,11 @@ CI runs it as an unprivileged user.
 ## Checklist for a change to privileged code
 
 For any change to PID 1, schema-logind, schema-systemd1, schema-dbus,
-schema-udev, schema-coredump, verify, or anything else running as root on
-another party's input:
+schema-udev, schema-coredump, verify, the systemctl shim, the release workflows,
+or anything else running as root on another party's input:
 
 1. **Name the boundary.** Which row of the components table does this touch?
-   Who is on the other side (A1–A5)?
+   Who is on the other side (A1–A7)?
 2. **Identity from the kernel only:** `SO_PEERCRED`, `SCM_CREDENTIALS`, D-Bus
    `GetConnectionUnixUser`, cgroups. Never a uid, pid or name from the message.
 3. **Fail closed.** An error or an unknown caller is a denial, and an unknown
@@ -332,3 +407,5 @@ covered by tests:
    setup in `service.c`, `caps.c`, `ns.c`, `seccomp.c`, `landlock.c`).
 7. The passwordless sudo targets (`schema-flip-apply`, `schema-migrate`) and
    schema-import as run by RPM file triggers.
+8. The systemctl shim's template-instance runner: Exec-line parsing
+   (`inst_parse_exec`), its locks, pid and stop files, and `Wants=` recursion.
