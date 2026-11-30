@@ -24,7 +24,7 @@ Two deliberate safety stances:
 
 ## Base ISO: netinst, not Live
 
-Use **`Fedora-Everything-Netinst-x86_64-44-*.iso`**, not a Live spin.
+Use **`Fedora-Everything-netinst-x86_64-44-*.iso`**, not a Live spin.
 
 - netinst boots *straight into Anaconda*, so `inst.ks` + `%post` run the standard,
   documented way.
@@ -45,6 +45,7 @@ Fedora mirrors).
 | `firstboot-flip-wizard.sh` | yad/GTK guided udev-flip wizard (two-phase, novice language) |
 | `schema-udev-flip-healthcheck.sh` | headless oneshot that auto-rolls-back a bad flip before the desktop |
 | `build-iso.sh` | `mkksiso` wrapper — builds binaries, stages payload, injects the kickstart |
+| `check-iso.sh` | checks a built ISO without booting it: `inst.ks` on every boot entry (BIOS, UEFI, and the El Torito EFI image), the kickstart and payload present |
 
 ## Build
 
@@ -53,7 +54,7 @@ Fedora mirrors).
 sudo dnf install -y lorax          # provides mkksiso
 
 # build (arg 1 = base netinst ISO, arg 2 = output):
-./build-iso.sh ~/Downloads/Fedora-Everything-Netinst-x86_64-44-1.7.iso \
+./build-iso.sh ~/Downloads/Fedora-Everything-netinst-x86_64-44-1.7.iso \
                ~/schema-netinst44-installer.iso
 ```
 
@@ -62,14 +63,23 @@ plus the flip tooling and generic service rail into a payload, and runs
 `mkksiso --ks schema.ks --add <payload>` (the `mkksiso` step needs sudo for
 `mkefiboot`; output ownership is handed back to you).
 
-### Verify the wiring (optional)
+### Check it
 
 ```sh
-xorriso -indev ~/schema-netinst44-installer.iso -ls /schema/        # payload present
-# inst.ks appended to every boot entry, UEFI + BIOS:
-sudo mount -o loop,ro ~/schema-netinst44-installer.iso /mnt/x
-grep inst.ks /mnt/x/EFI/BOOT/grub.cfg /mnt/x/boot/grub2/grub.cfg ; sudo umount /mnt/x
+./check-iso.sh ~/schema-netinst44-installer.iso
 ```
+
+No root needed. Besides both `grub.cfg` files it reads the El Torito EFI image,
+which carries its own `grub.cfg` copy: a build that skipped `mkefiboot` boots
+UEFI without `inst.ks` and still looks right from the ISO tree.
+
+### In CI
+
+`.github/workflows/iso.yml` runs both scripts on every PR, in a privileged
+`fedora:44` container (`mkefiboot` loop-mounts), over the netinst pinned by its
+SHA-256. On a `v*` tag it also attests the ISO and keeps it as the `iso`
+artifact. That is the ISO to install-test before publishing the release, and the
+one `release.yml` attaches.
 
 ## Write to USB
 

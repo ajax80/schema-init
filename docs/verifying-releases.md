@@ -5,7 +5,7 @@ schema-init runs as PID 1, so it's worth checking that what you install is what 
 | You got it from | What proves it | Who holds the key |
 |---|---|---|
 | The GitHub release: source tarball, debs | A build attestation: GitHub signs "this file was built from commit X by workflow Y" | GitHub Actions, for this repository (no personal key) |
-| The GitHub release: the ISO | Its line in `SHA256SUMS`, and `SHA256SUMS` carries a build attestation | The same. See [the ISO](#the-iso) for what that does and doesn't prove |
+| The GitHub release: the ISO | A build attestation (from v0.4.38), and its line in `SHA256SUMS` | The same. See [the ISO](#the-iso) |
 | `dnf` (COPR) | COPR's signature on every RPM, checked by `dnf` | Fedora COPR |
 | `apt` (Raspberry Pi repo) | The repository's signed `InRelease`, checked by `apt` | The project's apt signing key |
 
@@ -45,13 +45,16 @@ There's no SBOM for the RPMs or the ISO yet.
 
 ## The ISO
 
-The installer ISO is built on the maintainer's own machine, not in CI, so nothing can attest how it was built. What the release does prove:
+From v0.4.38 the installer ISO is built in CI. `iso.yml` runs [`distros/fedora-installer/build-iso.sh`](../distros/fedora-installer/README.md) on the tag, in a `fedora:44` container, over the Fedora 44 netinst pinned by its SHA-256. It checks the result with `check-iso.sh`, attests it, and keeps it. That ISO is the one the release test installs before the release is published, and the one `release.yml` attaches.
 
-- `SHA256SUMS` is written by `release.yml` at the moment the release is published. It reads the ISO from the release and hashes it.
-- `SHA256SUMS` carries a build attestation from that workflow, naming the tag and its commit.
-- The workflow can be run again for a release (to redo a failed run), but a redo refuses to go on if any file already listed in `SHA256SUMS` has changed. So a swapped ISO can't be re-pinned that way.
+```sh
+gh attestation verify schema-netinst44-installer-v0.4.38-<commit>.iso -R ajax80/schema-init \
+    --source-ref refs/tags/v0.4.38
+```
 
-So `sha256sum -c SHA256SUMS` plus `gh attestation verify SHA256SUMS -R ajax80/schema-init --source-ref refs/tags/<tag>` prove the ISO is the one that was there when the release was published. Someone with write access to the repository could still change the workflow itself, and the attestation would show that changed workflow. They don't prove what went into the ISO. For that, build your own from the tag with [`distros/fedora-installer/build-iso.sh`](../distros/fedora-installer/README.md) and compare what it installs.
+The output names `iso.yml` and the commit. Someone with write access to the repository could change the workflow itself, and the attestation would show that changed workflow. The ISO isn't checked for reproducibility. To check what went into it, build your own from the tag with `build-iso.sh` and compare what it installs.
+
+Releases before v0.4.38 carry an ISO built on the maintainer's own machine, with no attestation and, before v0.4.38, no `SHA256SUMS`.
 
 ## RPMs (dnf, COPR)
 

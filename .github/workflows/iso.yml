@@ -1,0 +1,91 @@
+name: iso
+
+# The Fedora installer ISO, built by distros/fedora-installer/build-iso.sh as on the
+# maintainer's machine. Every PR builds and checks it (no artifact: 1.2 GB). A v* tag
+# builds it, checks it, attests it and keeps it as an artifact: that is the ISO the
+# release test installs (ISO install + both wizard flips) and, once the release is
+# published, the one release.yml attaches. workflow_dispatch builds one to try.
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # pinned: a respin or a mirror serving other bytes fails the build, not the install
+  BASE: Fedora-Everything-netinst-x86_64-44-1.7.iso
+  BASE_SHA256: bd285201494dd0ba09b54d05ac707de1401668b8512a573edb5922dcf9d7067e
+  BASE_URLS: >-
+    https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Everything/x86_64/iso
+    https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/44/Everything/x86_64/iso
+
+jobs:
+  iso:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    # mkksiso's mkefiboot loop-mounts the EFI boot image: root, and a privileged
+    # container to reach the loop devices
+    container:
+      image: registry.fedoraproject.org/fedora:44
+      options: --privileged
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # git before checkout, or checkout falls back to a tarball with no history
+      # for make srpm's rev-list --count
+      - name: git
+        run: dnf -y -q --disablerepo=fedora-cisco-openh264 install git-core
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: build deps
+        run: >
+          dnf -y -q --disablerepo=fedora-cisco-openh264 install lorax xorriso mtools rpm-build
+          gcc make glibc-static libacl-devel dbus-devel libzstd-devel pkgconf-pkg-config cargo python3 zstd
+      # the container's /dev is a snapshot with no udev: losetup --find gets a free
+      # index from /dev/loop-control, then needs the /dev/loopN node to open
+      - name: loop nodes
+        run: for i in $(seq 0 63); do [ -e /dev/loop$i ] || mknod -m660 /dev/loop$i b 7 $i; done
+      - uses: actions/cache@v6
+        with:
+          path: base
+          key: iso-base-${{ env.BASE_SHA256 }}
+      - name: base ISO
+        run: |
+          mkdir -p base
+          if ! echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet 2>/dev/null; then
+              for u in $BASE_URLS; do
+                  curl -fL --retry 3 -o "base/$BASE" "$u/$BASE" &&
+                      echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet && break
+                  rm -f "base/$BASE"
+              done
+          fi
+          [ -f "base/$BASE" ] || { echo "no mirror served $BASE with sha256 $BASE_SHA256"; exit 1; }
+      - name: build
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          name=schema-netinst44-installer-$(git describe --tags --exact-match 2>/dev/null || echo dev)-$(git rev-parse --short=7 HEAD).iso
+          distros/fedora-installer/build-iso.sh "base/$BASE" "$PWD/out/$name"
+          echo "ISO=out/$name" >> "$GITHUB_ENV"
+      - name: check
+        run: distros/fedora-installer/check-iso.sh "$ISO"
+      - name: sha256
+        run: (cd out && sha256sum -- *.iso | tee SHA256SUMS)
+      # signed by this workflow's identity: `gh attestation verify <iso> -R ajax80/schema-init`
+      - if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: ${{ env.ISO }}
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: iso
+          path: out/
+          # an ISO does not compress
+          compression-level: 0
+          retention-days: 90

@@ -3,7 +3,7 @@
 # Uses mkksiso (from lorax); the user still gets the real Anaconda GUI, schema.ks
 # only adds a silent %post and a first-boot wizard.
 #
-#   ./build-iso.sh /path/to/Fedora-Everything-Netinst-x86_64-44-1.7.iso [out.iso]
+#   ./build-iso.sh /path/to/Fedora-Everything-netinst-x86_64-44-1.7.iso [out.iso]
 #
 # NOTE: some Fedora ISOs carry duplicate case-variant EFI files (bootx64.efi +
 # BOOTX64.EFI) that make mkksiso's mkefiboot fail with "File exists". If that
