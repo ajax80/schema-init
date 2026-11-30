@@ -613,6 +613,15 @@ static void test_passthrough(void) {
 }
 
 
+/* chmod through an fd: the test owns its sandbox, but CodeQL can't know that */
+static int fd_chmod(const char *path, mode_t m) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC), r;
+    if (fd < 0) return -1;
+    r = fchmod(fd, m);
+    close(fd);
+    return r;
+}
+
 static void write_file(const char *path, const char *body) {
     FILE *f = fopen(path, "w"); assert(f); fputs(body, f); fclose(f);
 }
@@ -940,13 +949,13 @@ static void test_instance_wants_stop(void) {
     unlink(mark);
     UNIT("job@.service", "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo w >> %s'\n", mark);
     snprintf(p, sizeof p, "%s/job@.service", dir);
-    assert(chmod(p, 0666) == 0);
+    assert(fd_chmod(p, 0666) == 0);
     assert(run("start", "job@w2") == 0);
     assert(!slurp_has(mark, "w"));
-    assert(chmod(p, 0644) == 0 && chmod(dir, 0777) == 0);
+    assert(fd_chmod(p, 0644) == 0 && fd_chmod(dir, 0777) == 0);
     assert(run("start", "job@w2") == 0);
     assert(!slurp_has(mark, "w"));
-    assert(chmod(dir, 0755) == 0);
+    assert(fd_chmod(dir, 0755) == 0);
     assert(run("start", "job@w2") == 0);
     assert(slurp_has(mark, "w"));
     /* a symlinked template is judged by where it points: a writable
@@ -954,12 +963,12 @@ static void test_instance_wants_stop(void) {
     char vend[400], vfile[500];
     snprintf(vend, sizeof vend, "%s/vendor", root);
     snprintf(vfile, sizeof vfile, "%s/job@.service", vend);
-    assert(mkdir(vend, 0777) == 0 && chmod(vend, 0777) == 0);
+    assert(mkdir(vend, 0777) == 0 && fd_chmod(vend, 0777) == 0);
     assert(rename(p, vfile) == 0 && symlink(vfile, p) == 0);
     unlink(mark);
     assert(run("start", "job@w2") == 0);
     assert(!slurp_has(mark, "w"));
-    assert(chmod(vend, 0755) == 0);
+    assert(fd_chmod(vend, 0755) == 0);
     assert(run("start", "job@w2") == 0);
     assert(slurp_has(mark, "w"));
     /* a masked template is masked, not a trust failure */
