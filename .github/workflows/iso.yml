@@ -19,6 +19,7 @@ env:
   BASE: Fedora-Everything-netinst-x86_64-44-1.7.iso
   BASE_SHA256: bd285201494dd0ba09b54d05ac707de1401668b8512a573edb5922dcf9d7067e
   BASE_URLS: >-
+    https://download.fedoraproject.org/pub/fedora/linux/releases/44/Everything/x86_64/iso
     https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Everything/x86_64/iso
     https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/44/Everything/x86_64/iso
 
@@ -60,7 +61,7 @@ jobs:
           mkdir -p base
           if ! { [ -f "base/$BASE" ] && echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet; }; then
               for u in $BASE_URLS; do
-                  curl -fL --retry 3 -o "base/$BASE" "$u/$BASE" &&
+                  curl -fsSL --retry 5 --retry-all-errors -C - -o "base/$BASE" "$u/$BASE" &&
                       echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet && break
                   rm -f "base/$BASE"
               done
