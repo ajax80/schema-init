@@ -689,6 +689,10 @@ __attribute__((unused)) static int inst_template(const char *prefix, const char 
         if (slash == real) slash[1] = '\0';
         else *slash = '\0';
     }
+    /* hand back the checked path, not the one that resolved to it: a path
+     * with no symlink in it, all of it root's, is the file inst_load opens */
+    if (!realpath(out, real)) return -2;
+    snprintf(out, n, "%s", real);
     return 0;
 }
 
@@ -775,8 +779,18 @@ __attribute__((unused)) static const char *inst_load(const char *path, const cha
     char before[INST_MAX_WANTS * 2][256];
     int np = 0, ns = 0, npost = 0, nbefore = 0, oneshot = 0, i;
     char line[2048], sect[64] = "";
-    FILE *f = fopen(path, "r");
-    if (!f) return "unreadable";
+    struct stat st;
+    /* the path inst_template checked; no symlink, and the same checks on
+     * what was opened, so the file read is the file that was judged */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return "unreadable";
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 022) ||
+        (st.st_uid != 0 && !(getenv("SCHEMA_UNIT_ROOT") && st.st_uid == geteuid()))) {
+        close(fd);
+        return "a file that changed under the trust check";
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return "unreadable"; }
     memset(u, 0, sizeof *u);
     while (fgets(line, sizeof line, f)) {
         char *k = line, *v, *e;
