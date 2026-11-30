@@ -58,7 +58,7 @@ jobs:
       - name: base ISO
         run: |
           mkdir -p base
-          if ! echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet 2>/dev/null; then
+          if ! { [ -f "base/$BASE" ] && echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet; }; then
               for u in $BASE_URLS; do
                   curl -fL --retry 3 -o "base/$BASE" "$u/$BASE" &&
                       echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet && break
@@ -69,6 +69,7 @@ jobs:
       - name: build
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mkdir out
           name=schema-netinst44-installer-$(git describe --tags --exact-match 2>/dev/null || echo dev)-$(git rev-parse --short=7 HEAD).iso
           distros/fedora-installer/build-iso.sh "base/$BASE" "$PWD/out/$name"
           echo "ISO=out/$name" >> "$GITHUB_ENV"
