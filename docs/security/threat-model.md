@@ -356,7 +356,7 @@ Every boundary fix needs a test that fails without the fix.
 | #583 lingering-user authz opt-in | logind | `tests/test_logind_authz.py` (`linger_case`) |
 | #590 verify sandbox | verify | `sudo make verify-sandbox-live` (18 hostile probes and an unbuildable-sandbox case), CI job `verify-sandbox` |
 | #625 template runner: `stop` ends a running job (SIGTERM/SIGKILL its group, no re-mark active), Ctrl-C doesn't leave it running unlocked, a stale stop mark can't wedge the instance | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`; each case checked to fail with its fix reverted |
-| template must be root-owned and not writable by others (this PR) | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`: a 0666 template, then a 0777 directory, are refused |
+| #626 template must be root-owned and not writable by others | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`: a 0666 template, then a 0777 directory, are refused |
 | #624 ISO attestation outside the privileged PR build | CI | none automated; checked by dispatch run 46483046804 (`gh attestation verify` passes, a fake ISO fails) |
 
 The three added in #600 were each checked to fail with their fix removed. `test_ctl_gate.c`
