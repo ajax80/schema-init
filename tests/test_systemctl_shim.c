@@ -819,6 +819,127 @@ static void test_instance_run(void) {
     unsetenv("SCHEMA_INSTANCE_RUN_DIR");
 }
 
+/* Wants= starts the wanted units, before the job unless also in Before=;
+ * best effort; a cycle ends. stop ends a running job, which then stays
+ * inactive. */
+static void test_instance_wants_stop(void) {
+    char root[300], dir[400], mark[400], log[400], rdir[400], p[500], body[1200], cmd[600];
+    setup_sandbox();
+    make_ctl_stub("none");
+    snprintf(root, sizeof root, "%s/root", sandbox);
+    snprintf(dir, sizeof dir, "%s/usr/lib/systemd/system", root);
+    snprintf(cmd, sizeof cmd, "mkdir -p %s %s/etc/systemd/system", dir, root);
+    assert(system(cmd) == 0);
+    setenv("SCHEMA_UNIT_ROOT", root, 1);
+    snprintf(log, sizeof log, "%s/inst.log", sandbox);
+    setenv("SCHEMA_INSTANCE_LOG", log, 1);
+    snprintf(rdir, sizeof rdir, "%s/run-inst", sandbox);
+    setenv("SCHEMA_INSTANCE_RUN_DIR", rdir, 1);
+    snprintf(mark, sizeof mark, "%s/mark", sandbox);
+#define UNIT(n, fmt, ...) do { snprintf(p, sizeof p, "%s/%s", dir, n); \
+        snprintf(body, sizeof body, fmt, __VA_ARGS__); write_file(p, body); } while (0)
+
+    UNIT("dep@.service", "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo dep %%i >> %s'\n", mark);
+    UNIT("late@.service", "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo late %%i >> %s'\n", mark);
+    UNIT("bad@.service", "[Service]\nType=oneshot\nExecStart=/bin/false\n%s", "");
+    UNIT("job@.service",
+        "[Unit]\nWants=dep@%%i.service late@%%i.service\nWants=bad@x.service x.target\n"
+        "After=dep@%%i.service\nBefore=late@%%i.service\n"
+        "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo job %%i >> %s'\n", mark);
+    /* a wanted .svc schema-init manages is started through it */
+    snprintf(p, sizeof p, "%s/svc/real.svc", sandbox);
+    write_file(p, "name=real\n");
+    UNIT("j2@.service", "[Unit]\nWants=real.service\n[Service]\nType=oneshot\nExecStart=/bin/true\n%s", "");
+
+    assert(run("start", "job@k") == 0);
+    assert(slurp_has(mark, "dep k\njob k\nlate k\n"));
+    assert(run("start", "j2@k") == 0);
+    assert(ctl_log_has("start real"));
+
+    /* --no-block: the wanted units run in the detached job, still first */
+    unlink(mark);
+    assert(run3("start", "--no-block", "job@n") == 0);
+    int tries;
+    for (tries = 0; tries < 100 && !slurp_has(mark, "late n"); tries++) usleep(20000);
+    assert(slurp_has(mark, "dep n\njob n\nlate n\n"));
+
+    /* a job that fails starts nothing from Before= */
+    unlink(mark);
+    UNIT("job@.service", "[Unit]\nWants=late@%%i.service\nBefore=late@%%i.service\n"
+         "[Service]\nType=oneshot\nExecStart=/bin/false\n%s", "");
+    assert(run("start", "job@f") == 1);
+    assert(!slurp_has(mark, "late"));
+
+    /* a cycle ends, and each runs */
+    unlink(mark);
+    UNIT("ca@.service", "[Unit]\nWants=cb@%%i.service\n[Service]\nType=oneshot\n"
+         "ExecStart=/bin/sh -c 'echo ca >> %s'\n", mark);
+    UNIT("cb@.service", "[Unit]\nWants=ca@%%i.service\n[Service]\nType=oneshot\n"
+         "ExecStart=/bin/sh -c 'echo cb >> %s'\n", mark);
+    pid_t cy = fork();
+    assert(cy >= 0);
+    if (cy == 0) { alarm(20); _exit(run("start", "ca@1")); }
+    int st;
+    assert(waitpid(cy, &st, 0) == cy && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    assert(slurp_has(mark, "ca") && slurp_has(mark, "cb"));
+
+    /* a specifier the runner doesn't know refuses the unit */
+    unlink(mark);
+    UNIT("job@.service", "[Unit]\nWants=dep@%%H.service\n[Service]\nType=oneshot\n"
+         "ExecStart=/bin/sh -c 'echo job >> %s'\n", mark);
+    assert(run("start", "job@h") == 0);
+    assert(!slurp_has(mark, "job"));
+
+    /* stop of a running --no-block job: its command is killed, the rest
+     * never run, RemainAfterExit doesn't mark it active, start runs it again */
+    char pidf[400];
+    snprintf(pidf, sizeof pidf, "%s/sleeper.pid", sandbox);
+    unlink(mark);
+    UNIT("job@.service", "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+         "ExecStart=/bin/sh -c 'echo $$$$ > %s; echo began >> %s; exec sleep 30'\n"
+         "ExecStartPost=/bin/sh -c 'echo post >> %s'\n", pidf, mark, mark);
+    unlink(pidf);
+    assert(run3("start", "--no-block", "job@s") == 0);
+    for (tries = 0; tries < 100 && !slurp_has(mark, "began"); tries++) usleep(20000);
+    assert(slurp_has(mark, "began"));
+    FILE *f = fopen(pidf, "r");
+    int sp = 0;
+    assert(f && fscanf(f, "%d", &sp) == 1 && sp > 1);
+    fclose(f);
+    time_t t0 = time(NULL);
+    assert(run("stop", "job@s") == 0);
+    assert(time(NULL) - t0 < 5);
+    assert(kill(sp, 0) != 0);
+    usleep(200000);
+    assert(!slurp_has(mark, "post"));
+    snprintf(p, sizeof p, "%s/job@s.service.active", rdir);
+    assert(access(p, F_OK) != 0);
+    snprintf(p, sizeof p, "%s/job@s.service.stop", rdir);
+    assert(access(p, F_OK) != 0);
+    assert(slurp_has(log, "job@s.service: stopped"));
+    unlink(mark);
+    UNIT("job@.service", "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+         "ExecStart=/bin/sh -c 'echo again >> %s'\n", mark);
+    assert(run("start", "job@s") == 0);
+    assert(slurp_has(mark, "again"));
+
+    /* stop of a blocking start: that start returns failed */
+    UNIT("job@.service", "[Service]\nType=oneshot\nExecStart=/bin/sleep 30\n%s", "");
+    pid_t bg = fork();
+    assert(bg >= 0);
+    if (bg == 0) _exit(run("start", "job@b"));
+    snprintf(p, sizeof p, "%s/job@b.service.pid", rdir);
+    for (tries = 0; tries < 100 && access(p, F_OK) != 0; tries++) usleep(20000);
+    t0 = time(NULL);
+    assert(run("stop", "job@b") == 0);
+    assert(time(NULL) - t0 < 5);
+    assert(waitpid(bg, &st, 0) == bg && WIFEXITED(st) && WEXITSTATUS(st) == 1);
+#undef UNIT
+    unsetenv("SCHEMA_UNIT_ROOT");
+    unsetenv("SCHEMA_INSTANCE_LOG");
+    unsetenv("SCHEMA_INSTANCE_RUN_DIR");
+}
+
 int main(void) {
     test_strip_suffix();
     test_supported();
@@ -842,6 +963,7 @@ int main(void) {
     printf("user systemctl-shim tests passed\n");
     test_instance_parse();
     test_instance_run();
+    test_instance_wants_stop();
     printf("instance systemctl-shim tests passed\n");
     return 0;
 }
