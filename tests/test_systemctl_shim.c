@@ -914,8 +914,6 @@ static void test_instance_wants_stop(void) {
     assert(!slurp_has(mark, "post"));
     snprintf(p, sizeof p, "%s/job@s.service.active", rdir);
     assert(access(p, F_OK) != 0);
-    snprintf(p, sizeof p, "%s/job@s.service.stop", rdir);
-    assert(access(p, F_OK) != 0);
     assert(slurp_has(log, "job@s.service: stopped"));
     unlink(mark);
     UNIT("job@.service", "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
@@ -934,6 +932,64 @@ static void test_instance_wants_stop(void) {
     assert(run("stop", "job@b") == 0);
     assert(time(NULL) - t0 < 5);
     assert(waitpid(bg, &st, 0) == bg && WIFEXITED(st) && WEXITSTATUS(st) == 1);
+
+    /* a stop mark left over from a job that is over doesn't stop the next one */
+    snprintf(p, sizeof p, "%s/job@m.service.stop", rdir);
+    write_file(p, "");
+    unlink(mark);
+    UNIT("job@.service", "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo fresh >> %s'\n", mark);
+    assert(run("start", "job@m") == 0);
+    assert(slurp_has(mark, "fresh"));
+
+    /* stop --no-block still ends a job that ignores SIGTERM: SIGKILL after
+     * the stop timeout (90 s; 1 s here) */
+    setenv("SCHEMA_INSTANCE_STOP_SEC", "1", 1);
+    unlink(pidf);
+    UNIT("job@.service", "[Service]\nType=oneshot\n"
+         "ExecStart=/bin/sh -c 'trap \"\" TERM; echo $$$$ > %s; while :; do sleep 0.1; done'\n", pidf);
+    assert(run3("start", "--no-block", "job@t") == 0);
+    for (tries = 0; tries < 100 && !slurp_has(pidf, "\n"); tries++) usleep(20000);
+    f = fopen(pidf, "r");
+    assert(f && fscanf(f, "%d", &sp) == 1 && sp > 1);
+    fclose(f);
+    t0 = time(NULL);
+    assert(run3("stop", "--no-block", "job@t") == 0);
+    assert(time(NULL) - t0 < 1);
+    for (tries = 0; tries < 150 && kill(sp, 0) == 0; tries++) usleep(20000);
+    assert(kill(sp, 0) != 0);
+    unsetenv("SCHEMA_INSTANCE_STOP_SEC");
+
+    /* Ctrl-C on a blocking start ends the job, not just the wait: the job
+     * must not run on without its lock */
+    unlink(pidf);
+    UNIT("job@.service", "[Service]\nType=oneshot\n"
+         "ExecStart=/bin/sh -c 'echo $$$$ > %s; exec sleep 30'\n", pidf);
+    bg = fork();
+    assert(bg >= 0);
+    if (bg == 0) _exit(run("start", "job@c"));
+    for (tries = 0; tries < 100 && !slurp_has(pidf, "\n"); tries++) usleep(20000);
+    f = fopen(pidf, "r");
+    assert(f && fscanf(f, "%d", &sp) == 1 && sp > 1);
+    fclose(f);
+    kill(bg, SIGINT);
+    assert(waitpid(bg, &st, 0) == bg && WIFEXITED(st) && WEXITSTATUS(st) == 1);
+    usleep(100000);
+    assert(kill(sp, 0) != 0);
+
+    /* a wanted instance another process is running is waited for, so After=
+     * holds; only this process's own chain (a cycle) isn't */
+    unlink(mark);
+    UNIT("dep@.service", "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'sleep 1; echo dep done >> %s'\n", mark);
+    UNIT("job@.service", "[Unit]\nWants=dep@%%i.service\nAfter=dep@%%i.service\n"
+         "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo job ran >> %s'\n", mark);
+    bg = fork();
+    assert(bg >= 0);
+    if (bg == 0) _exit(run("start", "dep@k"));
+    snprintf(p, sizeof p, "%s/dep@k.service.pid", rdir);
+    for (tries = 0; tries < 100 && access(p, F_OK) != 0; tries++) usleep(20000);
+    assert(run("start", "job@k") == 0);
+    assert(slurp_has(mark, "dep done\njob ran\n"));
+    assert(waitpid(bg, &st, 0) == bg);
 #undef UNIT
     unsetenv("SCHEMA_UNIT_ROOT");
     unsetenv("SCHEMA_INSTANCE_LOG");

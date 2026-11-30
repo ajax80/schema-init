@@ -787,7 +787,7 @@ __attribute__((unused)) static const char *inst_load(const char *path, const cha
         if (strcmp(k, "Wants") == 0 || strcmp(k, "Before") == 0) {
             int w = k[0] == 'W';
             char *tok, *save = NULL;
-            if (!*v && w) u->nwants = 0;
+            if (!*v) { if (w) u->nwants = 0; else nbefore = 0; }
             for (tok = strtok_r(v, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
                 char *x = inst_expand(tok, prefix, inst);
                 if (!x || strlen(x) >= sizeof before[0] ||
@@ -829,26 +829,52 @@ __attribute__((unused)) static const char *inst_log_path(void) {
     return (e && *e) ? e : "/var/log/schema-init/systemctl-instances.log";
 }
 
+/* a blocking start interrupted (Ctrl-C, SIGTERM to systemctl): the command
+ * is in its own group, so pass the signal on and stop the job, rather than
+ * leave it running without the lock that keeps a second start out */
+static volatile sig_atomic_t inst_cur_pg, inst_interrupted;
+static char inst_stop_path[PATH_MAX];
+static void inst_on_signal(int sig) {
+    int fd;
+    inst_interrupted = 1;
+    if (inst_cur_pg > 1) kill(-inst_cur_pg, sig);
+    if ((fd = open(inst_stop_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644)) >= 0) close(fd);
+}
+
 /* the commands in order, as systemd's manager would: clean env, cwd /, stdin
  * /dev/null, output to the log; a failure stops the rest unless '-'. Each
  * command leads a process group, named in <base>.pid while it runs, so a stop
  * can signal all of it; a stop (<base>.stop) ends the job, rc 1. */
 __attribute__((unused)) static int inst_exec_all(const struct inst_unit *u, const char *unit,
                                                  const char *base) {
+    static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
+    struct sigaction sa, old[3];
     char pidp[PATH_MAX], stopp[PATH_MAX];
-    int i, logfd = open(inst_log_path(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
+    int i, rc = 0, logfd = open(inst_log_path(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
     snprintf(pidp, sizeof pidp, "%s.pid", base);
     snprintf(stopp, sizeof stopp, "%s.stop", base);
+    snprintf(inst_stop_path, sizeof inst_stop_path, "%s", stopp);
+    inst_cur_pg = 0;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = inst_on_signal;
+    sigemptyset(&sa.sa_mask);
+    for (i = 0; i < 3; i++) {
+        sigaction(sigs[i], NULL, &old[i]);
+        /* a detached job ignores SIGHUP: keep that */
+        if (old[i].sa_handler != SIG_IGN) sigaction(sigs[i], &sa, NULL);
+    }
     for (i = 0; i <= u->ncmd; i++) {
-        if (access(stopp, F_OK) == 0) {
-            if (logfd >= 0) { dprintf(logfd, "%s: stopped\n", unit); close(logfd); }
-            return 1;
+        if (inst_interrupted || access(stopp, F_OK) == 0) {
+            if (logfd >= 0) dprintf(logfd, "%s: stopped\n", unit);
+            rc = 1;
+            break;
         }
         if (i == u->ncmd) break;
         pid_t pid = fork();
-        if (pid < 0) return 1;
+        if (pid < 0) { rc = 1; break; }
         if (pid == 0) {
             setpgid(0, 0);
+            for (int k = 0; k < 3; k++) sigaction(sigs[k], &old[k], NULL);
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) dup2(dn, 0);
             if (logfd >= 0) { dup2(logfd, 1); dup2(logfd, 2); }
@@ -862,22 +888,31 @@ __attribute__((unused)) static int inst_exec_all(const struct inst_unit *u, cons
         }
         /* both sides set it: a stop that reads the pid file must find the group */
         setpgid(pid, pid);
+        inst_cur_pg = pid;
         FILE *pf = fopen(pidp, "w");
         if (pf) { fprintf(pf, "%d\n", (int)pid); fclose(pf); }
-        int st;
-        if (waitpid(pid, &st, 0) < 0) { unlink(pidp); return 1; }
+        /* wait without reaping, drop the pid file, then reap: until then the
+         * pid can't be reused, so a stop never signals someone else's group */
+        siginfo_t si;
+        int w, st;
+        while ((w = waitid(P_PID, pid, &si, WEXITED | WNOWAIT)) < 0 && errno == EINTR) ;
         unlink(pidp);
+        inst_cur_pg = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) ;
+        if (w < 0) { rc = 1; break; }
         int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
         if (logfd >= 0)
             dprintf(logfd, "%s: %s exited %d\n", unit, u->cmd[i].argv[0],
                     WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
-        if (!ok && !u->cmd[i].ignore_fail && access(stopp, F_OK) != 0) {
-            if (logfd >= 0) close(logfd);
-            return 1;
+        /* a command a stop killed fails: the top of the loop says stopped */
+        if (!ok && !u->cmd[i].ignore_fail && !inst_interrupted && access(stopp, F_OK) != 0) {
+            rc = 1;
+            break;
         }
     }
+    for (i = 0; i < 3; i++) sigaction(sigs[i], &old[i], NULL);
     if (logfd >= 0) close(logfd);
-    return 0;
+    return rc;
 }
 
 /* /run: an instance's lock, last result and RemainAfterExit "active" mark
@@ -896,7 +931,12 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth);
 __attribute__((unused)) static void inst_want(const char *unit, const char *by, int depth) {
     char name[256];
     if (strchr(unit, '@') && inst_run_d(unit, 0, 0, depth + 1) >= 0) return;
-    if (unit_supported(unit) && !ends_with(unit, ".timer") && !ends_with(unit, ".socket")) {
+    if (ends_with(unit, ".timer") || ends_with(unit, ".socket")) {
+        /* as `systemctl start` treats them: starting would fire the job */
+        shim_note(LOG_NOTICE, "%s: wanted by %s, a timer or socket, not started", unit, by);
+        return;
+    }
+    if (unit_supported(unit)) {
         svc_name_for(unit, name, sizeof name);
         if (svc_exists(name)) {
             if (!ctl_is_active(name)) run_ctl("start", name);
@@ -910,34 +950,39 @@ __attribute__((unused)) static void inst_want(const char *unit, const char *by, 
  * while it ran leaves it inactive: RemainAfterExit marks only a finished job. */
 __attribute__((unused)) static int inst_job(const struct inst_unit *u, const char *name,
                                             const char *base, int depth) {
-    char p[PATH_MAX];
+    char p[PATH_MAX], stopp[PATH_MAX];
     int i, rc;
+    snprintf(stopp, sizeof stopp, "%s.stop", base);
     if (depth >= INST_MAX_DEPTH && u->nwants)
         shim_note(LOG_WARNING, "%s: Wants= nested too deep, not followed%s", name, NULL);
+    /* a stop while a wanted unit starts lets that unit finish, as systemd
+     * would (it is a unit of its own), and this job doesn't start */
     for (i = 0; depth < INST_MAX_DEPTH && i < u->nwants; i++)
-        if (!u->want_late[i]) inst_want(u->want[i], name, depth);
+        if (!u->want_late[i] && !inst_interrupted && access(stopp, F_OK) != 0)
+            inst_want(u->want[i], name, depth);
     rc = inst_exec_all(u, name, base);
     snprintf(p, sizeof p, "%s.rc", base);
     FILE *f = fopen(p, "w");
     if (f) { fprintf(f, "%d\n", rc); fclose(f); }
     snprintf(p, sizeof p, "%s.active", base);
     if (rc == 0 && u->remain) { int fd = open(p, O_WRONLY | O_CREAT, 0644); if (fd >= 0) close(fd); }
-    /* cleared at the end, the lock still held: any stop that saw this job
-     * running has been honoured, and the next job starts unstopped */
-    snprintf(p, sizeof p, "%s.stop", base);
-    unlink(p);
     for (i = 0; rc == 0 && depth < INST_MAX_DEPTH && i < u->nwants; i++)
-        if (u->want_late[i]) inst_want(u->want[i], name, depth);
+        if (u->want_late[i] && !inst_interrupted && access(stopp, F_OK) != 0)
+            inst_want(u->want[i], name, depth);
     return rc;
 }
+
+/* the instances whose lock this process holds, outermost first: a Wants=
+ * chain that comes back to one of them is a cycle, not a job to wait for */
+static char inst_held[INST_MAX_DEPTH + 2][300];
+static int inst_nheld;
 
 /* start/restart of a template instance. -1 = not an instance (caller goes
  * on); else systemctl's rc. A unit the runner refuses exits 0 with the
  * reason, as any other unmanaged unit does: a %pre that fails aborts the
  * package. A start while the job runs is that job: --no-block returns at
- * once, a blocking start waits for its result, except one from Wants=
- * (depth > 0): that may be a cycle back to a job holding its lock, and
- * running counts as started. */
+ * once, a blocking start waits for its result, unless this process holds
+ * that lock itself (a Wants= cycle): then running counts as started. */
 static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
     char prefix[128], inst[128], path[PATH_MAX], name[300], base[PATH_MAX], p[PATH_MAX];
     struct inst_unit u;
@@ -961,9 +1006,10 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
     int lfd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (lfd < 0) { shim_note(LOG_WARNING, "%s: cannot open its lock %s", name, p); return 1; }
     if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
-        int rc = 0;
-        shim_note(LOG_NOTICE, "%s: already running%s", name, no_block || depth ? "" : ", waiting for it");
-        if (!no_block && !depth) {
+        int rc = 0, k, mine = 0;
+        for (k = 0; k < inst_nheld; k++) if (strcmp(inst_held[k], name) == 0) mine = 1;
+        shim_note(LOG_NOTICE, "%s: already running%s", name, no_block || mine ? "" : ", waiting for it");
+        if (!no_block && !mine) {
             FILE *f;
             if (flock(lfd, LOCK_EX) != 0) rc = 1;
             snprintf(p, sizeof p, "%s.rc", base);
@@ -974,8 +1020,18 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
     }
     snprintf(p, sizeof p, "%s.active", base);
     unlink(p);
+    /* with the lock: a stop mark here is from a job that is over (a stop that
+     * came while its Before= units ran, or one whose job was killed) */
+    snprintf(p, sizeof p, "%s.stop", base);
+    unlink(p);
     shim_note(LOG_NOTICE, "%s: running %s", name, u.cmd[0].argv[0]);
-    if (!no_block) { int rc = inst_job(&u, name, base, depth); close(lfd); return rc; }
+    if (inst_nheld < INST_MAX_DEPTH + 2) snprintf(inst_held[inst_nheld++], sizeof inst_held[0], "%s", name);
+    if (!no_block) {
+        int rc = inst_job(&u, name, base, depth);
+        inst_nheld--;
+        close(lfd);
+        return rc;
+    }
     pid_t pid = fork();
     if (pid < 0) { close(lfd); return 1; }
     if (pid == 0) {
@@ -991,6 +1047,7 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
         if (g > 0) _exit(0);
         _exit(inst_job(&u, name, base, depth));
     }
+    inst_nheld--;
     close(lfd);
     int st;
     if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 1;
@@ -1004,37 +1061,52 @@ __attribute__((unused)) static int inst_run(const char *unit, int no_block, int 
 /* stop: the instance isn't active any more, so the next start runs it. A job
  * still running is stopped as systemd stops a unit: SIGTERM to the running
  * command's process group, SIGKILL after TimeoutStopSec's default 90 s, and
- * the rest of its commands don't run. Waits for that unless --no-block. */
+ * the rest of its commands don't run. Waits up to that long; --no-block
+ * leaves the same to a detached helper. */
 __attribute__((unused)) static void inst_stop(const char *unit, int no_block) {
-    char prefix[128], inst[128], base[PATH_MAX], p[PATH_MAX];
-    const char *dir;
+    char prefix[128], inst[128], base[PATH_MAX], p[PATH_MAX], stopp[PATH_MAX];
     int lfd, i;
     if (inst_split(unit, prefix, sizeof prefix, inst, sizeof inst) != 0) return;
-    dir = inst_run_dir();
-    snprintf(base, sizeof base, "%s/%s@%s.service", dir, prefix, inst);
+    snprintf(base, sizeof base, "%s/%s@%s.service", inst_run_dir(), prefix, inst);
     snprintf(p, sizeof p, "%s.active", base);
     unlink(p);
     snprintf(p, sizeof p, "%s.lock", base);
     if ((lfd = open(p, O_WRONLY | O_CLOEXEC)) < 0) return;
     if (flock(lfd, LOCK_EX | LOCK_NB) == 0) { close(lfd); return; }
-    snprintf(p, sizeof p, "%s.stop", base);
-    int sfd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-    if (sfd >= 0) close(sfd);
+    snprintf(stopp, sizeof stopp, "%s.stop", base);
     shim_note(LOG_NOTICE, "%s@%s.service: stopping the running job", prefix, inst);
-    /* the pid file names the command running now; the next one finds the
-     * stop mark before it starts. Re-read: the job may be between commands. */
-    for (i = 0; i < (no_block ? 1 : 900); i++) {
-        int sig = i < 900 - 1 ? SIGTERM : SIGKILL;
+    if (no_block) {
+        pid_t pid = fork();
+        if (pid != 0) {
+            int st;
+            if (pid > 0) waitpid(pid, &st, 0);
+            close(lfd);
+            return;
+        }
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+        setsid();
+        signal(SIGHUP, SIG_IGN);
+        if (fork() != 0) _exit(0);
+    }
+    /* the pid file names the command running now; the next one finds the mark
+     * before it starts. Each round re-reads it and re-marks: a job may be
+     * between commands, or have taken the lock just as this stop began. */
+    const char *e = getenv("SCHEMA_INSTANCE_STOP_SEC");
+    int rounds = (e && atoi(e) > 0 ? atoi(e) : 90) * 10;
+    for (i = 0; i < rounds; i++) {
         FILE *f;
-        int pg = 0;
+        int pg = 0, fd;
         if (i && flock(lfd, LOCK_EX | LOCK_NB) == 0) break;
+        if ((fd = open(stopp, O_WRONLY | O_CREAT | O_CLOEXEC, 0644)) >= 0) close(fd);
         snprintf(p, sizeof p, "%s.pid", base);
         if ((f = fopen(p, "r"))) { if (fscanf(f, "%d", &pg) != 1) pg = 0; fclose(f); }
-        if (pg > 1 && (i == 0 || i % 10 == 0 || sig == SIGKILL)) kill(-pg, sig);
-        if (!no_block) usleep(100000);
+        if (pg > 1 && i == rounds - 1) kill(-pg, SIGKILL);
+        else if (pg > 1 && i % 10 == 0) kill(-pg, SIGTERM);
+        usleep(100000);
     }
-    if (!no_block) flock(lfd, LOCK_EX);
     close(lfd);
+    if (no_block) _exit(0);
 }
 
 __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
