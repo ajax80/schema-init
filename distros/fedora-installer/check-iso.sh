@@ -1,7 +1,7 @@
 #!/bin/bash
 # Check a built installer ISO without booting it: every boot entry (BIOS grub,
 # the ISO's UEFI grub, and the El Torito UEFI image mkefiboot rebuilt) carries
-# inst.ks, and the kickstart and payload on the ISO are the ones this tree built.
+# inst.ks, the kickstart on the ISO is this tree's, and the payload is present.
 # No root: reads the ISO with xorriso and the FAT boot image with mtools.
 #
 #   ./check-iso.sh out.iso
