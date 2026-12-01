@@ -33,7 +33,7 @@ desktops and small servers; none of it is meant to face the network.
 | **A2** | code running as a service's user, or as root with a reduced capability set | a compromised daemon; a buggy service |
 | **A3** | a lingering user with no session | background jobs left behind after logout |
 | **A4** | a crafted **boot entry or root filesystem** that verify is asked to inspect | a snapshot entry, or a foreign root on another disk |
-| **A5** | a crafted **unit file** in any installed package | a systemd unit from a third-party RPM: the package's file trigger imports it as root with no admin step; a template unit's commands, which the systemctl shim runs as root when a scriptlet starts an instance of it |
+| **A5** | a crafted **unit file** in any installed package | a systemd unit from a third-party RPM: when its scriptlet enables or presets it, the file trigger imports it as root with no admin step; a template unit's commands, which the systemctl shim runs as root when a scriptlet starts an instance of it |
 | **A6** | physical access to the console | out of scope beyond the session rules below |
 | **A7** | a **pull request**, or a compromised download path | a contributor's PR code in CI; a mirror or CDN serving other bytes for a release or the ISO's Fedora base |
 
@@ -57,7 +57,7 @@ schema-init launches; the kernel.
 | `schema-coredump` | root, as `core_pattern` pipe | a crashing process's `/proc/<pid>/comm`, `exe`, `cmdline` and `cgroup` (A1, A2); the core itself is streamed into zstd unparsed | the kernel pipe |
 | `schema-user` | the user | that user's own `.svc` files | `$XDG_RUNTIME_DIR/schema-user/services` |
 | systemctl shim, template-instance runner (`systemctl_shim.h` `inst_*`) | root: whoever runs `systemctl start/restart foo@bar` (in practice package scriptlets, e.g. `95-akmodsposttrans.install`); a non-root caller can't take the instance lock in `/run/schema-init/instances`, so nothing runs (pointing the test hooks at its own directories, it runs its own template as itself: no privilege) | the template `foo@.service` from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` `systemd/system` (A5), and the units its `Wants=` names | files on disk; state and locks in `/run/schema-init/instances` (root 0755, locks 0600) |
-| `schema-import` | root: run by an admin, **and by RPM file triggers** whenever any package installs a unit or a D-Bus service file | systemd unit files and D-Bus `.service` files (A5) | files on disk |
+| `schema-import` | root: run by an admin, **and by RPM file triggers** whenever any package installs a unit (drains the enable/preset queue) or a D-Bus service file (bus overrides); once per box, `--enabled` at upgrade | systemd unit files and D-Bus `.service` files (A5) | files on disk |
 | passwordless sudo grants | root | argv to `schema-flip-apply` (ISO, the login user, 20 subcommands) and `schema-migrate` (`%wheel`, 10 flags), plus the state they read | `/etc/sudoers.d/schema-flip`, `/etc/sudoers.d/schema-wizard` |
 | socket activation (`listen=`) | root binds, hands off | none read by PID 1 | the admin chooses the port; the fd goes to the service unread |
 
@@ -126,10 +126,26 @@ ioctl handles. `listen=` binds what the admin configured and passes it on.
   inside a directory the service's own user can write lets that user point
   root's open (and `truncate:`) at another file. Keep such paths in root-owned
   directories.
-- **Residual:** the RPM file trigger imports every unit a package ships, as root,
-  with no admin step. A package that ships a hostile unit gets a service doing
-  what the unit says, as it would under systemd. The importer is a translator,
-  not a vetting tool.
+- **What the file trigger imports:** not every unit a package ships. The
+  `/usr/lib/systemd/system` trigger runs `schema-import` with no arguments,
+  which drains `pending.list`: the units the systemctl shim queued when a
+  scriptlet ran `systemctl enable` or `preset` on them. Separately, once per box,
+  `%post` runs `schema-import --enabled` to translate everything systemd had
+  enabled (`enabled-units-imported` marks it done).
+- **Unit trust** (#9 of the 11-30 audit): the importer reads a unit, drop-in
+  or slice file only if the file it resolves to is regular and it and every
+  directory above it are root-owned and writable by no one else, the same rule
+  as the template runner and the `.svc` loader. It opens the file without
+  following a link at the checked path and checks the fstat matches what the
+  walk checked. A unit that fails, or one with a drop-in or sibling `.socket`
+  that fails, is refused whole (an `error`, nothing written); a drop-in masked
+  by a `/dev/null` link or an empty file is skipped, as systemd skips it. User
+  mode (`--user`) reads the user's own files and is unchanged. Under
+  `MIGRATE_ROOT` an absolute link still resolves against the running host, not
+  the tree (as before this check).
+- **Residual:** a package that ships a hostile unit and enables it gets a
+  service doing what the unit says, as root, with no admin step, as it would
+  under systemd. The importer is a translator, not a vetting tool.
 
 ### The systemctl shim's template-instance runner (A5)
 

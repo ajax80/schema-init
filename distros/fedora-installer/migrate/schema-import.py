@@ -14,6 +14,7 @@ SCHEMA_STATE_DIR / SCHEMA_SVC_DIR override the queue and output locations, and
 match the shim's own env knobs.
 """
 import argparse
+import errno
 import math
 import os
 import re
@@ -409,8 +410,9 @@ def _slice_text(n):
                 raise Masked(n)
             _note_private(p)
             try:
-                with open(p) as f:
-                    base = f.read()
+                base = _read_root_file(p)
+            except Untrusted:
+                raise
             except OSError:
                 base = ""
             break
@@ -2668,6 +2670,46 @@ def _note_private(path):
         pass
 
 
+class Untrusted(OSError):
+    pass
+
+
+# What the drain translates runs as root, and the drain itself runs as root
+# from rpm triggers: read a unit or drop-in only if the file it resolves to
+# is regular and it and every directory above it are root's and writable by
+# no one else -- the template runner's and the .svc loader's rule. Opened
+# without following a link at the checked path, then fstat'd: a file swapped
+# in after the walk doesn't match. Under MIGRATE_ROOT (tests, an offline
+# tree) the euid counts as root and the walk stops there. User mode reads
+# the user's own files, as before.
+def _read_root_file(path):
+    if _USER:
+        with open(path) as f:
+            return f.read()
+    test = _root() != "/"
+
+    def ok(st):
+        return not st.st_mode & 0o022 and (st.st_uid == 0 or (test and st.st_uid == os.geteuid()))
+
+    top, real = os.path.realpath(_root()), os.path.realpath(path)
+    leaf = os.stat(real)
+    if not stat.S_ISREG(leaf.st_mode):
+        raise Untrusted(errno.EPERM, "not a regular file: %s" % real)
+    p = real
+    while True:
+        if not ok(os.stat(p)):
+            raise Untrusted(errno.EPERM, "not root-owned, or writable by others: %s" % p)
+        if p in (top, "/"):
+            break
+        p = os.path.dirname(p)
+    fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd) as f:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (leaf.st_dev, leaf.st_ino) or not ok(st):
+            raise Untrusted(errno.EPERM, "replaced while it was read: %s" % real)
+        return f.read()
+
+
 # drop-in text in systemd's order for the unit known by these names; a
 # same-named file higher up hides the rest
 def _dropin_text(names):
@@ -2683,10 +2725,13 @@ def _dropin_text(names):
                 continue
     text = ""
     for e in sorted(drop):
+        if _masked(drop[e]):
+            continue        # a /dev/null link or empty file masks that drop-in
         _note_private(drop[e])
         try:
-            with open(drop[e]) as f:
-                text += "\n" + f.read()
+            text += "\n" + _read_root_file(drop[e])
+        except Untrusted:
+            raise           # half a unit is worse than none: refuse it all
         except OSError:
             pass
     return text
@@ -2696,10 +2741,9 @@ def _dropin_text(names):
 # drop-ins say; an alias shares the drop-ins of the file it points to.
 def read_unit(path):
     _note_private(path)
-    with open(path) as f:
-        text = f.read()
     if _masked(path):
-        return text
+        return ""           # /dev/null or empty, which is what reading it gave
+    text = _read_root_file(path)
     return text + _dropin_text(dict.fromkeys((os.path.basename(path), os.path.basename(os.path.realpath(path)))))
 
 
@@ -3251,6 +3295,9 @@ def import_one(name, force=False, queued=()):
                 if svc_target == name + ".service":
                     socket_lines(cand)
                     sibling = cand
+            except Untrusted as e:
+                # without its socket the service would start at boot instead
+                return ("error", "%s.socket: %s" % (name, e))
             except (OSError, ValueError, Skip):
                 pass
     out = os.path.join(svc_dir(), name + ".svc")
