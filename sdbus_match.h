@@ -2,17 +2,20 @@
 #define SDBUS_MATCH_H
 
 /* AddMatch rule parsing + signal matching. Grammar: comma-separated
-   key='value' pairs (D-Bus match rules). Only the keys the broker needs for
-   signal delivery are interpreted; unknown keys are accepted but ignored for
-   matching (they only narrow, and we have no data for them). Escaped quotes in
-   values are not supported (interface/member/path names never contain them). */
+   key='value' pairs (D-Bus match rules). A key the spec doesn't define is
+   refused, as dbus-daemon refuses it: ignored, it would only broaden the rule.
+   argN= and argNpath= for N >= 1 are the spec's and clients send them, but the
+   router decodes only arg0: they are accepted and don't narrow (the client
+   library filters what it gets). eavesdrop= is accepted and has no effect:
+   only BecomeMonitor sees traffic not meant for it. Escaped quotes in values
+   are not supported (interface/member/path names never contain them). */
 
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct {
     char *type, *interface, *member, *path, *path_namespace, *sender, *destination;
-    char *arg0, *arg0namespace;
+    char *arg0, *arg0namespace, *arg0path;
     char *raw;                 /* verbatim rule, for exact-string removal */
 } sdbus_match_rule;
 
@@ -24,12 +27,24 @@ static inline sdbus_matchset *sdbus_match_new(void) { return calloc(1, sizeof(sd
 static inline void sdbus__rule_clear(sdbus_match_rule *r) {
     free(r->type); free(r->interface); free(r->member);
     free(r->path); free(r->path_namespace); free(r->sender); free(r->destination);
-    free(r->arg0); free(r->arg0namespace); free(r->raw);
+    free(r->arg0); free(r->arg0namespace); free(r->arg0path); free(r->raw);
     memset(r, 0, sizeof *r);
 }
 
-/* parse "key='value',key='value'" into r; returns 0 ok, -1 malformed. */
-static inline int sdbus__parse_rule(const char *rule, sdbus_match_rule *r) {
+/* argN or argNpath, 1 <= N <= 63, no leading zero */
+static inline int sdbus__argn_key(const char *k, size_t klen) {
+    if (klen < 4 || strncmp(k, "arg", 3) != 0) return 0;
+    size_t i = 3, n = 0;
+    if (k[i] < '1' || k[i] > '9') return 0;
+    while (i < klen && k[i] >= '0' && k[i] <= '9') n = n * 10 + (size_t)(k[i++] - '0');
+    if (n > 63 || i - 3 > 2) return 0;
+    return i == klen || (klen - i == 4 && !strncmp(k + i, "path", 4));
+}
+
+/* parse "key='value',key='value'" into r; returns 0 ok, -1 malformed. strict
+   refuses keys the spec doesn't define (AddMatch); a restored rule, which an
+   older broker accepted, isn't strict. */
+static inline int sdbus__parse_rule(const char *rule, sdbus_match_rule *r, int strict) {
     memset(r, 0, sizeof *r);
     const char *p = rule;
     while (*p) {
@@ -60,7 +75,11 @@ static inline int sdbus__parse_rule(const char *rule, sdbus_match_rule *r) {
         else if (klen == 11 && !strncmp(k, "destination", 11)) slot = &r->destination;
         else if (klen == 4 && !strncmp(k, "arg0", 4)) slot = &r->arg0;
         else if (klen == 13 && !strncmp(k, "arg0namespace", 13)) slot = &r->arg0namespace;
-        if (slot) { free(*slot); *slot = val; } else free(val);   /* unknown key ignored */
+        else if (klen == 8 && !strncmp(k, "arg0path", 8)) slot = &r->arg0path;
+        else if (strict && !(klen == 9 && !strncmp(k, "eavesdrop", 9)) && !sdbus__argn_key(k, klen)) {
+            free(val); sdbus__rule_clear(r); return -1;
+        }
+        if (slot) { free(*slot); *slot = val; } else free(val);
     }
     r->raw = strdup(rule);
     return 0;
@@ -71,9 +90,9 @@ static inline int sdbus__parse_rule(const char *rule, sdbus_match_rule *r) {
 #define SDBUS_MAX_MATCH_RULE_LEN 1024
 #define SDBUS_MATCH_TOO_LONG (-2)
 
-static inline int sdbus__match_append(sdbus_matchset *m, const char *rule) {
+static inline int sdbus__match_append(sdbus_matchset *m, const char *rule, int strict) {
     sdbus_match_rule r;
-    if (sdbus__parse_rule(rule, &r) != 0) return -1;
+    if (sdbus__parse_rule(rule, &r, strict) != 0) return -1;
     m->rules = realloc(m->rules, (m->n + 1) * sizeof *m->rules);
     m->rules[m->n++] = r;
     return 0;
@@ -82,7 +101,7 @@ static inline int sdbus__match_append(sdbus_matchset *m, const char *rule) {
 /* 0 added, -1 malformed, SDBUS_MATCH_TOO_LONG over the length limit. */
 static inline int sdbus_match_add(sdbus_matchset *m, const char *rule) {
     if (strlen(rule) > SDBUS_MAX_MATCH_RULE_LEN) return SDBUS_MATCH_TOO_LONG;
-    return sdbus__match_append(m, rule);
+    return sdbus__match_append(m, rule, 1);
 }
 
 static inline int sdbus_match_remove(sdbus_matchset *m, const char *rule) {
@@ -137,6 +156,15 @@ static inline int sdbus__arg0_match(const sdbus_match_rule *r, const char *arg0)
         if (strncmp(r->arg0namespace, arg0, nl) != 0) return 0;
         if (arg0[nl] != '\0' && arg0[nl] != '.') return 0;
     }
+    /* arg0path=: equal, or one is a '/'-ended prefix of the other (spec) */
+    if (r->arg0path) {
+        if (!arg0) return 0;
+        size_t rl = strlen(r->arg0path), al = strlen(arg0);
+        if (strcmp(r->arg0path, arg0) != 0 &&
+            !(rl && rl < al && r->arg0path[rl - 1] == '/' && !strncmp(r->arg0path, arg0, rl)) &&
+            !(al && al < rl && arg0[al - 1] == '/' && !strncmp(r->arg0path, arg0, al)))
+            return 0;
+    }
     return 1;
 }
 
@@ -150,6 +178,9 @@ static inline int sdbus_match_signal(sdbus_matchset *m, const char *interface,
     for (int i = 0; i < m->n; i++) {
         sdbus_match_rule *r = &m->rules[i];
         if (r->type && strcmp(r->type, "signal") != 0) continue;
+        /* these are broadcasts, which carry no destination; a directed signal
+           goes to its destination without consulting matches */
+        if (r->destination) continue;
         if (!sdbus__eqornull(r->interface, interface)) continue;
         if (!sdbus__eqornull(r->member, member)) continue;
         if (!sdbus__eqornull(r->path, path)) continue;

@@ -126,8 +126,56 @@ int main(void) {
         strcpy(big + l + SDBUS_MAX_MATCH_RULE_LEN, "'");
         sdbus_matchset *ml = sdbus_match_new();
         assert(sdbus_match_add(ml, big) == SDBUS_MATCH_TOO_LONG && ml->n == 0);
-        assert(sdbus__match_append(ml, big) == 0 && ml->n == 1);
+        assert(sdbus__match_append(ml, big, 0) == 0 && ml->n == 1);
         sdbus_match_free(ml);
+    }
+    /* keys (Charles audit 11-30 #7): the spec's are taken, anything else is
+       refused as dbus-daemon refuses it -- ignored, it would only broaden */
+    {
+        sdbus_matchset *mk = sdbus_match_new();
+        const char *ok[] = { "arg1='x'", "arg63='x'", "arg2path='/a/'", "arg0path='/a/'",
+                             "eavesdrop='true'", "type='signal',arg9='y',arg10path='/'", NULL };
+        const char *bad[] = { "bogus='x'", "arg64='x'", "arg01='x'", "arg1namespace='x'",
+                              "arg='x'", "arg1pat='x'", "Interface='x'", "arg100='x'", NULL };
+        for (int i = 0; ok[i]; i++) assert(sdbus_match_add(mk, ok[i]) == 0);
+        for (int i = 0; bad[i]; i++) assert(sdbus_match_add(mk, bad[i]) == -1);
+        /* a rule an older broker accepted is restored, its unknown key ignored */
+        int n = mk->n;
+        assert(sdbus__match_append(mk, "bogus='x',member='M'", 0) == 0 && mk->n == n + 1);
+        sdbus_match_free(mk);
+
+        /* destination=: broadcasts carry none, so such a rule matches no broadcast */
+        sdbus_matchset *md = sdbus_match_new();
+        assert(sdbus_match_add(md, "type='signal',destination=':1.5'") == 0);
+        assert(sdbus_match_signal(md, "i", "M", "/p", ":1.6", NULL, 0, NULL) == 0);
+        sdbus_match_free(md);
+
+        /* arg0path=: equal, or one a '/'-ended prefix of the other */
+        sdbus_matchset *mp = sdbus_match_new();
+        assert(sdbus_match_add(mp, "arg0path='/aa/bb/'") == 0);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, "/aa/bb/") == 1);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, "/aa/bb/cc") == 1);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, "/aa/") == 1);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, "/") == 1);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, "/aa/b") == 0);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, "/aa/bbcc") == 0);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, "/aa") == 0);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, NULL) == 0);
+        assert(sdbus_match_signal(mp, "i", "M", "/p", "s", NULL, 0, "") == 0);   /* no underflow */
+        assert(sdbus_match_message(mp, "signal", "i", "M", "/p", "/aa/bb/x", ":1.1", NULL, 0, NULL, NULL, 0));
+        assert(!sdbus_match_message(mp, "signal", "i", "M", "/p", "/zz", ":1.1", NULL, 0, NULL, NULL, 0));
+        sdbus_match_free(mp);
+        sdbus_matchset *mq = sdbus_match_new();                 /* no trailing '/': no subtree */
+        assert(sdbus_match_add(mq, "arg0path='/aa/bb'") == 0);
+        assert(sdbus_match_signal(mq, "i", "M", "/p", "s", NULL, 0, "/aa/bb") == 1);
+        assert(sdbus_match_signal(mq, "i", "M", "/p", "s", NULL, 0, "/aa/bb/cc") == 0);
+        assert(sdbus_match_signal(mq, "i", "M", "/p", "s", NULL, 0, "/aa/") == 1);
+        sdbus_match_free(mq);
+        sdbus_matchset *me = sdbus_match_new();
+        assert(sdbus_match_add(me, "arg0path=''") == 0);      /* empty: no prefix rule, no underflow */
+        assert(sdbus_match_signal(me, "i", "M", "/p", "s", NULL, 0, "") == 1);
+        assert(sdbus_match_signal(me, "i", "M", "/p", "s", NULL, 0, "/a") == 0);
+        sdbus_match_free(me);
     }
     printf("all sdbus_match tests passed\n");
     return 0;

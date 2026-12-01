@@ -148,7 +148,7 @@ static inline sdbus_matchset *sdbus__sr_matches(sdbus__sr *r) {
         char *raw = sdbus__sr_str(r);
         /* no length limit: a rule the pre-limit broker accepted is kept as-is.
            Dropping it could empty a monitor's set, and empty = see everything. */
-        if (!raw || sdbus__match_append(m, raw) != 0) { free(raw); r->bad = 1; break; }
+        if (!raw || sdbus__match_append(m, raw, 0) != 0) { free(raw); r->bad = 1; break; }
         free(raw);
     }
     if (r->bad) { sdbus_match_free(m); return NULL; }
