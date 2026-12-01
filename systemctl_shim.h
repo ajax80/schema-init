@@ -864,6 +864,27 @@ __attribute__((unused)) static const char *inst_log_path(void) {
     return (e && *e) ? e : "/var/log/schema-init/systemctl-instances.log";
 }
 
+/* in a forked child: callers (rpm scriptlets) leave fds open without
+ * CLOEXEC, and neither a command nor a detached job may keep them. keep (a
+ * lock the child must go on holding) survives; -1 for none. */
+static void shim_close_from_3(int keep) {
+    if (keep < 3 ? close_range(3, ~0U, 0) == 0
+                 : (keep == 3 || close_range(3, keep - 1, 0) == 0) &&
+                   close_range(keep + 1, ~0U, 0) == 0) return;
+    DIR *d = opendir("/proc/self/fd");          /* no close_range (kernel < 5.9, seccomp) */
+    if (!d) {                                    /* nor /proc (build chroot): every possible fd */
+        long max = sysconf(_SC_OPEN_MAX);
+        for (int fd = 3; fd < (max > 0 ? max : 65536); fd++) if (fd != keep) close(fd);
+        return;
+    }
+    int dfd = dirfd(d);
+    for (struct dirent *de; (de = readdir(d)); ) {
+        int fd = atoi(de->d_name);
+        if (fd > 2 && fd != dfd && fd != keep) close(fd);
+    }
+    closedir(d);
+}
+
 /* a blocking start interrupted (Ctrl-C, SIGTERM to systemctl): the command
  * is in its own group, so pass the signal on and stop the job, rather than
  * leave it running without the lock that keeps a second start out */
@@ -915,6 +936,7 @@ __attribute__((unused)) static int inst_exec_all(const struct inst_unit *u, cons
             if (logfd >= 0) { dup2(logfd, 1); dup2(logfd, 2); }
             if (chdir("/") != 0) _exit(127);
             umask(022);
+            shim_close_from_3(-1);
             clearenv();
             setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin", 1);
             setenv("LANG", "C.UTF-8", 1);
@@ -1085,6 +1107,7 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
          * or a caller reading our output through a pipe waits for the job. */
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+        shim_close_from_3(lfd);
         setsid();
         signal(SIGHUP, SIG_IGN);
         pid_t g = fork();
@@ -1130,6 +1153,7 @@ __attribute__((unused)) static void inst_stop(const char *unit, int no_block) {
         }
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+        shim_close_from_3(lfd);
         setsid();
         signal(SIGHUP, SIG_IGN);
         if (fork() != 0) _exit(0);
@@ -1156,6 +1180,11 @@ __attribute__((unused)) static void inst_stop(const char *unit, int no_block) {
 
 __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
     shim_user = 0;
+    /* a caller with stdio closed would have our lock or log land on 0-2,
+     * where a child's dup2 of /dev/null over stdio silently replaces it */
+    int nfd;
+    while ((nfd = open("/dev/null", O_RDWR)) >= 0 && nfd < 3) ;
+    if (nfd > 2) close(nfd);
     const char *power = power_action(argc, argv);
     if (power == power_refused) return 1;
     if (power) return *power ? (run_ctl(power, power_force ? "--force" : NULL) == 0 ? 0 : 1) : 0;
@@ -1377,7 +1406,7 @@ __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
             if (pid == 0) {
                 /* the empty reply ("()") is not the caller's output */
                 int dn = open("/dev/null", O_WRONLY);
-                if (dn >= 0) { dup2(dn, 1); close(dn); }
+                if (dn >= 0) { dup2(dn, 1); if (dn != 1) close(dn); }
                 execlp("gdbus", "gdbus", "call", "--system", "--dest", "org.freedesktop.DBus",
                        "--object-path", "/org/freedesktop/DBus",
                        "--method", "org.freedesktop.DBus.ReloadConfig", (char *)NULL);
