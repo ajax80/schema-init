@@ -19,7 +19,7 @@ const char *const svc_keys[] = {
     "limit_sigpending", "limit_stack", "listen", "listen_lazy", "lock_personality",
     "logs_dir", "logs_dir_mode", "main_pid_notify", "make_directory", "max_restarts",
     "mem_limit", "mem_low", "memory_deny_write_execute", "needs_root", "nice",
-    "no_excise", "no_new_privs", "notify", "on_active_sec", "on_boot_sec",
+    "no_excise", "no_new_privs", "notify", "notify_access", "on_active_sec", "on_boot_sec",
     "on_calendar", "oneshot", "oom_score_adj", "persistent", "pid_file",
     "pids_max", "priority", "private_devices", "private_network", "private_tmp",
     "protect_control_groups", "protect_home", "protect_hostname", "protect_kernel_modules", "protect_kernel_tunables",

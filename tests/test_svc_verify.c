@@ -109,6 +109,35 @@ int main(void) {
     memset(&svc, 0, sizeof svc);
     assert(service_load_one(q, &svc) != 0);
 
+    /* notify_access=: main by default; refused where no sender could ever count */
+    {
+        static const struct { const char *body; int ok, access, set; } na[] = {
+            { "notify=1\n",                                         1, NOTIFY_ACCESS_MAIN, 0 },
+            { "notify=1\nnotify_access=ALL\n",                      1, NOTIFY_ACCESS_ALL,  1 },
+            { "notify=1\nnotify_access=main\n",                     1, NOTIFY_ACCESS_MAIN, 1 },
+            { "notify=1\nnotify_access=none\n",                     0, 0, 0 },
+            { "notify=1\nnotify_access=bogus\n",                    0, 0, 0 },
+            { "notify=1\nmain_pid_notify=1\n",                      1, NOTIFY_ACCESS_ALL,  0 },
+            { "notify=1\nmain_pid_notify=1\nnotify_access=all\n",   1, NOTIFY_ACCESS_ALL,  1 },
+            { "notify=1\nmain_pid_notify=1\nnotify_access=main\n",  0, 0, 0 },
+            { "notify=1\nmain_pid_notify=1\nnotify_access=none\n",  0, 0, 0 },
+            { "notify_access=all\n",                                1, NOTIFY_ACCESS_ALL,  1 },
+        };
+        for (size_t i = 0; i < sizeof na / sizeof *na; i++) {
+            char body[200];
+            snprintf(body, sizeof body, "name=n\nexec=/bin/true\n%s", na[i].body);
+            put(root, "n.svc", body);
+            memset(&svc, 0, sizeof svc);
+            int rc = service_load_one(q, &svc);
+            if ((rc == 0) != na[i].ok || (rc == 0 && (svc.notify_access != na[i].access ||
+                                                       svc.notify_access_set != na[i].set))) {
+                fprintf(stderr, "notify_access case %zu: rc=%d access=%d set=%d\n%s",
+                        i, rc, svc.notify_access, svc.notify_access_set, body);
+                assert(0);
+            }
+        }
+    }
+
     /* bind=: one per .svc, also a dep (not counted twice), survives a drop-in's dep= reset */
     {
         char b[300];

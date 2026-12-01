@@ -156,6 +156,8 @@ enum { SVC_KEYRING_INHERIT, SVC_KEYRING_PRIVATE, SVC_KEYRING_SHARED };
 #define SVC_NO_NEW_PRIVS   (1 << 7)  /* prctl(PR_SET_NO_NEW_PRIVS) in child   */
 #define SVC_STOP_FIRST     (1 << 8)  /* shutdown: stopped before anything else */
 #define SVC_MAIN_PID_NOTIFY (1 << 9) /* main_pid_notify=1: MAINPID= hands supervision to that pid */
+/* notify_access=: who may send notify messages. MAIN is 0 so a zeroed service_t is main. */
+enum { NOTIFY_ACCESS_MAIN = 0, NOTIFY_ACCESS_ALL, NOTIFY_ACCESS_NONE, NOTIFY_ACCESS_BAD };
 #define SVC_PATH        (1 << 10) /* watch_path=: armed in PERFECT, started by a filesystem event */
 
 /* Why a service was excised; the systemd1 shim maps it to a unit Result. */
@@ -355,6 +357,8 @@ typedef struct {
     uint8_t          sigpipe_dfl;      /* ignore_sigpipe=0: SIGPIPE back to SIG_DFL before exec */
     uint8_t          keyring_mode;     /* keyring_mode=: SVC_KEYRING_* */
     int              notify;           /* notify=1: gets NOTIFY_SOCKET; READY=1 promotes (fallback: ready_path, else the 90 s wait) */
+    uint8_t          notify_access;    /* NOTIFY_ACCESS_*: effective, after main_pid_notify's implied all */
+    uint8_t          notify_access_set;/* notify_access= written (verify warns when a notify service omits it) */
     int              fdstore_max;      /* fdstore=N: PID 1 keeps up to N fds the daemon sends (FDSTORE=1) */
     int              notify_ready;     /* READY=1 received since the last spawn */
     char             ready_bus_name[256]; /* promote once this system-bus name has an owner in our cgroup */

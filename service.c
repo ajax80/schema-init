@@ -3926,6 +3926,11 @@ static int svc_parse_line(service_t *svc, struct parse_ctx *pc, char *line, cons
     }
     else if (strcmp(line, "ready_bus_name") == 0)
         snprintf(svc->ready_bus_name, sizeof svc->ready_bus_name, "%s", val);
+    else if (strcmp(line, "notify_access") == 0) {
+        svc->notify_access = !strcasecmp(val, "main") ? NOTIFY_ACCESS_MAIN : !strcasecmp(val, "all") ? NOTIFY_ACCESS_ALL :
+                             !strcasecmp(val, "none") ? NOTIFY_ACCESS_NONE : NOTIFY_ACCESS_BAD;
+        svc->notify_access_set = 1;
+    }
     else if (strcmp(line, "notify") == 0)
         svc->notify = atoi(val) ? 1 : 0;
     else if (strcmp(line, "fdstore") == 0) {
@@ -4387,6 +4392,27 @@ static int svc_finalize(service_t *svc, struct parse_ctx *pc, const char *path) 
         fprintf(stderr, "[schema-init] %s: main_pid_notify=1 needs notify=1 — not loaded\n", svc->name);
         return -1;
     }
+    if (svc->notify_access == NOTIFY_ACCESS_BAD) {
+        fprintf(stderr, "[schema-init] %s: notify_access= must be main, all or none — not loaded\n", svc->name);
+        return -1;
+    }
+    if (svc->notify && svc->notify_access == NOTIFY_ACCESS_NONE) {
+        fprintf(stderr, "[schema-init] %s: notify=1 with notify_access=none can never become ready — not loaded\n", svc->name);
+        return -1;
+    }
+    if (svc->flags & SVC_MAIN_PID_NOTIFY) {
+        /* the MAINPID= sender is never the launcher, and once the launcher exits there is no main to be */
+        if (svc->notify_access_set && svc->notify_access != NOTIFY_ACCESS_ALL) {
+            fprintf(stderr, "[schema-init] %s: main_pid_notify=1 needs notify_access=all — not loaded\n", svc->name);
+            return -1;
+        }
+        if (!svc->notify_access_set)
+            fprintf(stderr, "[schema-init] WARN: '%s' main_pid_notify=1 implies notify_access=all; "
+                    "set notify_access=all to acknowledge\n", svc->name);
+        svc->notify_access = NOTIFY_ACCESS_ALL;
+    } else if (svc->notify && !svc->notify_access_set)
+        fprintf(stderr, "[schema-init] WARN: '%s' notify=1 without notify_access= defaults to main; a service "
+                "whose READY comes from a wrapper script or helper needs notify_access=all\n", svc->name);
     if (svc->cpuset_partition != PART_MEMBER && svc->cpuset[0] == '\0') {
         fprintf(stderr,
                 "[schema-init] WARN: '%s' cpuset_partition set without cpuset= "
