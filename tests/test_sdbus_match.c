@@ -1,3 +1,4 @@
+#include <malloc.h>
 #include "../sdbus_match.h"
 #include <assert.h>
 #include <stdio.h>
@@ -190,6 +191,8 @@ int main(void) {
         assert(sdbus_match_add(ma, big) == SDBUS_MATCH_TOO_LONG && ma->bytes == 2 * c1);
         assert(sdbus_match_remove(ma, "type='nope'") == -1 && ma->bytes == 2 * c1);
         assert(sdbus_match_remove(ma, r1) == 0 && ma->bytes == c1);   /* one copy refunded */
+        /* the refunded slot is really given back: the array shrinks with n */
+        assert(malloc_usable_size(ma->rules) < 2 * sizeof(sdbus_match_rule));
         assert(ma->peak_n == 2 && ma->peak_bytes == 2 * c1);
         assert(sdbus_match_remove(ma, r1) == 0 && ma->bytes == 0 && ma->n == 0);
         assert(ma->peak_n == 2 && ma->peak_bytes == 2 * c1);

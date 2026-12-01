@@ -205,10 +205,17 @@ static inline sdbus__mstat sdbus__conn_mstat(const sdbus_conn *o) {
     return s;
 }
 
+static inline int sdbus__by_uid(const void *a, const void *b) {
+    uid_t x = (*(sdbus_conn *const *)a)->uid, y = (*(sdbus_conn *const *)b)->uid;
+    return (x > y) - (x < y);
+}
+
 /* org.freedesktop.DBus.Debug.Stats: rule counts and retained bytes, per conn
    (GetConnectionStats) and per bus with a per-uid breakdown (GetStats: Users is
-   uid -> connections, rules, bytes, sum of the conns' peak bytes). Root or the
-   bus owner only: it inventories every client. */
+   uid -> connections, rules, bytes, sum of the conns' peak bytes; pre-auth conns
+   are only counted, as IncompleteConnections). Root or the bus owner only: it
+   inventories every client. Peaks cover the time since the broker last started
+   or re-exec'd, and a conn's AddMatch peak is dropped when it becomes a monitor. */
 static inline int sdbus__driver_stats(sdbus_conn *c, DBusMessage *m, const char *member,
                                       sdbus_names *names, sdbus_conn **all, int n_all) {
     int conn = !strcmp(member, "GetConnectionStats");
@@ -242,9 +249,16 @@ static inline int sdbus__driver_stats(sdbus_conn *c, DBusMessage *m, const char 
         sdbus__cred_u32(&arr, "PeakMatchRules", s.peak_rules);
         sdbus__cred_u32(&arr, "PeakMatchBytes", s.peak_bytes);
     } else {
-        size_t tr = 0, tb = 0;
-        for (int i = 0; i < n_all; i++) { sdbus__mstat s = sdbus__conn_mstat(all[i]); tr += s.rules; tb += s.bytes; }
-        sdbus__cred_u32(&arr, "ActiveConnections", (dbus_uint32_t)n_all);
+        size_t tr = 0, tb = 0; int na = 0;
+        sdbus_conn **v = malloc((n_all ? n_all : 1) * sizeof *v);
+        for (int i = 0; i < n_all; i++) {
+            if (!all[i]->authed) continue;
+            v[na++] = all[i];
+            sdbus__mstat s = sdbus__conn_mstat(all[i]); tr += s.rules; tb += s.bytes;
+        }
+        qsort(v, na, sizeof *v, sdbus__by_uid);   /* one pass per uid group below */
+        sdbus__cred_u32(&arr, "ActiveConnections", (dbus_uint32_t)na);
+        sdbus__cred_u32(&arr, "IncompleteConnections", (dbus_uint32_t)(n_all - na));
         sdbus__cred_u32(&arr, "MatchRules", sdbus__sat32(tr));
         sdbus__cred_u32(&arr, "MatchBytes", sdbus__sat32(tb));
         DBusMessageIter ent, var, users, ue, st;
@@ -253,17 +267,13 @@ static inline int sdbus__driver_stats(sdbus_conn *c, DBusMessage *m, const char 
         dbus_message_iter_append_basic(&ent, DBUS_TYPE_STRING, &key);
         dbus_message_iter_open_container(&ent, DBUS_TYPE_VARIANT, "a{u(uuuu)}", &var);
         dbus_message_iter_open_container(&var, DBUS_TYPE_ARRAY, "{u(uuuu)}", &users);
-        for (int i = 0; i < n_all; i++) {
-            int first = 1;
-            for (int j = 0; j < i && first; j++) if (all[j]->uid == all[i]->uid) first = 0;
-            if (!first) continue;
+        for (int i = 0, j; i < na; i = j) {
             size_t row[4] = {0};
-            for (int j = i; j < n_all; j++) {
-                if (all[j]->uid != all[i]->uid) continue;
-                sdbus__mstat s = sdbus__conn_mstat(all[j]);
+            for (j = i; j < na && v[j]->uid == v[i]->uid; j++) {
+                sdbus__mstat s = sdbus__conn_mstat(v[j]);
                 row[0]++; row[1] += s.rules; row[2] += s.bytes; row[3] += s.peak_bytes;
             }
-            dbus_uint32_t u = (dbus_uint32_t)all[i]->uid;
+            dbus_uint32_t u = (dbus_uint32_t)v[i]->uid;
             dbus_message_iter_open_container(&users, DBUS_TYPE_DICT_ENTRY, NULL, &ue);
             dbus_message_iter_append_basic(&ue, DBUS_TYPE_UINT32, &u);
             dbus_message_iter_open_container(&ue, DBUS_TYPE_STRUCT, NULL, &st);
@@ -274,6 +284,7 @@ static inline int sdbus__driver_stats(sdbus_conn *c, DBusMessage *m, const char 
         dbus_message_iter_close_container(&var, &users);
         dbus_message_iter_close_container(&ent, &var);
         dbus_message_iter_close_container(&arr, &ent);
+        free(v);
     }
     dbus_message_iter_close_container(&it, &arr);
     sdbus__driver_emit(c, r);
@@ -294,7 +305,8 @@ static inline int sdbus_driver_dispatch(sdbus_msg *call, sdbus_conn *c,
         sdbus__reply_string(c, m, sdbus__driver_introspect_xml);
         return 0;
     }
-    if (iface && !strcmp(iface, SDBUS_STATS_IFACE))
+    if ((iface && !strcmp(iface, SDBUS_STATS_IFACE)) ||
+        (!iface && (!strcmp(member, "GetStats") || !strcmp(member, "GetConnectionStats"))))
         return sdbus__driver_stats(c, m, member, names, all, n_all);
     if (iface && !strcmp(iface, "org.freedesktop.DBus.Properties")) {
         const char *pif = NULL, *prop = NULL;

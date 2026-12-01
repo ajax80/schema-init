@@ -125,6 +125,9 @@ static inline int sdbus_match_remove(sdbus_matchset *m, const char *rule) {
             m->bytes -= sdbus_match_rule_cost(strlen(m->rules[i].raw));
             sdbus__rule_clear(&m->rules[i]);
             m->rules[i] = m->rules[--m->n];
+            /* give the slot back, so bytes (which refunded it) stays true */
+            if (!m->n) { free(m->rules); m->rules = NULL; }
+            else { sdbus_match_rule *t = realloc(m->rules, m->n * sizeof *m->rules); if (t) m->rules = t; }
             return 0;
         }
     }

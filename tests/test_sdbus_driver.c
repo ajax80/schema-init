@@ -418,14 +418,17 @@ int main(void) {
         assert(sdbus_match_remove(d.matches, rb) == 0);        /* d: 1 rule now, peak 2 */
         assert(sdbus_match_add(f.matches, ra) == 0);
         assert(sdbus_match_add(f.mon_matches, rb) == 0);       /* monitor rules count too */
+        d.authed = f.authed = 1; c.authed = 1;
+        sdbus_conn pre; memset(&pre, 0, sizeof pre);   /* pre-auth: no creds yet */
+        pre.id = 4; pre.uid = (uid_t)-1;
         assert(getuid() != 4001);
         c.uid = getuid();
-        sdbus_conn *all3[] = { &c, &d, &f };
+        sdbus_conn *all3[] = { &d, &c, &pre, &f };   /* 4001 split: grouping must not rely on order */
 
         DBusMessage *gcs = mkstats("GetConnectionStats");
         const char *dn = ":1.2";
         dbus_message_append_args(gcs, DBUS_TYPE_STRING, &dn, DBUS_TYPE_INVALID);
-        r = do_call_in(&c, names, all3, 3, gcs);
+        r = do_call_in(&c, names, all3, 4, gcs);
         assert(dict_u32(&r, "MatchRules") == 1);
         assert(dict_u32(&r, "MatchBytes") == (long)ca);
         assert(dict_u32(&r, "PeakMatchRules") == 2);
@@ -436,16 +439,18 @@ int main(void) {
         gcs = mkstats("GetConnectionStats");
         const char *fn = ":1.3";
         dbus_message_append_args(gcs, DBUS_TYPE_STRING, &fn, DBUS_TYPE_INVALID);
-        r = do_call_in(&c, names, all3, 3, gcs);
+        r = do_call_in(&c, names, all3, 4, gcs);
         assert(dict_u32(&r, "MatchRules") == 2 && dict_u32(&r, "MatchBytes") == (long)(ca + cb));
         sdbus_msg_free(&r); dbus_message_unref(gcs);
 
+        dbus_uint32_t row[4];
         DBusMessage *gs = mkstats("GetStats");
-        r = do_call_in(&c, names, all3, 3, gs);
+        r = do_call_in(&c, names, all3, 4, gs);
         assert(dict_u32(&r, "ActiveConnections") == 3);
+        assert(dict_u32(&r, "IncompleteConnections") == 1);
+        assert(!users_row(&r, (dbus_uint32_t)-1, row));
         assert(dict_u32(&r, "MatchRules") == (long)(c.matches->n + 3));
         assert(dict_u32(&r, "MatchBytes") == (long)(c.matches->bytes + 2 * ca + cb));
-        dbus_uint32_t row[4];
         assert(users_row(&r, 4001, row));
         assert(row[0] == 2 && row[1] == 3 && row[2] == 2 * ca + cb && row[3] == (ca + cb) + (ca + cb));
         assert(users_row(&r, getuid(), row) && row[0] == 1 && row[2] == c.matches->bytes);
@@ -453,28 +458,34 @@ int main(void) {
 
         /* another user's caller may not read the bus's rule inventory */
         gs = mkstats("GetStats");
-        r = do_call_in(&f, names, all3, 3, gs);
+        r = do_call_in(&f, names, all3, 4, gs);
         assert(dbus_message_get_type(r.msg) == DBUS_MESSAGE_TYPE_ERROR);
         assert(!strcmp(dbus_message_get_error_name(r.msg), DBUS_ERROR_ACCESS_DENIED));
         sdbus_msg_free(&r); dbus_message_unref(gs);
         gcs = mkstats("GetConnectionStats");
         dbus_message_append_args(gcs, DBUS_TYPE_STRING, &dn, DBUS_TYPE_INVALID);
-        r = do_call_in(&f, names, all3, 3, gcs);
+        r = do_call_in(&f, names, all3, 4, gcs);
         assert(!strcmp(dbus_message_get_error_name(r.msg), DBUS_ERROR_ACCESS_DENIED));
         sdbus_msg_free(&r); dbus_message_unref(gcs);
 
         gcs = mkstats("GetConnectionStats");
         const char *gone = ":1.99";
         dbus_message_append_args(gcs, DBUS_TYPE_STRING, &gone, DBUS_TYPE_INVALID);
-        r = do_call_in(&c, names, all3, 3, gcs);
+        r = do_call_in(&c, names, all3, 4, gcs);
         assert(!strcmp(dbus_message_get_error_name(r.msg), DBUS_ERROR_NAME_HAS_NO_OWNER));
         sdbus_msg_free(&r); dbus_message_unref(gcs);
 
-        /* only on its own interface, as dbus-daemon */
+        /* no interface field: found by member, as dbus-daemon does */
+        gs = dbus_message_new_method_call(SDBUS_DRIVER_NAME, SDBUS_DRIVER_PATH, NULL, "GetStats");
+        r = do_call_in(&c, names, all3, 4, gs);
+        assert(dict_u32(&r, "ActiveConnections") == 3);
+        sdbus_msg_free(&r); dbus_message_unref(gs);
+
+        /* a named foreign interface does not reach it */
         DBusMessage *wi = mkcall("GetStats");
         dbus_message_set_sender(wi, c.unique); dbus_message_set_serial(wi, 102);
         sdbus_msg wm; memset(&wm, 0, sizeof wm); wm.msg = wi; wm.member = "GetStats";
-        assert(sdbus_driver_dispatch(&wm, &c, names, all3, 3, NULL, NULL, record_broadcast, NULL) == -1);
+        assert(sdbus_driver_dispatch(&wm, &c, names, all3, 4, NULL, NULL, record_broadcast, NULL) == -1);
         dbus_message_unref(wi);
 
         DBusMessage *in = dbus_message_new_method_call(SDBUS_DRIVER_NAME, SDBUS_DRIVER_PATH,
