@@ -40,50 +40,105 @@ trust models split by where the unit came from.
 one is no longer authorized. A pending `MAINPID=` (stored while the launcher
 runs) grants nothing until adopted.
 
+**One authorization decision per datagram** (Charles, P1). The sender's
+authority is decided once, against the supervision state as it stood *before*
+any field of the datagram is applied; no field can raise the sender's authority
+for another field in the same datagram. Concretely: `authorized` and `stores`
+(FDSTORE, child_pid only) are computed at the top of the per-service match and
+never recomputed after a `MAINPID=` adoption in that datagram. A `MAINPID=`
+target is still validated on its own (`mainpid_why`: alive, in the cgroup, our
+child) — the sender's authority does not vouch for it.
+
+**Process identity** (Charles, P2). The sender pid is kernel-attested
+(`SO_PASSCRED` → `SCM_CREDENTIALS`), never message content. `child_pid` is PID
+1's own unreaped child (an adopted main must pass `pid_parent == getpid()`), so
+its number cannot be reused while it holds the role; reaping clears it. The one
+residue: a datagram queued by a main that is then reaped, and read only after a
+new child received the *same* pid number — that needs a full pid_max wrap
+(4 194 304 on Fedora) between reap and respawn, and the notify socket is drained
+every loop. Accepted and documented; `SO_PASSPIDFD` (6.5+) is the follow-up if
+it ever matters. No new subsystem.
+
 **Modes.**
-- `main`: messages count only when `sender pid == child_pid`. Others dropped,
-  logged `notify-refused pid=<n> (notify_access=main; set notify_access=all if a
-  helper sends READY)`, rate-limited per service (first one, then at most one
-  per 10 s).
+- `main`: messages count only when the sender pid is `child_pid`. Others are
+  dropped (enforcement never rate-limited) and logged as a fact, not advice:
+  `notify-refused pid=<n> main_pid=<m> notify_access=main fields=READY,WATCHDOG`.
+  The first refusal of an invocation also logs one advisory line: "only the
+  supervised main process may notify; if helper notifications are intentional,
+  set notify_access=all" — a refusal may be a misbehaving or compromised worker,
+  not a config error. Logging is rate-limited per service (first, then at most
+  one per 10 s), reset at each spawn.
 - `all`: today's behaviour — sender in the service's cgroup or below.
 - `none`: every notify message refused. `notify=1` + `none` is refused at load
   (it can never become ready).
 
 **`main_pid_notify=1`.** The hand-off sender is by definition not the launcher,
 and after the launcher exits there is no child_pid to be. So:
-`main_pid_notify=1` with `notify_access` unset implies `all`; with an explicit
-`main` or `none` the load is refused.
+`main_pid_notify=1` with `notify_access` unset implies `all`, and verify WARNs
+that it does (set `notify_access=all` to acknowledge); with an explicit `main` or
+`none` the load is refused. The importer always writes `all` explicitly there.
+A narrower "may nominate MAINPID only" grant is a later design, not this patch.
 
-**No cgroup.** Unchanged — already child_pid only (no cgroup to widen to).
+**No cgroup.** `all` falls back to child_pid only (no cgroup to widen to);
+the fallback only ever narrows, never overrides `none`.
 
 **Importer** (`schema-import.py`), for `Type=notify` / `notify-reload`:
 
 | systemd `NotifyAccess=` | emitted | note |
 |---|---|---|
-| unset, `main`, `exec` | `notify_access=main` | explicit, so verify stays quiet |
+| unset, `main` | `notify_access=main` | explicit, so verify stays quiet |
+| `exec` | `notify_access=main` | warning: notifications from ExecStartPre/Post-style control processes are refused |
 | `all` | `notify_access=all` | system units: still warns MAINPID= not honoured |
 | `none` | `notify_access=main` | warning: systemd forces main too |
 
 Non-notify types: unchanged (warn, no key). The "not enforced: NotifyAccess"
 warnings for `main`/default go away — it is now enforced.
 
-**Verify.** `schema-ctl verify` WARNs for a `notify=1` service with no
-`notify_access=` line: "default is main; a service whose READY comes from a
-wrapper script or helper needs notify_access=all". Shipped and host `.svc`
+**Verify.** Uses the same parser PID 1 does (`check.c` → `service_load_one`),
+so it judges the effective policy, not the spelling:
+
+| configuration | verify |
+|---|---|
+| `notify=1`, access unset | WARN: defaults to main; helper/wrapper READY needs `all` |
+| `notify=1`, `main` or `all` | pass |
+| `notify=1`, `none` | FAIL (load refused) |
+| `main_pid_notify=1`, access unset | WARN: implies all |
+| `main_pid_notify=1`, `all` | pass |
+| `main_pid_notify=1`, `main` or `none` | FAIL (load refused) |
+| invalid value | FAIL (load refused) | Shipped and host `.svc`
 files with `notify=1` (blakbox chronyd, smbd, sshd, tailscaled — all daemons
 notifying from their own main pid) gain an explicit `notify_access=main`.
 
 **Docs.** `svc-reference.md` row; `compat-corpus.md:222` deviation row rewritten
 (only `exec`'s control-process half and `all`'s system MAINPID remain).
 
+**Re-exec** (Charles, P2). `notify_access` is configuration: a re-exec or
+reload re-parses every `.svc` and carries only runtime fields
+(`reexec_state.h` SVC_RUNTIME_FIELDS: child_pid, main_pid, notify_ready…). There
+is no serialized value to restore and no old-state default to get wrong; the new
+image applies the parsed policy to running services at once. On blakbox that
+means `main` for the 4 notify services the moment `dnf upgrade` re-execs —
+correct, they notify from main. `main` is the zero enum value anyway.
+
 ## Tests
 
-PID 1 (live, under the existing notify test harness): under `main` a worker's
-READY is refused and logged, the main pid's READY is accepted; under `all` the
-worker's READY is accepted; after `MAINPID=` adoption the old launcher's
-WATCHDOG/READY is refused; `notify=1`+`none` and `main_pid_notify=1`+`main`
-refused at load. FDSTORE ceiling still holds (Charles's owed test). Importer
-mapping table. Verify warning present/absent. Each mutation-checked.
+Live, PID 1 under the existing notify harness. Each mutation-checked.
+
+- Authorization under `main`: a worker's READY does not release a dependent;
+  worker WATCHDOG does not move the deadline; worker STATUS does not overwrite;
+  worker MAINPID changes nothing. Main pid's READY accepted.
+- Under `all`: worker READY accepted; a process outside the cgroup refused.
+- Lifecycle: pending `MAINPID=` grants nothing; after adoption the old launcher
+  is refused and the new main accepted; one datagram `MAINPID=x\nREADY=1` from a
+  worker is wholly refused; FDSTORE in the adopting datagram is judged against
+  the pre-adoption main; FDSTORE ceiling holds (Charles's owed test).
+- Config: `notify=1`+`none`, `main_pid_notify=1`+`main`/`none`, bad value refused
+  at load; verify table above; importer table incl. the `exec` and `none`
+  warnings.
+- Re-exec: a running `main` service keeps its policy and its adopted main pid's
+  authority across a re-exec, and a worker is still refused after it.
+- Diagnostics: first refusal logged at once with fields; repeats rate-limited
+  but still refused; a new spawn resets the limiter.
 
 ## Risk / rollout
 
