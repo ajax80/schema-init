@@ -31,6 +31,18 @@ check("orphan #31 flagged", f is not None and "31" in f.detail)
 sd = fresh({"31": "UID=1000\nVTNR=0\n", "1": "UID=1000\nVTNR=1\n"}, active_vt="tty2")
 check("active VT unbacked flagged", sd.SessionSingle().detect() is not None)
 
+# only what schema-logind counts: a symlink, fifo or group-writable file is no session
+for how in ("symlink", "fifo", "mode"):
+    sd = fresh({"1": "UID=1000\nVTNR=1\n"})
+    sp = os.path.join(sd.ROOT, "run/systemd/sessions/1")
+    if how == "symlink":
+        os.rename(sp, os.path.join(sd.ROOT, "elsewhere")); os.symlink("../../../elsewhere", sp)
+    elif how == "fifo":
+        os.unlink(sp); os.mkfifo(sp)
+    else:
+        os.chmod(sp, 0o664)
+    check(f"{how}: not a session (no hang)", sd._sessions() == {})
+
 # grade is DEFERRED (never auto-heals)
 check("grade DEFERRED", sd.SessionSingle().grade == sd.DEFERRED)
 

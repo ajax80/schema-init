@@ -115,7 +115,7 @@ def _mode(bits):
 
 
 def _foreign_owner(sd):
-    m.STATE_FILE_OWNERS = {0}            # as if our own uid were a stranger's
+    m.STATE_FILE_OWNERS = {65534}        # as if our own uid (even root's) were a stranger's
 
 
 def _huge(sd):
@@ -161,6 +161,35 @@ check("parse: oversized value and key dropped, the rest kept",
       _p == {"UID": "1000"})
 _p = parsed("".join("K%d=1\n" % i for i in range(400)))
 check("parse: at most STATE_KEYS_MAX keys", len(_p) == m.STATE_KEYS_MAX and "K0" in _p)
+_p = parsed("UID=1\n" + "".join("K%d=1\n" % i for i in range(400)) + "UID=1000\n")
+check("parse: past the key cap, a known key still takes its last value", _p.get("UID") == "1000")
+
+# the ACTIVE= write-back edits two lines; a line the parser skips survives it
+def write_back_case(body, active):
+    d = tempfile.mkdtemp(prefix="logind-wb-")
+    saved = m.SESSIONS_DIR
+    try:
+        m.SESSIONS_DIR = d
+        with open(d + "/1", "w") as f:
+            f.write(body)
+        fake = types.SimpleNamespace(sid="1", record=types.SimpleNamespace(synthesised=False, data={}))
+        WB.__get__(fake)(active)
+        with open(d + "/1") as f:
+            return f.read(), fake.record.data, os.stat(d + "/1").st_mode & 0o777
+    finally:
+        m.SESSIONS_DIR = saved
+        shutil.rmtree(d)
+
+
+WB = next(c for c in vars(m).values()
+          if isinstance(c, type) and "_write_back_active" in vars(c))._write_back_active
+_long = "DESKTOP=" + "d" * 5000
+_txt, _data, _mode = write_back_case("# c\nUID=1000\nACTIVE=1\nSTATE=active\n%s\n" % _long, False)
+check("write-back: ACTIVE/STATE flipped, an over-limit line kept, 0644",
+      "ACTIVE=0\n" in _txt and "STATE=online\n" in _txt and _long in _txt and "# c\n" in _txt
+      and _data.get("ACTIVE") == "0" and _data.get("UID") == "1000" and _mode == 0o644)
+_txt, _data, _ = write_back_case("UID=1000\n", True)
+check("write-back: missing keys appended", "ACTIVE=1\n" in _txt and "STATE=active\n" in _txt)
 
 # a dead leader loses the console now, not at the next 250 ms reconcile
 _dead = os.fork()
