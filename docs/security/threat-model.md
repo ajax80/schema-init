@@ -137,9 +137,12 @@ ioctl handles. `listen=` binds what the admin configured and passes it on.
   directory above it are root-owned and writable by no one else, the same rule
   as the template runner and the `.svc` loader. It opens the file without
   following a link at the checked path and checks the fstat matches what the
-  walk checked. A unit that fails, or one with a drop-in that fails, is refused
-  whole (an `error`, nothing written). User mode (`--user`) reads the user's own
-  files and is unchanged.
+  walk checked. A unit that fails, or one with a drop-in or sibling `.socket`
+  that fails, is refused whole (an `error`, nothing written); a drop-in masked
+  by a `/dev/null` link or an empty file is skipped, as systemd skips it. User
+  mode (`--user`) reads the user's own files and is unchanged. Under
+  `MIGRATE_ROOT` an absolute link still resolves against the running host, not
+  the tree (as before this check).
 - **Residual:** a package that ships a hostile unit and enables it gets a
   service doing what the unit says, as root, with no admin step, as it would
   under systemd. The importer is a translator, not a vetting tool.

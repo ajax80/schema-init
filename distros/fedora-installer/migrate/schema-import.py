@@ -2725,6 +2725,8 @@ def _dropin_text(names):
                 continue
     text = ""
     for e in sorted(drop):
+        if _masked(drop[e]):
+            continue        # a /dev/null link or empty file masks that drop-in
         _note_private(drop[e])
         try:
             text += "\n" + _read_trusted(drop[e])
@@ -3293,6 +3295,9 @@ def import_one(name, force=False, queued=()):
                 if svc_target == name + ".service":
                     socket_lines(cand)
                     sibling = cand
+            except Untrusted as e:
+                # without its socket the service would start at boot instead
+                return ("error", "%s.socket: %s" % (name, e))
             except (OSError, ValueError, Skip):
                 pass
     out = os.path.join(svc_dir(), name + ".svc")
