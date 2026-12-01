@@ -9,7 +9,7 @@ set -u
 cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] && { echo "test_notify_access_live: skipped (root)"; exit 0; }
 [ -x ./schema-user ] && [ -x ./schema-ctl ] || { echo "FAIL: build schema-user and schema-ctl first"; exit 1; }
-command -v python3 >/dev/null || { echo "test_notify_access_live: skipped (no python3)"; exit 0; }
+PY=$(command -v python3) || { echo "test_notify_access_live: skipped (no python3)"; exit 0; }
 T=$(mktemp -d)
 export XDG_RUNTIME_DIR=$T/run XDG_STATE_HOME=$T/state XDG_CONFIG_HOME=$T/cfg SCHEMA_USER_IMPORT=
 unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
@@ -49,13 +49,10 @@ elif mode == "fds":                     # main stores two fds against fdstore=1
     send("READY=1")
     r, w = os.pipe(); r2, w2 = os.pipe()
     send("FDSTORE=1\\nFDNAME=x", [r, r2])
-elif mode == "handoff":                 # launcher names a child MAINPID= and exits; child READY, then a sibling pets
+elif mode == "handoff":                 # launcher names a child MAINPID= and exits; the child sends READY
     c = os.fork()
     if c == 0:
         time.sleep(0.5); send("READY=1"); time.sleep(600); os._exit(0)
-    sib = os.fork()
-    if sib == 0:
-        time.sleep(1.5); send("WATCHDOG=1\\nSTATUS=sib"); time.sleep(5); os._exit(0)
     send("MAINPID=%d" % c)
     os._exit(0)
 while True: time.sleep(60)
@@ -64,7 +61,7 @@ EOF
 S=$T/run/schema-user/services
 mkdir -m700 "$T/run"; mkdir -p "$S" "$T/cfg"; chmod 700 "$T/run/schema-user" "$S"
 svc() { # name, nt.py args (space-separated, no quoting), extra keys
-    { printf 'name=%s\nexec=/usr/bin/python3\nargs=%s/nt.py\nnotify=1\nrestart_sec=0\n' "$1" "$T"
+    { printf 'name=%s\nexec=%s\nargs=%s/nt.py\nnotify=1\nrestart_sec=0\n' "$1" "$PY" "$T"
       for a in $2; do printf 'args=%s\n' "$a"; done
       printf '%b' "$3"; } > "$S/$1.svc"
 }
@@ -106,7 +103,9 @@ until_ok 'ev w-main notify-refused >/dev/null' || fail "w-main: no notify-refuse
 ev w-main notify-refused | grep -q "notify_access=main fields=READY" || fail "w-main: refusal line: $(ev w-main notify-refused)"
 grep -q "only the supervised main process may notify" "$T/out" || fail "no advisory line"
 
-# MAINPID= plus READY from a worker, one datagram: nothing of it counts
+# MAINPID= plus READY from a worker, one datagram: nothing of it counts. MAINPID=
+# acts only under main_pid_notify (refused with main), so this pins the refusal
+# and its field list; the decided-before-any-field order is structural
 until_ok 'ev w-mix notify-refused >/dev/null' || fail "w-mix: no notify-refused"
 ev w-mix notify-refused | grep -q "fields=READY,MAINPID" || fail "w-mix: $(ev w-mix notify-refused)"
 ev w-mix 'notify-ready|main-pid' >/dev/null && fail "w-mix: a field of the refused datagram acted"

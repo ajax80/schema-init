@@ -287,9 +287,10 @@ static void em_flags(lines_t *L, const service_t *s) {
 static void em_ready(lines_t *L, const service_t *s) {
     add_int(L, s, "notify", s->notify);
     static const char *const na[] = { "main", "all", "none", "?" };
-    /* empty on services that never notify: a new key must not read as a change on all of them */
-    add_raw(L, s, "notify_access", s->notify || s->notify_access_set ? na[s->notify_access & 3] : "",
-            s->notify || s->notify_access_set ? (s->notify_access_set ? "explicit" : "default") : NULL);
+    /* written only when the .svc says it: a baseline from before the key must
+     * not read a change on every service (diff_services treats empty as unset) */
+    add_raw(L, s, "notify_access", s->notify_access_set ? na[s->notify_access & 3] : "",
+            s->notify_access_set ? "explicit" : NULL);
     add_str(L, s, "ready_bus_name", s->ready_bus_name);
     add_str(L, s, "ready_path", s->ready_path);
     add_str(L, s, "pid_file", s->pid_file);

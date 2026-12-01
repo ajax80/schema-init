@@ -209,6 +209,7 @@ int check_main(const char *root_arg, const char *cmdline, const char *svc_dir_ov
     }
     int out = dup(STDOUT_FILENO), err = dup(STDERR_FILENO);
     redirect(fileno(cap));
+    service_warn_defaults = 1;
     int cycles = engine_load(dir);
 
     /* Which files failed is decided by loading each one again, not by the

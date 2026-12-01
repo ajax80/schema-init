@@ -3102,7 +3102,7 @@ static void notify_poll(int max_batch) {
             /* attributed to this service; now may it speak for it? Decided here,
              * once, before MAINPID= below can move child_pid */
             if (svc->notify && !notify_sender_ok(svc->notify_access, pid, svc->child_pid,
-                                                 svc->cgroup_path[0] != 0, svc->child_pid != pid)) {
+                                                 svc->cgroup_path[0] != 0, 1 /* the filter above passed only members */)) {
                 notify_refused(svc, pid, &m);
                 break;
             }

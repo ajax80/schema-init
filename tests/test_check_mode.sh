@@ -83,6 +83,8 @@ grep -q "^note: WARN: 'a' notify=1 without notify_access= defaults to main" "$T/
 grep -q "^note: .*'b'" "$T/out" && fail "na: explicit main noted"
 grep -q "^note: WARN: 'c' main_pid_notify=1 implies notify_access=all" "$T/out" || fail "na: no note for c"
 grep -q '^b\.notify_access=main' "$T/out" || fail "na: b.notify_access not serialized"
+# unset serializes empty: a baseline from before the key must not see a change on every notify service
+grep -q '^a\.notify_access=	\|^a\.notify_access=$' "$T/out" || fail "na: unset a.notify_access not empty: $(grep '^a\.notify_access' "$T/out")"
 grep -q '^d\.' "$T/out" && fail "na: d loaded"
 grep -q '^error: .*d\.svc.*notify_access=none' "$T/out" || fail "na: d not an error"
 

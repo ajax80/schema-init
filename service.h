@@ -705,6 +705,8 @@ int cmdline_modules_load(const char *cmdline, char (*names)[256], int max);
 void service_cgroup_root_low(const service_t *svcs, int n);
 void service_set_hardening_default(int on);
 int  service_hardening_default(void);
+/* --check sets it: the loader's advisory WARNs are for verify, not every boot's console */
+extern int service_warn_defaults;
 
 int services_load(const char *dir, service_t *table, int max);
 

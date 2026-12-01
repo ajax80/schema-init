@@ -17,7 +17,10 @@ trust models split by where the unit came from.
 
 - New `.svc` key `notify_access=main|all|none`, default `main`.
 - Imported units map from systemd's `NotifyAccess=` with systemd's semantics.
-- An old main pid loses authority the moment supervision moves.
+- An old main pid loses authority the moment supervision moves. (As built:
+  under `main` supervision moves only by restart, and the new run's pid is the
+  only one that counts; the `MAINPID=` hand-off exists only under `all`, where
+  every cgroup member counts by design.)
 - Operators find a service that relied on the old behaviour before it bites:
   a verify warning, and a log line naming the fix when a message is refused.
 
