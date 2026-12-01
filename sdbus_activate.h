@@ -363,7 +363,10 @@ static inline void sdbus_acts_free(sdbus_acts *a) {
     if (!a) return;
     for (int i = 0; i < a->n; i++) {
         free(a->v[i].name);
-        for (int j = 0; j < a->v[i].n_held; j++) { free(a->v[i].held[j].bytes); free(a->v[i].held[j].fds); }
+        for (int j = 0; j < a->v[i].n_held; j++) {
+            for (int k = 0; k < a->v[i].held[j].nfds; k++) close(a->v[i].held[j].fds[k]);
+            free(a->v[i].held[j].bytes); free(a->v[i].held[j].fds);
+        }
         free(a->v[i].held);
     }
     free(a->v); free(a);

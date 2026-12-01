@@ -9,9 +9,10 @@
 import os, socket, stat, subprocess, sys, tempfile, time
 
 try:
-    import dbus
+    import dbus, dbus.mainloop.glib
+    from gi.repository import GLib
 except ImportError:
-    print("test_dbus_activation_fds: skipped (no dbus-python)")
+    print("test_dbus_activation_fds: skipped (no dbus-python or PyGObject)")
     sys.exit(0)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -113,24 +114,29 @@ try:
 
     # more fds in one sendmsg than the broker's control buffer holds: the kernel
     # drops the rest (MSG_CTRUNC), so the connection's fd accounting is gone
-    t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    t.connect(bus)
-    t.settimeout(2)
-    t.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
-    ok = t.recv(256).startswith(b"OK")
-    t.sendall(b"NEGOTIATE_UNIX_FD\r\n")
-    ok = ok and t.recv(256).startswith(b"AGREE")
-    t.sendall(b"BEGIN\r\n")
-    with open(marker) as mf:
-        socket.send_fds(t, [b"l"], [mf.fileno()] * 40)
-    try:
-        dropped = t.recv(1) == b""
-    except socket.timeout:
-        dropped = False
-    except ConnectionResetError:
-        dropped = True
-    t.close()
-    check("a connection whose fds were truncated is dropped", ok and dropped, "auth ok=%s" % ok)
+    def fd_flood(batches):
+        t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        t.connect(bus)
+        t.settimeout(2)
+        t.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
+        ok = t.recv(256).startswith(b"OK")
+        t.sendall(b"NEGOTIATE_UNIX_FD\r\n")
+        ok = ok and t.recv(256).startswith(b"AGREE")
+        t.sendall(b"BEGIN\r\n")
+        with open(marker) as mf:
+            for n in batches:      # one byte each: never a whole message, the fds stay pending
+                socket.send_fds(t, [b"l"], [mf.fileno()] * n)
+                time.sleep(0.05)
+        try:
+            dropped = t.recv(1) == b""
+        except socket.timeout:
+            dropped = False
+        except ConnectionResetError:
+            dropped = True
+        t.close()
+        return ok and dropped
+    check("a connection whose fds the kernel truncated is dropped", fd_flood([40]))
+    check("a connection with more fds pending than the broker holds is dropped", fd_flood([10, 10]))
     check("broker still running", proc.poll() is None)
 finally:
     for s in raw:

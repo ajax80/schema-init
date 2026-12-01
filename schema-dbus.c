@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,7 @@ static char          *g_notify_sock;  /* NOTIFY_SOCKET: PID 1 keeps our fds acro
 #define SDBUS_SPAWN_TIMEOUT_MS 25000
 
 static pid_t spawn_service(const sdbus_svc_ent *e, const char *bus_addr);
+static void close_from_3(void);
 static void reload_request(const char *trigger, int conn_id, uint32_t serial);
 
 /* ---- epoll registration ---- */
@@ -249,14 +251,15 @@ static void release_activation(const char *name) {
             int targets[MAX_TARGETS], synth2 = 0, denied2 = 0;
             int nt = sdbus_route_targets(&w2, caller, g_names, g_conns, g_nconns,
                                          g_policy, g_replies, &synth2, &denied2, targets, MAX_TARGETS);
+            int sent_fds = 0;
             for (int k = 0; k < nt; k++) {
                 sdbus_conn *dst = conn_by_id(targets[k]);
-                if (!dst) continue;
-                if (k == 0 && held[i].nfds > 0) sdbus_conn_enqueue(dst, held[i].bytes, held[i].len, held[i].fds, held[i].nfds);
+                if (!dst || dst->is_monitor) continue;
+                if (k == 0 && held[i].nfds > 0) { sdbus_conn_enqueue(dst, held[i].bytes, held[i].len, held[i].fds, held[i].nfds); sent_fds = 1; }
                 else                            sdbus_conn_enqueue(dst, held[i].bytes, held[i].len, NULL, 0);
                 ep_update(dst);
             }
-            if (!(held[i].nfds > 0 && nt > 0)) for (int j = 0; j < held[i].nfds; j++) close(held[i].fds[j]);
+            if (!sent_fds) for (int j = 0; j < held[i].nfds; j++) close(held[i].fds[j]);
         } else {
             for (int j = 0; j < held[i].nfds; j++) close(held[i].fds[j]);
         }
@@ -529,7 +532,7 @@ static int activate_or_hold(sdbus_conn *c, sdbus_wire_msg *w,
     }
     int held = sdbus_acts_hold(pa, &m);
     free(fwd);
-    return held == 0;
+    return held == 0 ? 1 : -1;
 }
 
 /* ---- process one fully-buffered message (parsed header w, raw bytes) ---- */
@@ -551,7 +554,7 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
         consume_msg_fds(c, nfds, 0);
         return;
     }
-    if (g_nmonitors) {
+    if (g_nmonitors && sdbus_wire_forwardable(raw, rawlen, w)) {   /* sd-bus monitors drop on garbage too */
         unsigned char *mb = NULL; int ml = 0;
         if (c->unique && sdbus_wire_reforward(raw, w, c->unique, &mb, &ml) == 0) {
             monitor_copy(mb, ml, c->pending_fds, nfds, c->id);
@@ -761,8 +764,11 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
     if (denied) {
         synth_error_wire(c, w->serial, DBUS_ERROR_ACCESS_DENIED, "rejected by policy");
     } else if (synth) {
-        if (!activate_or_hold(c, w, raw, rawlen, nfds))
+        int act = activate_or_hold(c, w, raw, rawlen, nfds);
+        if (act == 0)
             synth_error_wire(c, w->serial, DBUS_ERROR_SERVICE_UNKNOWN, "name has no owner");
+        else if (act < 0)
+            synth_error_wire(c, w->serial, DBUS_ERROR_LIMITS_EXCEEDED, "cannot hold the call's fds");
     } else if (nt > 0) {
         unsigned char *bytes = NULL; int len = 0;
         if (sdbus_wire_reforward(raw, w, c->unique, &bytes, &len) == 0) {
@@ -865,18 +871,20 @@ static int on_readable(sdbus_conn *c) {
         return 1;
     }
 
+    int over = 0;
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
         if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
             int cnt = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
             int *fds = (int *)CMSG_DATA(cm);
             for (int i = 0; i < cnt; i++) {
                 if (c->n_pending_fds < SDBUS_MAX_PENDING_FDS) c->pending_fds[c->n_pending_fds++] = fds[i];
-                else close(fds[i]);
+                else { close(fds[i]); over = 1; }
             }
         }
     }
-    /* the kernel dropped fds that did not fit: the stream's fd accounting is lost */
-    if (mh.msg_flags & MSG_CTRUNC) { remove_conn(c); return 0; }
+    /* fds dropped, by the kernel (did not fit cbuf) or here (pending full): which
+       message owns which fd is lost, so the stream cannot continue */
+    if (over || (mh.msg_flags & MSG_CTRUNC)) { remove_conn(c); return 0; }
 
     if (!c->authed) {
         int r = sdbus_auth_feed(c, buf, (int)n);
@@ -1041,7 +1049,7 @@ static void reload_start(void) {
         int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);   /* not the broker's OOM shield */
         if (ofd >= 0) { (void)!write(ofd, "0\n", 2); close(ofd); }
         dup2(fd, 1);
-        close_range(3, ~0U, 0);
+        close_from_3();
         execl(g_python, "python3", g_dissect, g_system_conf, (char *)NULL);
         _exit(127);
     }
@@ -1421,6 +1429,19 @@ static int make_listen_socket(const char *path) {
     return fd;
 }
 
+/* in a forked child before exec: only stdio crosses, whatever is left open */
+static void close_from_3(void) {
+    if (close_range(3, ~0U, 0) == 0) return;
+    DIR *d = opendir("/proc/self/fd");          /* no close_range (kernel < 5.9, seccomp) */
+    if (!d) _exit(127);
+    int dfd = dirfd(d);
+    for (struct dirent *de; (de = readdir(d)); ) {
+        int fd = atoi(de->d_name);
+        if (fd > 2 && fd != dfd) close(fd);
+    }
+    closedir(d);
+}
+
 /* fork+exec an activatable service, dropping to its User= before exec. Returns
    the child pid, or -1 if fork failed. Matches stock dbus-daemon: clean env with
    DBUS_STARTER_*; broker fds are CLOEXEC and the child closes any others. */
@@ -1438,7 +1459,7 @@ static pid_t spawn_service(const sdbus_svc_ent *e, const char *bus_addr) {
         int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
         if (ofd >= 0) { (void)!write(ofd, "0\n", 2); close(ofd); }
     }
-    close_range(3, ~0U, 0);              /* only stdio crosses exec, whatever is left open */
+    close_from_3();
     struct passwd *pw = getpwnam(e->user);
     if (!pw) _exit(127);                 /* unknown User= -> fail closed, never run as root */
     if (sdbus_activate_should_drop_privs(g_system_bus, pw->pw_uid)) {

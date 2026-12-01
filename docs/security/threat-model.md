@@ -252,8 +252,8 @@ never boot, so their `init=` is untrusted.
 - **Passed fds:** received close-on-exec, and both of the broker's exec paths
   (activated services, the policy-reload helper) close everything but stdio, so
   no client's fds reach another process except as message payload. A call held
-  while its service starts keeps its own duplicates of its fds (#627). An fd
-  message whose fds the kernel truncated drops the connection. Bodies of fd
+  while its service starts keeps its own duplicates of its fds (#627). A
+  connection that sends more fds than the broker can account for is dropped. Bodies of fd
   messages stay opaque to the broker; their header signature is validated.
 - **Residual:** a policy file that allows too much is honoured as written.
 
@@ -365,7 +365,7 @@ Every boundary fix needs a test that fails without the fix.
 | #590 verify sandbox | verify | `sudo make verify-sandbox-live` (18 hostile probes and an unbuildable-sandbox case), CI job `verify-sandbox` |
 | #625 template runner: `stop` ends a running job (SIGTERM/SIGKILL its group, no re-mark active), Ctrl-C doesn't leave it running unlocked, a stale stop mark can't wedge the instance | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`; each case checked to fail with its fix reverted |
 | #626 template (resolved through symlinks) and every directory above it must be root-owned and not writable by others | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`: a 0666 template, a 0777 directory, and a symlink into a 0777 directory are refused |
-| #627 a call held for activation keeps its own fds (it kept numbers the broker had closed, so the service could get another client's socket and the broker closed that client's connection); client fds are CLOEXEC and never reach an activated service; truncated fds drop the connection; fd messages' signatures are validated | schema-dbus | `tests/test_dbus_activation_fds.py` (live broker), `tests/test_sdbus_activate.c` `test_hold_fds`, `tests/test_sdbus_forward.c`; each fix checked to fail with it reverted (receive CLOEXEC and the exec-side close cover each other) |
+| #627 a call held for activation keeps its own fds (it kept numbers the broker had closed, so the service could get another client's socket and the broker closed that client's connection); client fds are CLOEXEC and never reach an activated service; fds the broker cannot account for drop the connection; fd messages' signatures are validated, monitors included | schema-dbus | `tests/test_dbus_activation_fds.py` (live broker), `tests/test_sdbus_activate.c` `test_hold_fds`, `tests/test_sdbus_forward.c`; each fix checked to fail with it reverted (receive CLOEXEC and the exec-side close cover each other) |
 | #624 ISO attestation outside the privileged PR build | CI | none automated; checked by dispatch run 46483046804 (`gh attestation verify` passes, a fake ISO fails) |
 
 The three added in #600 were each checked to fail with their fix removed. `test_ctl_gate.c`
