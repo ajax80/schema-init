@@ -410,7 +410,7 @@ def _slice_text(n):
                 raise Masked(n)
             _note_private(p)
             try:
-                base = _read_trusted(p)
+                base = _read_root_file(p)
             except Untrusted:
                 raise
             except OSError:
@@ -2682,7 +2682,7 @@ class Untrusted(OSError):
 # in after the walk doesn't match. Under MIGRATE_ROOT (tests, an offline
 # tree) the euid counts as root and the walk stops there. User mode reads
 # the user's own files, as before.
-def _read_trusted(path):
+def _read_root_file(path):
     if _USER:
         with open(path) as f:
             return f.read()
@@ -2729,7 +2729,7 @@ def _dropin_text(names):
             continue        # a /dev/null link or empty file masks that drop-in
         _note_private(drop[e])
         try:
-            text += "\n" + _read_trusted(drop[e])
+            text += "\n" + _read_root_file(drop[e])
         except Untrusted:
             raise           # half a unit is worse than none: refuse it all
         except OSError:
@@ -2743,7 +2743,7 @@ def read_unit(path):
     _note_private(path)
     if _masked(path):
         return ""           # /dev/null or empty, which is what reading it gave
-    text = _read_trusted(path)
+    text = _read_root_file(path)
     return text + _dropin_text(dict.fromkeys((os.path.basename(path), os.path.basename(os.path.realpath(path)))))
 
 
