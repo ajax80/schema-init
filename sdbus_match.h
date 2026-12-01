@@ -5,8 +5,10 @@
    key='value' pairs (D-Bus match rules). A key the spec doesn't define is
    refused, as dbus-daemon refuses it: ignored, it would only broaden the rule.
    argN= and argNpath= for N >= 1 are the spec's and clients send them, but the
-   router decodes only arg0: they are accepted and don't narrow (the client
-   library filters what it gets). eavesdrop= is accepted and has no effect:
+   router decodes only arg0: they are accepted and don't narrow. An AddMatch
+   client's library filters what it gets; a monitor (BecomeMonitor, privileged)
+   sees the extra traffic unfiltered. arg0= and arg0namespace= also see an
+   object-path arg0, which dbus-daemon matches only with arg0path= (follow-up). eavesdrop= is accepted and has no effect:
    only BecomeMonitor sees traffic not meant for it. Escaped quotes in values
    are not supported (interface/member/path names never contain them). */
 
