@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 /* write a .service file into dir */
@@ -86,6 +88,30 @@ static sdbus_held_msg mk(int caller, uint32_t serial, sdbus_held_kind k) {
     m.bytes = (unsigned char *)strdup("wire"); m.len = 4;
     m.caller_id = caller; m.serial = serial; m.expects_reply = 1; m.kind = k;
     return m;
+}
+
+/* hold owns copies of the fds: the caller closes its own right after, and a held
+   fd number reused by the next accept would hand another client's socket to the
+   activated service. The copies are CLOEXEC so a later spawn does not inherit them. */
+static void test_hold_fds(void) {
+    sdbus_acts *a = sdbus_acts_new();
+    sdbus_pending_act *e = sdbus_acts_begin(a, "com.fd", 77, 1000);
+    char path[] = "/tmp/sdbus-holdfd-XXXXXX";
+    int f = mkstemp(path); assert(f >= 0); unlink(path);
+    struct stat want; assert(fstat(f, &want) == 0);
+    sdbus_held_msg m = mk(1, 1, SDBUS_HELD_IMPLICIT);
+    m.fds = malloc(sizeof(int)); m.fds[0] = f; m.nfds = 1;
+    sdbus_acts_hold(e, &m);
+    close(f); free(m.fds); free(m.bytes);
+    int reuse = open("/dev/null", O_RDONLY);         /* takes the lowest free number */
+    sdbus_held_msg *out = NULL; int n = 0;
+    assert(sdbus_acts_take(a, "com.fd", &out, &n) == 1 && n == 1 && out[0].nfds == 1);
+    struct stat got;
+    assert(fstat(out[0].fds[0], &got) == 0);
+    assert(got.st_dev == want.st_dev && got.st_ino == want.st_ino);
+    assert(fcntl(out[0].fds[0], F_GETFD) & FD_CLOEXEC);
+    close(out[0].fds[0]); close(reuse);
+    free(out[0].bytes); free(out[0].fds); free(out);
 }
 
 static void test_pending(void) {
@@ -249,6 +275,7 @@ int main(void) {
     test_parse();
     test_masklist();
     test_pending();
+    test_hold_fds();
     test_should_drop_privs();
     test_build_env();
     test_default_user_session_mode();

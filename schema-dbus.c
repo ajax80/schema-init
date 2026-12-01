@@ -518,29 +518,18 @@ static int activate_or_hold(sdbus_conn *c, sdbus_wire_msg *w,
     m.caller_id = c->id; m.serial = w->serial;
     m.expects_reply = !(w->flags & SDBUS_FLAG_NO_REPLY);
     m.kind = SDBUS_HELD_IMPLICIT;
-    if (nfds > 0) {
-        m.fds = malloc(nfds * sizeof(int));
-        for (int i = 0; i < nfds; i++) m.fds[i] = dup(c->pending_fds[i]);
-        m.nfds = nfds;
-    }
+    m.fds = c->pending_fds; m.nfds = nfds;   /* hold duplicates them */
 
     sdbus_pending_act *pa = sdbus_acts_find(g_acts, w->destination);
     if (!pa) {
         pid_t pid = spawn_service(e, g_bus_addr);
-        if (pid < 0) {                          /* fork failed -> ServiceUnknown path */
-            free(fwd);
-            for (int i = 0; i < m.nfds; i++) close(m.fds[i]);
-            free(m.fds);
-            return 0;
-        }
+        if (pid < 0) { free(fwd); return 0; }  /* fork failed -> ServiceUnknown path */
         pa = sdbus_acts_begin(g_acts, w->destination, pid,
                               sdbus__now_ms() + SDBUS_SPAWN_TIMEOUT_MS);
     }
-    sdbus_acts_hold(pa, &m);        /* deep-copies bytes + fds */
+    int held = sdbus_acts_hold(pa, &m);
     free(fwd);
-    for (int i = 0; i < m.nfds; i++) close(m.fds[i]);
-    free(m.fds);
-    return 1;
+    return held == 0;
 }
 
 /* ---- process one fully-buffered message (parsed header w, raw bytes) ---- */
@@ -868,7 +857,9 @@ static int on_readable(sdbus_conn *c) {
     struct iovec iov = { buf, sizeof buf };
     mh.msg_iov = &iov; mh.msg_iovlen = 1;
     mh.msg_control = cbuf; mh.msg_controllen = sizeof cbuf;
-    ssize_t n = recvmsg(c->fd, &mh, 0);
+    /* CLOEXEC on arrival: an activated service or the reload helper forked
+       meanwhile must not inherit another client's fds */
+    ssize_t n = recvmsg(c->fd, &mh, MSG_CMSG_CLOEXEC);
     if (n <= 0) {
         if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) { remove_conn(c); return 0; }
         return 1;
@@ -884,6 +875,8 @@ static int on_readable(sdbus_conn *c) {
             }
         }
     }
+    /* the kernel dropped fds that did not fit: the stream's fd accounting is lost */
+    if (mh.msg_flags & MSG_CTRUNC) { remove_conn(c); return 0; }
 
     if (!c->authed) {
         int r = sdbus_auth_feed(c, buf, (int)n);
@@ -1048,6 +1041,7 @@ static void reload_start(void) {
         int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);   /* not the broker's OOM shield */
         if (ofd >= 0) { (void)!write(ofd, "0\n", 2); close(ofd); }
         dup2(fd, 1);
+        close_range(3, ~0U, 0);
         execl(g_python, "python3", g_dissect, g_system_conf, (char *)NULL);
         _exit(127);
     }
@@ -1429,7 +1423,7 @@ static int make_listen_socket(const char *path) {
 
 /* fork+exec an activatable service, dropping to its User= before exec. Returns
    the child pid, or -1 if fork failed. Matches stock dbus-daemon: clean env with
-   DBUS_STARTER_*; all broker fds are CLOEXEC so exec closes them. */
+   DBUS_STARTER_*; broker fds are CLOEXEC and the child closes any others. */
 static pid_t spawn_service(const sdbus_svc_ent *e, const char *bus_addr) {
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -1444,6 +1438,7 @@ static pid_t spawn_service(const sdbus_svc_ent *e, const char *bus_addr) {
         int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
         if (ofd >= 0) { (void)!write(ofd, "0\n", 2); close(ofd); }
     }
+    close_range(3, ~0U, 0);              /* only stdio crosses exec, whatever is left open */
     struct passwd *pw = getpwnam(e->user);
     if (!pw) _exit(127);                 /* unknown User= -> fail closed, never run as root */
     if (sdbus_activate_should_drop_privs(g_system_bus, pw->pw_uid)) {

@@ -4,7 +4,9 @@
 #include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <sys/types.h>
 
@@ -305,14 +307,28 @@ static inline sdbus_pending_act *sdbus_acts_begin(sdbus_acts *a, const char *nam
     return e;
 }
 
-static inline void sdbus_acts_hold(sdbus_pending_act *e, const sdbus_held_msg *m) {
+/* Deep-copies bytes and fds: the held message owns its own CLOEXEC duplicates,
+   since the caller's fds are closed once it returns and a held fd *number* would
+   by then name whatever the broker opened next (another client's socket).
+   Returns -1, holding nothing, if an fd cannot be duplicated. */
+static inline int sdbus_acts_hold(sdbus_pending_act *e, const sdbus_held_msg *m) {
+    int *fds = NULL, nfds = 0;
+    if (m->nfds > 0 && m->fds) {
+        fds = malloc(m->nfds * sizeof(int));
+        for (; nfds < m->nfds; nfds++)
+            if ((fds[nfds] = fcntl(m->fds[nfds], F_DUPFD_CLOEXEC, 0)) < 0) {
+                while (nfds--) close(fds[nfds]);
+                free(fds);
+                return -1;
+            }
+    }
     e->held = realloc(e->held, (e->n_held + 1) * sizeof *e->held);
     sdbus_held_msg *d = &e->held[e->n_held++];
     *d = *m;
     if (m->len > 0 && m->bytes) { d->bytes = malloc(m->len); memcpy(d->bytes, m->bytes, m->len); }
     else { d->bytes = NULL; d->len = 0; }
-    if (m->nfds > 0 && m->fds) { d->fds = malloc(m->nfds * sizeof(int)); memcpy(d->fds, m->fds, m->nfds * sizeof(int)); }
-    else { d->fds = NULL; d->nfds = 0; }
+    d->fds = fds; d->nfds = nfds;
+    return 0;
 }
 
 /* remove entry at index i, handing its held[] array to *out (ownership transfers). */

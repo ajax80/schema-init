@@ -110,6 +110,7 @@ static inline int sdbus_wire_forwardable(const unsigned char *buf, int len,
     } else {
         return 0;                                    /* unknown message type */
     }
+    if (w->signature && !dbus_signature_validate(w->signature, NULL)) return 0;
     if (sdbus_wire_n_fds(w) > 0) return 1;           /* body opaque; header vetted */
     DBusError e; dbus_error_init(&e);
     int needed = dbus_message_demarshal_bytes_needed((const char *)buf, len);
