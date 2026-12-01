@@ -1,3 +1,4 @@
+#include "../service.h"
 #include "../notify.h"
 #include <assert.h>
 #include <dirent.h>
@@ -208,6 +209,38 @@ int main(void) {
     close(fd);
     unlink(path);
     rmdir(dir);
+
+    /* ---- who may notify: one decision per datagram ---- */
+    /* main: only the supervised pid, cgroup or not */
+    assert(notify_sender_ok(NOTIFY_ACCESS_MAIN, 100, 100, 1, 1) == 1);
+    assert(notify_sender_ok(NOTIFY_ACCESS_MAIN, 101, 100, 1, 1) == 0);
+    assert(notify_sender_ok(NOTIFY_ACCESS_MAIN, 100, 0, 1, 1) == 0);
+    assert(notify_sender_ok(NOTIFY_ACCESS_MAIN, 0, 0, 0, 0) == 0);
+    /* all: the cgroup widens it; without one only the main pid counts */
+    assert(notify_sender_ok(NOTIFY_ACCESS_ALL, 101, 100, 1, 1) == 1);
+    assert(notify_sender_ok(NOTIFY_ACCESS_ALL, 101, 100, 1, 0) == 0);
+    assert(notify_sender_ok(NOTIFY_ACCESS_ALL, 101, 100, 0, 1) == 0);
+    assert(notify_sender_ok(NOTIFY_ACCESS_ALL, 100, 100, 0, 0) == 1);
+    assert(notify_sender_ok(NOTIFY_ACCESS_ALL, -1, 100, 1, 1) == 0);
+    /* none: nobody, and the no-cgroup fallback never brings it back */
+    assert(notify_sender_ok(NOTIFY_ACCESS_NONE, 100, 100, 1, 1) == 0);
+    assert(notify_sender_ok(NOTIFY_ACCESS_NONE, 100, 100, 0, 0) == 0);
+    assert(notify_sender_ok(NOTIFY_ACCESS_BAD, 100, 100, 1, 1) == 0);
+    printf("test_notify sender_ok: OK\n");
+
+    char fl[128];
+    const char *mf = "READY=1\nWATCHDOG=1\nMAINPID=7\n";
+    assert(notify_parse(mf, strlen(mf), &m) == 1);
+    notify_fields(&m, fl, sizeof fl);
+    assert(strcmp(fl, "READY,WATCHDOG,MAINPID") == 0);
+    memset(&m, 0, sizeof m);
+    notify_fields(&m, fl, sizeof fl);
+    assert(strcmp(fl, "-") == 0);
+    mf = "STATUS=x\nFDSTORE=1\nSTOPPING=1";
+    assert(notify_parse(mf, strlen(mf), &m) == 1);
+    notify_fields(&m, fl, sizeof fl);
+    assert(strcmp(fl, "STOPPING,STATUS,FDSTORE") == 0);
+    printf("test_notify fields: OK\n");
     printf("test_notify: ALL OK\n");
     return 0;
 }
