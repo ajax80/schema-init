@@ -848,7 +848,7 @@ static void test_instance_run(void) {
     close(47);
 
     /* nor does a detached job hold the caller's other fds while it runs */
-    write_file(unit, "[Service]\nType=oneshot\nExecStart=/bin/sleep 3\n");
+    write_file(unit, "[Service]\nType=oneshot\nExecStart=/bin/sleep 10\n");
     assert(pipe(pfd) == 0);
     nb = fork();
     assert(nb >= 0);
@@ -858,11 +858,29 @@ static void test_instance_run(void) {
         _exit(run3("restart", "--no-block", "job@nb5"));
     }
     close(pfd[1]);
-    t0 = time(NULL);
+    struct timespec m0, m1;
+    clock_gettime(CLOCK_MONOTONIC, &m0);
     while (read(pfd[0], drain, sizeof drain) > 0) ;
-    assert(time(NULL) - t0 < 2);
+    clock_gettime(CLOCK_MONOTONIC, &m1);
+    assert(m1.tv_sec - m0.tv_sec < 5);
     close(pfd[0]);
     assert(waitpid(nb, &bst, 0) == nb && WEXITSTATUS(bst) == 0);
+    setenv("SCHEMA_INSTANCE_STOP_SEC", "5", 1);
+    assert(run("stop", "job@nb5") == 0);
+
+    /* a caller with stdin closed: the detached job still holds its lock */
+    nb = fork();
+    assert(nb >= 0);
+    if (nb == 0) { close(0); _exit(run3("restart", "--no-block", "job@c0")); }
+    assert(waitpid(nb, &bst, 0) == nb && WEXITSTATUS(bst) == 0);
+    snprintf(lock, sizeof lock, "%s/job@c0.service.lock", rdir);
+    for (tries = 0; tries < 100 && access(lock, F_OK) != 0; tries++) usleep(20000);
+    usleep(200000);
+    lfd = open(lock, O_WRONLY);
+    assert(lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) != 0);
+    close(lfd);
+    assert(run("stop", "job@c0") == 0);
+    unsetenv("SCHEMA_INSTANCE_STOP_SEC");
 
     /* stop / try-restart of an instance stay no-ops; --user is untouched */
     assert(run("stop", "job@x") == 0);
