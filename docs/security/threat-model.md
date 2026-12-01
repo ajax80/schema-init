@@ -257,7 +257,11 @@ never boot, so their `init=` is untrusted.
 - **Resource pinning:** pre-auth floods and match rules (#180), per-connection
   inbound buffering (#472), and 512 names per connection (ac11c28) are capped.
   A match rule is at most 1024 bytes (dbus-daemon's limit), for AddMatch and
-  BecomeMonitor alike. Pending replies are capped at 512 per connection and
+  BecomeMonitor alike. The memory a connection's rules retain is accounted
+  (raw and parsed copies plus allocation overhead) and reported by
+  `org.freedesktop.DBus.Debug.Stats` (`GetStats`, `GetConnectionStats`; root or
+  the bus owner only), the measurement for per-uid and broker-wide byte caps
+  (Charles 11-30: 256 conns × 512 rules × 1 KB ≈ 128 MB per uid today). Pending replies are capped at 512 per connection and
   8192 per uid; a call over the cap is answered `LimitsExceeded` and not
   delivered (root has no per-uid cap, since the callee decides when a call
   ends). Calls held while a service starts are capped at 512 / 16 MB per

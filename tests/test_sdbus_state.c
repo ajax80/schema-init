@@ -93,6 +93,9 @@ int main(void) {
     assert(rc[1]->in_len == 10 && !memcmp(rc[1]->in, "0123456789", 10));
     assert(rc[1]->n_pending_fds == 1 && rc[1]->pending_fds[0] == 88);
     assert(rc[1]->matches && rc[1]->matches->n == 2);
+    assert(rc[1]->matches->bytes == sdbus_match_rule_cost(strlen("type='signal',interface='a.B'")) +
+           sdbus_match_rule_cost(strlen("type='signal',member='NameOwnerChanged',arg0=':1.7'")));   /* rebuilt on restore */
+    assert(rc[1]->matches->peak_bytes == rc[1]->matches->bytes);
     assert(rule_has(rc[1]->matches, "type='signal',interface='a.B'"));
     assert(rule_has(rc[1]->matches, "type='signal',member='NameOwnerChanged',arg0=':1.7'"));
     {

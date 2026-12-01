@@ -6,6 +6,7 @@
 #   - calls held while an activatable service starts stop at
 #     SDBUS_MAX_HELD_PER_CONN per connection (implicit and StartServiceByName);
 #   - AddMatch and BecomeMonitor refuse a rule over 1024 bytes with LimitsExceeded.
+#   - Debug.Stats GetConnectionStats / GetStats report rules and retained bytes.
 import os, re, subprocess, sys, tempfile, time
 
 try:
@@ -116,6 +117,18 @@ try:
           err_name(lambda: m2.add_match_string(rule_ok)) is None)
     e = err_name(lambda: m2.add_match_string(rule_long))
     check("AddMatch of a %d-byte rule gets LimitsExceeded" % (RULE_MAX + 1), e == LIMITS, e)
+
+    # Debug.Stats through the live router: the refused rule left the accounting as it was
+    def stats(method, *args):
+        return m2.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                "org.freedesktop.DBus.Debug.Stats", method,
+                                "s" if args else "", args, timeout=5)
+    cs = stats("GetConnectionStats", m2.get_unique_name())
+    check("GetConnectionStats counts the stored rule only", cs["MatchRules"] == 1, cs)
+    check("its retained bytes cover the raw and parsed copies", cs["MatchBytes"] >= 2 * RULE_MAX, cs)
+    gs = stats("GetStats")
+    me = gs["Users"].get(os.getuid())
+    check("GetStats breaks rules down by uid", me is not None and me[2] == gs["MatchBytes"], gs)
 
     mon = dbus.bus.BusConnection(addr)
     e = err_name(lambda: mon.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",

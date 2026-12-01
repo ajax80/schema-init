@@ -1,3 +1,4 @@
+#include <malloc.h>
 #include "../sdbus_match.h"
 #include <assert.h>
 #include <stdio.h>
@@ -176,6 +177,26 @@ int main(void) {
         assert(sdbus_match_signal(me, "i", "M", "/p", "s", NULL, 0, "") == 1);
         assert(sdbus_match_signal(me, "i", "M", "/p", "s", NULL, 0, "/a") == 0);
         sdbus_match_free(me);
+    }
+    {   /* retained-memory accounting: what a rule costs the broker, refunded exactly */
+        sdbus_matchset *ma = sdbus_match_new();
+        const char *r1 = "type='signal',interface='a.B',member='C'";
+        size_t c1 = sdbus_match_rule_cost(strlen(r1));
+        assert(c1 >= sizeof(sdbus_match_rule) + 2 * strlen(r1));   /* raw copy + parsed copies */
+        assert(sdbus_match_add(ma, r1) == 0 && ma->bytes == c1);
+        assert(sdbus_match_add(ma, r1) == 0 && ma->bytes == 2 * c1);   /* a duplicate is stored twice */
+        assert(sdbus_match_add(ma, "type='signal',bogus='x'") == -1 && ma->bytes == 2 * c1);
+        char big[SDBUS_MAX_MATCH_RULE_LEN + 2];
+        memset(big, 'a', sizeof big - 1); big[sizeof big - 1] = 0;
+        assert(sdbus_match_add(ma, big) == SDBUS_MATCH_TOO_LONG && ma->bytes == 2 * c1);
+        assert(sdbus_match_remove(ma, "type='nope'") == -1 && ma->bytes == 2 * c1);
+        assert(sdbus_match_remove(ma, r1) == 0 && ma->bytes == c1);   /* one copy refunded */
+        /* the refunded slot is really given back: the array shrinks with n */
+        assert(malloc_usable_size(ma->rules) < 2 * sizeof(sdbus_match_rule));
+        assert(ma->peak_n == 2 && ma->peak_bytes == 2 * c1);
+        assert(sdbus_match_remove(ma, r1) == 0 && ma->bytes == 0 && ma->n == 0);
+        assert(ma->peak_n == 2 && ma->peak_bytes == 2 * c1);
+        sdbus_match_free(ma);
     }
     printf("all sdbus_match tests passed\n");
     return 0;
