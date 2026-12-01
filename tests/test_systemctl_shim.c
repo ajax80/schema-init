@@ -823,6 +823,47 @@ static void test_instance_run(void) {
     close(pfd[0]);
     assert(waitpid(nb, &bst, 0) == nb && WEXITSTATUS(bst) == 0);
 
+    /* a command gets stdio and nothing else: not the caller's fds (rpm's, a
+     * non-CLOEXEC one here), not the runner's own /dev/null */
+    char leak[400];
+    snprintf(leak, sizeof leak, "%s/leaked-fd", sandbox);
+    write_file(leak, "");
+    int lk = open(leak, O_RDONLY);
+    assert(lk >= 0 && dup2(lk, 47) == 47);
+    close(lk);
+    unlink(mark);
+    snprintf(body, sizeof body, "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'ls -l /proc/self/fd > %s'\n", mark);
+    write_file(unit, body);
+    assert(run("start", "job@fd") == 0);
+    assert(slurp_has(mark, "0 -> /dev/null"));
+    assert(!slurp_has(mark, "leaked-fd"));
+    char *fds = NULL;
+    size_t fdn = 0;
+    FILE *ff = fopen(mark, "r");
+    assert(ff && getdelim(&fds, &fdn, '\0', ff) > 0);
+    fclose(ff);
+    char *dn1 = strstr(fds, "-> /dev/null");
+    assert(dn1 && !strstr(dn1 + 1, "-> /dev/null"));
+    free(fds);
+    close(47);
+
+    /* nor does a detached job hold the caller's other fds while it runs */
+    write_file(unit, "[Service]\nType=oneshot\nExecStart=/bin/sleep 3\n");
+    assert(pipe(pfd) == 0);
+    nb = fork();
+    assert(nb >= 0);
+    if (nb == 0) {
+        close(pfd[0]);
+        if (pfd[1] != 5) { dup2(pfd[1], 5); close(pfd[1]); }
+        _exit(run3("restart", "--no-block", "job@nb5"));
+    }
+    close(pfd[1]);
+    t0 = time(NULL);
+    while (read(pfd[0], drain, sizeof drain) > 0) ;
+    assert(time(NULL) - t0 < 2);
+    close(pfd[0]);
+    assert(waitpid(nb, &bst, 0) == nb && WEXITSTATUS(bst) == 0);
+
     /* stop / try-restart of an instance stay no-ops; --user is untouched */
     assert(run("stop", "job@x") == 0);
     assert(run("try-restart", "job@x") == 0);

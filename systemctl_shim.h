@@ -867,6 +867,23 @@ __attribute__((unused)) static const char *inst_log_path(void) {
 /* a blocking start interrupted (Ctrl-C, SIGTERM to systemctl): the command
  * is in its own group, so pass the signal on and stop the job, rather than
  * leave it running without the lock that keeps a second start out */
+/* in a forked child: callers (rpm scriptlets) leave fds open without
+ * CLOEXEC, and neither a command nor a detached job may keep them. keep (a
+ * lock the child must go on holding) survives; -1 for none. */
+static void shim_close_from_3(int keep) {
+    if (keep < 3 ? close_range(3, ~0U, 0) == 0
+                 : (keep == 3 || close_range(3, keep - 1, 0) == 0) &&
+                   close_range(keep + 1, ~0U, 0) == 0) return;
+    DIR *d = opendir("/proc/self/fd");          /* no close_range (kernel < 5.9, seccomp) */
+    if (!d) _exit(127);
+    int dfd = dirfd(d);
+    for (struct dirent *de; (de = readdir(d)); ) {
+        int fd = atoi(de->d_name);
+        if (fd > 2 && fd != dfd && fd != keep) close(fd);
+    }
+    closedir(d);
+}
+
 static volatile sig_atomic_t inst_cur_pg, inst_interrupted;
 static char inst_stop_path[PATH_MAX];
 static void inst_on_signal(int sig) {
@@ -910,11 +927,12 @@ __attribute__((unused)) static int inst_exec_all(const struct inst_unit *u, cons
         if (pid == 0) {
             setpgid(0, 0);
             for (int k = 0; k < 3; k++) sigaction(sigs[k], &old[k], NULL);
-            int dn = open("/dev/null", O_RDWR);
+            int dn = open("/dev/null", O_RDWR | O_CLOEXEC);
             if (dn >= 0) dup2(dn, 0);
             if (logfd >= 0) { dup2(logfd, 1); dup2(logfd, 2); }
             if (chdir("/") != 0) _exit(127);
             umask(022);
+            shim_close_from_3(-1);
             clearenv();
             setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin", 1);
             setenv("LANG", "C.UTF-8", 1);
@@ -1083,8 +1101,9 @@ static int inst_run_d(const char *unit, int no_block, int restart, int depth) {
         /* detached, so it outlives the rpm transaction that asked for it; the
          * lock fd goes with it. Our caller's stdio must not stay open in it,
          * or a caller reading our output through a pipe waits for the job. */
-        int dn = open("/dev/null", O_RDWR);
+        int dn = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+        shim_close_from_3(lfd);
         setsid();
         signal(SIGHUP, SIG_IGN);
         pid_t g = fork();
@@ -1128,8 +1147,9 @@ __attribute__((unused)) static void inst_stop(const char *unit, int no_block) {
             close(lfd);
             return;
         }
-        int dn = open("/dev/null", O_RDWR);
+        int dn = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+        shim_close_from_3(lfd);
         setsid();
         signal(SIGHUP, SIG_IGN);
         if (fork() != 0) _exit(0);
@@ -1376,7 +1396,7 @@ __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
             if (pid < 0) return 1;
             if (pid == 0) {
                 /* the empty reply ("()") is not the caller's output */
-                int dn = open("/dev/null", O_WRONLY);
+                int dn = open("/dev/null", O_WRONLY | O_CLOEXEC);
                 if (dn >= 0) { dup2(dn, 1); close(dn); }
                 execlp("gdbus", "gdbus", "call", "--system", "--dest", "org.freedesktop.DBus",
                        "--object-path", "/org/freedesktop/DBus",
