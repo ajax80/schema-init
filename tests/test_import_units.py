@@ -2118,4 +2118,61 @@ for _d, _v, _sec in (("Delegate", "yes", "Service"), ("SendSIGKILL", "no", "Serv
     _o = _sl(_d + "=" + _v + "\n") if _sec == "Service" else _sl("", "[Unit]\n" + _d + "=" + _v + "\n")
     check("%s=%s is warned" % (_d, _v), si.WARN_PREFIX + _d + "=" in _o)
 
+# --- trust (Charles audit 11-30, #9): units run as root, so only root's count ---
+_tr = tempfile.mkdtemp()
+os.environ["MIGRATE_ROOT"] = _tr
+os.environ["SCHEMA_STATE_DIR"] = os.path.join(_tr, "var/lib/schema-init")
+os.environ["SCHEMA_SVC_DIR"] = os.path.join(_tr, "etc/schema-init/services")
+_tul, _tet = os.path.join(_tr, "usr/lib/systemd/system"), os.path.join(_tr, "etc/systemd/system")
+for d in (_tul, _tet, os.environ["SCHEMA_STATE_DIR"], os.environ["SCHEMA_SVC_DIR"]):
+    os.makedirs(d)
+_U = "[Service]\nExecStart=/usr/bin/t\n[Install]\nWantedBy=multi-user.target\n"
+def tput(path, text=_U, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+def timport(n):
+    return si.import_one(n, force=True)
+
+tput(os.path.join(_tul, "ok.service"))
+check("trust: a root-owned 0644 unit imports", timport("ok")[0] == "imported")
+tput(os.path.join(_tul, "gw.service"), mode=0o664)
+st, det = timport("gw")
+check("trust: a group-writable unit is refused, nothing written",
+      st == "error" and "writable" in det and not os.path.exists(os.path.join(os.environ["SCHEMA_SVC_DIR"], "gw.svc")))
+tput(os.path.join(_tul, "ww.service"), mode=0o646)
+check("trust: a world-writable unit is refused", timport("ww")[0] == "error")
+_open = os.path.join(_tr, "srv/drop")
+tput(os.path.join(_open, "evil.service"))
+os.chmod(_open, 0o777)
+os.symlink(os.path.join(_open, "evil.service"), os.path.join(_tet, "ev.service"))
+check("trust: a link to a unit in a world-writable dir is refused", timport("ev")[0] == "error")
+os.symlink(os.path.join(_tul, "ok.service"), os.path.join(_tet, "al.service"))
+check("trust: a link to a trusted unit (an alias) imports", timport("al")[0] == "imported")
+tput(os.path.join(_tul, "dr.service"))
+tput(os.path.join(_tet, "dr.service.d/x.conf"), "[Service]\nUser=nobody\n", mode=0o664)
+check("trust: a group-writable drop-in refuses the whole unit", timport("dr")[0] == "error")
+tput(os.path.join(_tul, "dd.service"))
+tput(os.path.join(_tet, "dd.service.d/x.conf"), "[Service]\nUser=nobody\n")
+os.chmod(os.path.join(_tet, "dd.service.d"), 0o777)
+check("trust: a drop-in in a world-writable dir refuses the unit", timport("dd")[0] == "error")
+os.symlink("/dev/null", os.path.join(_tet, "mk.service"))
+os.mkfifo(os.path.join(_tul, "ff.service"), 0o644)
+check("trust: a fifo is no unit: reads as masked, never opened", timport("ff")[0] != "imported" and si.read_unit(os.path.join(_tul, "ff.service")) == "")
+check("trust: a masked unit is still just masked", si.read_unit(os.path.join(_tet, "mk.service")) == "")
+tput(os.path.join(_tul, "sw.service"))
+tput(os.path.join(_tul, ".sw-new"), "[Service]\nExecStart=/usr/bin/swapped\n")
+_real_open = os.open
+def _swap_open(path, *a, **k):
+    if path == os.path.join(_tul, "sw.service"):
+        os.rename(os.path.join(_tul, ".sw-new"), path)
+    return _real_open(path, *a, **k)
+os.open = _swap_open
+try:
+    st, det = timport("sw")
+finally:
+    os.open = _real_open
+check("trust: a unit swapped after the walk is refused", st == "error" and "replaced" in det)
+
 print("PASS" if all(results) else "FAIL"); sys.exit(0 if all(results) else 1)
