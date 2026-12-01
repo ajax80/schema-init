@@ -3,6 +3,8 @@
 #   - a caller holding SDBUS_MAX_REPLIES_PER_CONN unanswered calls gets
 #     LimitsExceeded for the next one (pending-reply table stays bounded), and a
 #     reply frees a slot;
+#   - calls held while an activatable service starts stop at
+#     SDBUS_MAX_HELD_PER_CONN per connection (implicit and StartServiceByName);
 #   - AddMatch and BecomeMonitor refuse a rule over 1024 bytes with LimitsExceeded.
 import os, re, subprocess, sys, tempfile, time
 
@@ -16,10 +18,13 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BROKER = os.path.join(REPO, "schema-dbus")
 with open(os.path.join(REPO, "sdbus_reply.h")) as f:
     CAP = int(re.search(r"#define SDBUS_MAX_REPLIES_PER_CONN (\d+)", f.read()).group(1))
+with open(os.path.join(REPO, "sdbus_activate.h")) as f:
+    HOLD_CAP = int(re.search(r"#define SDBUS_MAX_HELD_PER_CONN (\d+)", f.read()).group(1))
 with open(os.path.join(REPO, "sdbus_match.h")) as f:
     RULE_MAX = int(re.search(r"#define SDBUS_MAX_MATCH_RULE_LEN (\d+)", f.read()).group(1))
 LIMITS = "org.freedesktop.DBus.Error.LimitsExceeded"
 SINK = "org.schema.TestSink"
+SLOW = "org.schema.TestSlow"
 results = []
 
 
@@ -37,6 +42,10 @@ def err_name(fn):
 
 
 d = tempfile.mkdtemp(prefix="sdbus-limits-")
+os.mkdir(d + "/svc")
+# activatable, but never claims its name: calls to it stay held until the spawn timeout
+with open(os.path.join(d, "svc", SLOW + ".service"), "w") as f:
+    f.write("[D-BUS Service]\nName=%s\nExec=/bin/sleep 60\n" % SLOW)
 bus = os.path.join(d, "bus")
 env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d,
        "SCHEMA_DBUS_SOCKET": bus, "SCHEMA_DBUS_SVCDIRS": d + "/svc",
@@ -64,10 +73,6 @@ try:
                                                  "", (), timeout=5))
     check("call %d with %d unanswered gets LimitsExceeded" % (CAP + 1, CAP), over == LIMITS, over)
 
-    # a NO_REPLY_EXPECTED call records nothing, so the cap doesn't apply
-    nr = dbus.lowlevel.MethodCallMessage(SINK, "/", "org.schema.Test", "Oneway")
-    caller.send_message(nr)
-
     other = dbus.bus.BusConnection(addr)
     ping = err_name(lambda: other.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
                                                 "org.freedesktop.DBus", "GetId", "", (), timeout=5))
@@ -89,6 +94,19 @@ try:
             break
     check("a reply frees a slot (next call is delivered, then times out)",
           again == "org.freedesktop.DBus.Error.NoReply", again)
+
+    holder = dbus.bus.BusConnection(addr)
+    for i in range(HOLD_CAP):
+        holder.send_message(dbus.lowlevel.MethodCallMessage(SLOW, "/", "org.schema.Test", "Wait"))
+    e = err_name(lambda: holder.call_blocking(SLOW, "/", "org.schema.Test", "Wait", "", (), timeout=5))
+    check("held call %d for a starting service gets LimitsExceeded" % (HOLD_CAP + 1), e == LIMITS, e)
+    e = err_name(lambda: holder.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                              "org.freedesktop.DBus", "StartServiceByName", "su",
+                                              (SLOW, 0), timeout=5))
+    check("StartServiceByName over the hold cap gets LimitsExceeded", e == LIMITS, e)
+    holder2 = dbus.bus.BusConnection(addr)
+    e = err_name(lambda: holder2.call_blocking(SLOW, "/", "org.schema.Test", "Wait", "", (), timeout=0.3))
+    check("another connection can still be held", e == "org.freedesktop.DBus.Error.NoReply", e)
 
     rule_ok = "type='signal',member='" + "M" * (RULE_MAX - len("type='signal',member=''")) + "'"
     rule_long = rule_ok[:-1] + "M'"

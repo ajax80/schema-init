@@ -113,6 +113,16 @@ int main(void) {
     assert(sdbus_replies_record(t6, 2, 1, 999, 1000) == 0);
     sdbus_replies_free(t6);
 
+    /* root has no per-uid cap (a user callee could otherwise starve every root
+       daemon), but each root conn keeps its per-conn cap */
+    sdbus_replies *t8 = sdbus_replies_new();
+    for (int c = 0; c <= conns_needed; c++)
+        for (int i = 0; i < SDBUS_MAX_REPLIES_PER_CONN; i++)
+            assert(sdbus_replies_record(t8, 2, (uint32_t)i, 100 + c, 0) == 0);
+    assert(t8->n > SDBUS_MAX_REPLIES_PER_UID);
+    assert(sdbus_replies_record(t8, 2, 9999, 100, 0) == -1);
+    sdbus_replies_free(t8);
+
     /* compaction: interleaved consume/reap/purge leave no dead slots and lose no
        live entry (swap-remove must not skip the element swapped into i) */
     sdbus_replies *t7 = sdbus_replies_new();

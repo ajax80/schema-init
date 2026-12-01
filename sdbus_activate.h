@@ -307,6 +307,21 @@ static inline sdbus_pending_act *sdbus_acts_begin(sdbus_acts *a, const char *nam
     return e;
 }
 
+/* What one connection may have held across all pending activations: without it a
+   client could queue copies of whole messages (each up to the message size limit)
+   for the 25 s spawn window. Same count as its pending-reply cap; bytes as its
+   outbound queue. */
+#define SDBUS_MAX_HELD_PER_CONN 512
+#define SDBUS_MAX_HELD_BYTES_PER_CONN (16L * 1024 * 1024)
+
+static inline int sdbus_acts_may_hold(const sdbus_acts *a, int caller_id, long add_bytes) {
+    int n = 0; long bytes = add_bytes;
+    for (int i = 0; i < a->n; i++)
+        for (int j = 0; j < a->v[i].n_held; j++)
+            if (a->v[i].held[j].caller_id == caller_id) { n++; bytes += a->v[i].held[j].len; }
+    return n < SDBUS_MAX_HELD_PER_CONN && bytes <= SDBUS_MAX_HELD_BYTES_PER_CONN;
+}
+
 /* Deep-copies bytes and fds: the held message owns its own CLOEXEC duplicates,
    since the caller's fds are closed once it returns and a held fd *number* would
    by then name whatever the broker opened next (another client's socket).

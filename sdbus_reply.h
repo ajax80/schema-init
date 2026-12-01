@@ -22,7 +22,10 @@
    is live), so record/match cost O(live) and live is bounded by these: one conn
    can't grow it past 512, one uid (256 conns) past 8192. dbus-daemon defaults
    max_replies_per_connection to 128 (system) / 50000 (session); 512 sits between
-   so a busy session client isn't refused while a flood stays bounded. */
+   so a busy session client isn't refused while a flood stays bounded. Root is
+   exempt from the per-uid cap (as from the per-uid connection cap): the callee
+   decides when a call ends, so a user service that never answers could otherwise
+   run every root daemon's shared budget out. */
 #define SDBUS_MAX_REPLIES_PER_CONN 512
 #define SDBUS_MAX_REPLIES_PER_UID  8192
 
@@ -46,7 +49,8 @@ static inline int sdbus_replies_record(sdbus_replies *t, int callee, uint32_t se
         if (t->ents[i].caller == caller) per_conn++;
         if (t->ents[i].uid == caller_uid) per_uid++;
     }
-    if (per_conn >= SDBUS_MAX_REPLIES_PER_CONN || per_uid >= SDBUS_MAX_REPLIES_PER_UID) return -1;
+    if (per_conn >= SDBUS_MAX_REPLIES_PER_CONN) return -1;
+    if (caller_uid != 0 && per_uid >= SDBUS_MAX_REPLIES_PER_UID) return -1;
     sdbus_reply_ent *ne = realloc(t->ents, (t->n + 1) * sizeof *t->ents);
     if (!ne) return -1;
     t->ents = ne;
@@ -63,7 +67,8 @@ static inline void sdbus__reply_drop(sdbus_replies *t, int i) { t->ents[i] = t->
    matching pending call (the reply should be dropped). Serials are per-connection,
    so two callers can hold the same (callee, serial); `want_caller` (the reply's
    resolved destination, or -1 if unknown) disambiguates them so a reply is never
-   cross-delivered to the wrong caller. -1 falls back to first (callee, serial). */
+   cross-delivered to the wrong caller. -1 takes any live (callee, serial) match;
+   which one is unspecified (swap-remove reorders the table). */
 static inline int sdbus_replies_match(sdbus_replies *t, int from, uint32_t reply_serial,
                                       int want_caller) {
     for (int i = 0; i < t->n; i++)
