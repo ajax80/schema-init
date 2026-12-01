@@ -140,7 +140,7 @@ TMP="$SESSIONS_DIR/.$SID.tmp"
     printf 'SERVICE=%s\n'    "$SERVICE"
     printf 'REALTIME=%s\n'   "$REALTIME"
     printf 'MONOTONIC=%s\n'  "$MONOTONIC"
-} > "$TMP" 2>/dev/null && mv -f "$TMP" "$SESSIONS_DIR/$SID" 2>/dev/null || {
+} > "$TMP" 2>/dev/null && chmod 0644 "$TMP" && mv -f "$TMP" "$SESSIONS_DIR/$SID" 2>/dev/null || {
     printf 'schema-session-register: could not write session %s\n' "$SID" >&2
     rm -f "$TMP" 2>/dev/null || true
 }
