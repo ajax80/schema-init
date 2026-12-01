@@ -220,6 +220,8 @@ static const char *unique_or_empty(int conn_id) {
     return u ? u : "";
 }
 
+static void synth_error_wire(sdbus_conn *c, uint32_t reply_serial, const char *name, const char *text);
+
 /* a name just got an owner: deliver every message held for it. IMPLICIT ones are
    re-routed as a fresh send (records a pending reply so the answer routes back);
    EXPLICIT StartServiceByName callers get a SUCCESS reply. */
@@ -251,6 +253,11 @@ static void release_activation(const char *name) {
             int targets[MAX_TARGETS], synth2 = 0, denied2 = 0;
             int nt = sdbus_route_targets(&w2, caller, g_names, g_conns, g_nconns,
                                          g_policy, g_replies, &synth2, &denied2, targets, MAX_TARGETS);
+            /* the caller is waiting: answer a refusal here as handle_message would */
+            if (denied2 && held[i].expects_reply)
+                synth_error_wire(caller, w2.serial, DBUS_ERROR_ACCESS_DENIED, "rejected by policy");
+            else if (synth2 == SDBUS_ROUTE_LIMITED)
+                synth_error_wire(caller, w2.serial, DBUS_ERROR_LIMITS_EXCEEDED, "too many pending replies");
             int sent_fds = 0;
             for (int k = 0; k < nt; k++) {
                 sdbus_conn *dst = conn_by_id(targets[k]);
@@ -502,7 +509,8 @@ static void consume_msg_fds(sdbus_conn *c, int nfds, int transferred) {
 /* If w->destination is an activatable name with no current owner, capture this
    message (reforwarded bytes + dup'd fds + caller + serial), spawn the service if
    not already spawning, and return 1 (message is held, not answered). Return 0 if
-   the name is not activatable (caller emits ServiceUnknown as before). The dup'd
+   the name is not activatable (caller emits ServiceUnknown as before), -1 if the
+   caller is over its hold cap or an fd can't be duplicated (LimitsExceeded). The dup'd
    fds are owned by the held copy; the caller still consumes the originals. */
 static int activate_or_hold(sdbus_conn *c, sdbus_wire_msg *w,
                             const unsigned char *raw, int rawlen, int nfds) {
@@ -510,6 +518,7 @@ static int activate_or_hold(sdbus_conn *c, sdbus_wire_msg *w,
     if (!w->destination) return 0;
     const sdbus_svc_ent *e = sdbus_svctab_find(g_svctab, w->destination);
     if (!e) return 0;
+    if (!sdbus_acts_may_hold(g_acts, c->id, rawlen)) return -1;
 
     /* capture the reforwarded (sender-stamped) bytes so release re-injects a
        ready-to-route message. */
@@ -598,6 +607,8 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
             const sdbus_svc_ent *ent = sdbus_svctab_find(g_svctab, target);
             if (!ent) {
                 synth_error_wire(c, w->serial, DBUS_ERROR_SERVICE_UNKNOWN, "no such activatable service");
+            } else if (!sdbus_acts_may_hold(g_acts, c->id, 0)) {
+                synth_error_wire(c, w->serial, DBUS_ERROR_LIMITS_EXCEEDED, "too many held activation calls");
             } else {
                 sdbus_pending_act *pa = sdbus_acts_find(g_acts, target);
                 if (!pa) {
@@ -640,10 +651,15 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
                     sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "too many match rules");
                 } else {
                     rules = sdbus_match_new();
-                    for (int i = 0; i < nr && rules; i++)
-                        if (sdbus_match_add(rules, rv[i]) != 0) { sdbus_match_free(rules); rules = NULL; }
-                    if (!rules) sdbus__reply_error(c, dm.msg, DBUS_ERROR_MATCH_RULE_INVALID, "invalid match rule");
-                    else        sdbus__reply_empty(c, dm.msg);
+                    int ar = rules ? 0 : -1;
+                    for (int i = 0; i < nr && ar == 0; i++) ar = sdbus_match_add(rules, rv[i]);
+                    if (ar != 0) { sdbus_match_free(rules); rules = NULL; }
+                    if (ar == SDBUS_MATCH_TOO_LONG)
+                        sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "match rule too long");
+                    else if (ar != 0)
+                        sdbus__reply_error(c, dm.msg, DBUS_ERROR_MATCH_RULE_INVALID, "invalid match rule");
+                    else
+                        sdbus__reply_empty(c, dm.msg);
                 }
             }
             if (rv) dbus_free_string_array(rv);
@@ -763,12 +779,14 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
     int transferred = 0;
     if (denied) {
         synth_error_wire(c, w->serial, DBUS_ERROR_ACCESS_DENIED, "rejected by policy");
+    } else if (synth == SDBUS_ROUTE_LIMITED) {
+        synth_error_wire(c, w->serial, DBUS_ERROR_LIMITS_EXCEEDED, "too many pending replies");
     } else if (synth) {
         int act = activate_or_hold(c, w, raw, rawlen, nfds);
         if (act == 0)
             synth_error_wire(c, w->serial, DBUS_ERROR_SERVICE_UNKNOWN, "name has no owner");
         else if (act < 0)
-            synth_error_wire(c, w->serial, DBUS_ERROR_LIMITS_EXCEEDED, "cannot hold the call's fds");
+            synth_error_wire(c, w->serial, DBUS_ERROR_LIMITS_EXCEEDED, "cannot hold the call");
     } else if (nt > 0) {
         unsigned char *bytes = NULL; int len = 0;
         if (sdbus_wire_reforward(raw, w, c->unique, &bytes, &len) == 0) {

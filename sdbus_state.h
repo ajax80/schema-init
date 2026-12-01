@@ -91,12 +91,9 @@ static inline int sdbus_state_write(int memfd, const sdbus_state_hdr *h, sdbus_c
     }
 
     long now = sdbus__now_ms();
-    uint32_t nlive = 0;
-    for (int i = 0; i < replies->n; i++) if (replies->ents[i].live) nlive++;
-    sdbus__sw_u32(&w, nlive);
+    sdbus__sw_u32(&w, (uint32_t)replies->n);
     for (int i = 0; i < replies->n; i++) {
         const sdbus_reply_ent *r = &replies->ents[i];
-        if (!r->live) continue;
         long left = r->deadline - now;
         sdbus__sw_i32(&w, r->callee);
         sdbus__sw_i32(&w, r->caller);
@@ -149,7 +146,9 @@ static inline sdbus_matchset *sdbus__sr_matches(sdbus__sr *r) {
     sdbus_matchset *m = sdbus_match_new();
     for (uint32_t i = 0; i < n; i++) {
         char *raw = sdbus__sr_str(r);
-        if (!raw || sdbus_match_add(m, raw) != 0) { free(raw); r->bad = 1; break; }
+        /* no length limit: a rule the pre-limit broker accepted is kept as-is.
+           Dropping it could empty a monitor's set, and empty = see everything. */
+        if (!raw || sdbus__match_append(m, raw) != 0) { free(raw); r->bad = 1; break; }
         free(raw);
     }
     if (r->bad) { sdbus_match_free(m); return NULL; }
@@ -276,7 +275,9 @@ static inline int sdbus_state_read(int memfd, sdbus_state_hdr *h, sdbus_conn **c
         e.caller = sdbus__sr_i32(&r);
         e.serial = sdbus__sr_u32(&r);
         e.deadline = now + (long)sdbus__sr_u32(&r);
-        e.live = 1;
+        /* uid isn't in the snapshot (format unchanged); the caller's restored conn has it */
+        e.uid = -1;
+        for (uint32_t k = 0; k < nc; k++) if (conns[k]->id == e.caller) { e.uid = (long)conns[k]->uid; break; }
         if (r.bad) goto out;
         sdbus_reply_ent *ne = realloc(rents, (nrents + 1) * sizeof *rents);
         if (!ne) goto out;

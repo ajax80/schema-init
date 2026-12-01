@@ -66,12 +66,23 @@ static inline int sdbus__parse_rule(const char *rule, sdbus_match_rule *r) {
     return 0;
 }
 
-static inline int sdbus_match_add(sdbus_matchset *m, const char *rule) {
+/* dbus-daemon's DBUS_MAXIMUM_MATCH_RULE_LENGTH. Without it one rule could be as
+   large as a whole message (~16 MB), x512 rules x every conn, held in the root broker. */
+#define SDBUS_MAX_MATCH_RULE_LEN 1024
+#define SDBUS_MATCH_TOO_LONG (-2)
+
+static inline int sdbus__match_append(sdbus_matchset *m, const char *rule) {
     sdbus_match_rule r;
     if (sdbus__parse_rule(rule, &r) != 0) return -1;
     m->rules = realloc(m->rules, (m->n + 1) * sizeof *m->rules);
     m->rules[m->n++] = r;
     return 0;
+}
+
+/* 0 added, -1 malformed, SDBUS_MATCH_TOO_LONG over the length limit. */
+static inline int sdbus_match_add(sdbus_matchset *m, const char *rule) {
+    if (strlen(rule) > SDBUS_MAX_MATCH_RULE_LEN) return SDBUS_MATCH_TOO_LONG;
+    return sdbus__match_append(m, rule);
 }
 
 static inline int sdbus_match_remove(sdbus_matchset *m, const char *rule) {

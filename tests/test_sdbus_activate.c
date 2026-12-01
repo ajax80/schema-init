@@ -114,6 +114,32 @@ static void test_hold_fds(void) {
     free(out[0].bytes); free(out[0].fds); free(out);
 }
 
+/* a conn's held calls, across every pending activation, stop at 512 or 16 MB;
+   other conns are unaffected and taking the held set frees the budget */
+static void test_hold_cap(void) {
+    sdbus_acts *a = sdbus_acts_new();
+    sdbus_pending_act *e1 = sdbus_acts_begin(a, "com.a", 10, 1000);
+    sdbus_pending_act *e2 = sdbus_acts_begin(a, "com.b", 11, 1000);
+    unsigned char b[8] = {0};
+    sdbus_held_msg m = { .bytes = b, .len = 8, .caller_id = 1, .kind = SDBUS_HELD_IMPLICIT };
+    for (int i = 0; i < SDBUS_MAX_HELD_PER_CONN; i++) {
+        assert(sdbus_acts_may_hold(a, 1, 8));
+        e1 = &a->v[0]; e2 = &a->v[1];             /* begin may have moved them */
+        assert(sdbus_acts_hold(i % 2 ? e2 : e1, &m) == 0);
+    }
+    assert(!sdbus_acts_may_hold(a, 1, 8));        /* count, summed over both names */
+    assert(!sdbus_acts_may_hold(a, 1, 0));        /* explicit (no bytes) too */
+    assert(sdbus_acts_may_hold(a, 2, 8));
+    assert(!sdbus_acts_may_hold(a, 2, SDBUS_MAX_HELD_BYTES_PER_CONN + 1));   /* bytes */
+    assert(sdbus_acts_may_hold(a, 2, SDBUS_MAX_HELD_BYTES_PER_CONN));
+    sdbus_held_msg *out; int n;
+    assert(sdbus_acts_take(a, "com.a", &out, &n) && n == SDBUS_MAX_HELD_PER_CONN / 2);
+    for (int i = 0; i < n; i++) free(out[i].bytes);
+    free(out);
+    assert(sdbus_acts_may_hold(a, 1, 8));
+    sdbus_acts_free(a);
+}
+
 static void test_pending(void) {
     sdbus_acts *a = sdbus_acts_new();
     assert(sdbus_acts_find(a, "com.x") == NULL);
@@ -276,6 +302,7 @@ int main(void) {
     test_masklist();
     test_pending();
     test_hold_fds();
+    test_hold_cap();
     test_should_drop_privs();
     test_build_env();
     test_default_user_session_mode();
