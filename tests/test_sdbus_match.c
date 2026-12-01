@@ -117,6 +117,18 @@ int main(void) {
         assert(!sdbus_match_message(mm, "signal", "i", "s", "/p", NULL, ":1.9", NULL, 0, NULL, NULL, 0));
         sdbus_match_free(mm);
     }
+    /* length limit: >1024 refused by add, but the restore path keeps it */
+    {
+        char big[SDBUS_MAX_MATCH_RULE_LEN + 64];
+        strcpy(big, "type='signal',member='");
+        size_t l = strlen(big);
+        memset(big + l, 'X', SDBUS_MAX_MATCH_RULE_LEN);
+        strcpy(big + l + SDBUS_MAX_MATCH_RULE_LEN, "'");
+        sdbus_matchset *ml = sdbus_match_new();
+        assert(sdbus_match_add(ml, big) == SDBUS_MATCH_TOO_LONG && ml->n == 0);
+        assert(sdbus__match_append(ml, big) == 0 && ml->n == 1);
+        sdbus_match_free(ml);
+    }
     printf("all sdbus_match tests passed\n");
     return 0;
 }

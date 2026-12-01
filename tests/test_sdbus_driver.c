@@ -108,6 +108,37 @@ int main(void) {
     assert(c.matches && sdbus_match_signal(c.matches, "org.freedesktop.DBus", "X", "/p", "s", NULL, 0, NULL) == 1);
     sdbus_msg_free(&r); dbus_message_unref(am);
 
+    /* a rule over 1024 bytes (dbus-daemon's DBUS_MAXIMUM_MATCH_RULE_LENGTH) is
+       refused with LimitsExceeded and not stored; exactly 1024 is accepted */
+    {
+        char big[SDBUS_MAX_MATCH_RULE_LEN + 2];
+        const char *pre = "type='signal',member='";
+        size_t pl = strlen(pre);
+        memcpy(big, pre, pl);
+        memset(big + pl, 'M', SDBUS_MAX_MATCH_RULE_LEN - pl - 1);
+        strcpy(big + SDBUS_MAX_MATCH_RULE_LEN - 1, "'");
+        assert(strlen(big) == SDBUS_MAX_MATCH_RULE_LEN);
+        int before = c.matches->n;
+        const char *bp = big;
+        DBusMessage *ok = mkcall("AddMatch");
+        dbus_message_append_args(ok, DBUS_TYPE_STRING, &bp, DBUS_TYPE_INVALID);
+        r = do_call(&c, names, ok);
+        assert(dbus_message_get_type(r.msg) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+        assert(c.matches->n == before + 1);
+        sdbus_msg_free(&r); dbus_message_unref(ok);
+
+        memset(big + pl, 'M', SDBUS_MAX_MATCH_RULE_LEN - pl);
+        strcpy(big + SDBUS_MAX_MATCH_RULE_LEN, "'");
+        assert(strlen(big) == SDBUS_MAX_MATCH_RULE_LEN + 1);
+        DBusMessage *lg = mkcall("AddMatch");
+        dbus_message_append_args(lg, DBUS_TYPE_STRING, &bp, DBUS_TYPE_INVALID);
+        r = do_call(&c, names, lg);
+        assert(dbus_message_get_type(r.msg) == DBUS_MESSAGE_TYPE_ERROR);
+        assert(!strcmp(dbus_message_get_error_name(r.msg), DBUS_ERROR_LIMITS_EXCEEDED));
+        assert(c.matches->n == before + 1);
+        sdbus_msg_free(&r); dbus_message_unref(lg);
+    }
+
     /* AddMatch past the per-connection ceiling is refused with LimitsExceeded,
        so one client cannot pin unbounded rule memory in the broker */
     while (c.matches->n < SDBUS_MAX_MATCH_RULES)

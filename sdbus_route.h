@@ -11,7 +11,8 @@
      is broadcast to every conn whose match set accepts it;
    - a method_call/return/error with a destination is unicast to the owner, or
      sets *synth_error (ServiceUnknown) if the name has no owner;
-   - a method_call expecting a reply records a pending-reply entry. */
+   - a method_call expecting a reply records a pending-reply entry; if the caller
+     is over its cap the call is not routed and *synth_error = SDBUS_ROUTE_LIMITED. */
 
 #include "sdbus_wire.h"
 #include "sdbus_policy.h"
@@ -19,6 +20,9 @@
 #include "sdbus_conn.h"
 #include "sdbus_reply.h"
 #include "sdbus_match.h"
+
+#define SDBUS_ROUTE_NO_OWNER 1    /* *synth_error: ServiceUnknown (or activate) */
+#define SDBUS_ROUTE_LIMITED  2    /* *synth_error: caller over its pending-reply cap */
 
 static inline const char *sdbus__type_str(int t) {
     switch (t) {
@@ -148,13 +152,17 @@ static inline int sdbus_route_targets(sdbus_wire_msg *msg, sdbus_conn *sender,
     }
 
     /* method_call / non-reply return/error with a destination -> unicast */
-    if (dest_owner < 0) { *synth_error = 1; return 0; }
+    if (dest_owner < 0) { *synth_error = SDBUS_ROUTE_NO_OWNER; return 0; }
     if (max_targets < 1) return 0;
     targets[0] = dest_owner;
 
-    /* record a pending reply for calls that expect one */
-    if (msg->type == SDBUS_TYPE_METHOD_CALL && !(msg->flags & SDBUS_FLAG_NO_REPLY))
-        sdbus_replies_record(replies, dest_owner, msg->serial, sender->id);
+    /* record a pending reply for calls that expect one; over the caller's cap the
+       call is not delivered (the broker answers LimitsExceeded) */
+    if (msg->type == SDBUS_TYPE_METHOD_CALL && !(msg->flags & SDBUS_FLAG_NO_REPLY) &&
+        sdbus_replies_record(replies, dest_owner, msg->serial, sender->id, (long)sender->uid) != 0) {
+        *synth_error = SDBUS_ROUTE_LIMITED;
+        return 0;
+    }
 
     return 1;
 }

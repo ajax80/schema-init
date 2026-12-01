@@ -132,7 +132,7 @@ int main(void) {
     DBusMessage *call2 = dbus_message_new_method_call("org.nope", "/p", "org.if", "M");
     sdbus_wire_msg cm2 = wtake(call2, 8);
     n = sdbus_route_targets(&cm2, &c1, names, all, 3, allow, replies, &synth, &denied, tg, 8);
-    assert(n == 0 && synth == 1 && !denied);
+    assert(n == 0 && synth == SDBUS_ROUTE_NO_OWNER && !denied);
 
     /* 4. broadcast signal -> only conns whose match set accepts it (conn 3) */
     DBusMessage *sig = dbus_message_new_signal("/p", "org.sig", "Changed");
@@ -154,6 +154,21 @@ int main(void) {
     sdbus_wire_msg cm3 = wtake(call3, 11);
     n = sdbus_route_targets(&cm3, &c1, names, all, 3, narrow, replies, &synth, &denied, tg, 8);
     assert(n == 0 && denied == 1 && !synth);
+
+    /* 7. a caller at its pending-reply cap: the call is not routed, synth says
+       LIMITED (broker answers LimitsExceeded); a NO_REPLY_EXPECTED call still goes */
+    for (uint32_t i = 0; i < SDBUS_MAX_REPLIES_PER_CONN; i++)
+        assert(sdbus_replies_record(replies, 2, 1000 + i, 1, 1000) == 0);
+    DBusMessage *call4 = dbus_message_new_method_call("org.svc", "/p", "org.if", "M");
+    sdbus_wire_msg cm4 = wtake(call4, 12);
+    int before = replies->n;
+    n = sdbus_route_targets(&cm4, &c1, names, all, 3, allow, replies, &synth, &denied, tg, 8);
+    assert(n == 0 && synth == SDBUS_ROUTE_LIMITED && !denied && replies->n == before);
+    dbus_message_set_no_reply(call4, TRUE);
+    sdbus_wire_msg cm5 = wtake(call4, 13);
+    n = sdbus_route_targets(&cm5, &c1, names, all, 3, allow, replies, &synth, &denied, tg, 8);
+    assert(n == 1 && tg[0] == 2 && !synth);
+    dbus_message_unref(call4);
 
     dbus_message_unref(call); dbus_message_unref(ret); dbus_message_unref(call2);
     dbus_message_unref(sig); dbus_message_unref(dsig); dbus_message_unref(call3);

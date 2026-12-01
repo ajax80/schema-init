@@ -220,6 +220,8 @@ static const char *unique_or_empty(int conn_id) {
     return u ? u : "";
 }
 
+static void synth_error_wire(sdbus_conn *c, uint32_t reply_serial, const char *name, const char *text);
+
 /* a name just got an owner: deliver every message held for it. IMPLICIT ones are
    re-routed as a fresh send (records a pending reply so the answer routes back);
    EXPLICIT StartServiceByName callers get a SUCCESS reply. */
@@ -251,6 +253,8 @@ static void release_activation(const char *name) {
             int targets[MAX_TARGETS], synth2 = 0, denied2 = 0;
             int nt = sdbus_route_targets(&w2, caller, g_names, g_conns, g_nconns,
                                          g_policy, g_replies, &synth2, &denied2, targets, MAX_TARGETS);
+            if (synth2 == SDBUS_ROUTE_LIMITED)
+                synth_error_wire(caller, w2.serial, DBUS_ERROR_LIMITS_EXCEEDED, "too many pending replies");
             int sent_fds = 0;
             for (int k = 0; k < nt; k++) {
                 sdbus_conn *dst = conn_by_id(targets[k]);
@@ -640,10 +644,15 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
                     sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "too many match rules");
                 } else {
                     rules = sdbus_match_new();
-                    for (int i = 0; i < nr && rules; i++)
-                        if (sdbus_match_add(rules, rv[i]) != 0) { sdbus_match_free(rules); rules = NULL; }
-                    if (!rules) sdbus__reply_error(c, dm.msg, DBUS_ERROR_MATCH_RULE_INVALID, "invalid match rule");
-                    else        sdbus__reply_empty(c, dm.msg);
+                    int ar = 0;
+                    for (int i = 0; i < nr && ar == 0; i++) ar = sdbus_match_add(rules, rv[i]);
+                    if (ar != 0) { sdbus_match_free(rules); rules = NULL; }
+                    if (ar == SDBUS_MATCH_TOO_LONG)
+                        sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "match rule too long");
+                    else if (ar != 0)
+                        sdbus__reply_error(c, dm.msg, DBUS_ERROR_MATCH_RULE_INVALID, "invalid match rule");
+                    else
+                        sdbus__reply_empty(c, dm.msg);
                 }
             }
             if (rv) dbus_free_string_array(rv);
@@ -763,6 +772,8 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
     int transferred = 0;
     if (denied) {
         synth_error_wire(c, w->serial, DBUS_ERROR_ACCESS_DENIED, "rejected by policy");
+    } else if (synth == SDBUS_ROUTE_LIMITED) {
+        synth_error_wire(c, w->serial, DBUS_ERROR_LIMITS_EXCEEDED, "too many pending replies");
     } else if (synth) {
         int act = activate_or_hold(c, w, raw, rawlen, nfds);
         if (act == 0)

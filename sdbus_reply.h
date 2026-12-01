@@ -18,7 +18,15 @@
    slow call is not preempted, short enough to bound an abandoned-call leak. */
 #define SDBUS_REPLY_TIMEOUT_MS 120000L
 
-typedef struct { int callee, caller; uint32_t serial; int live; long deadline; } sdbus_reply_ent;
+/* Outstanding calls a caller may hold. The table is compact (every stored entry
+   is live), so record/match cost O(live) and live is bounded by these: one conn
+   can't grow it past 512, one uid (256 conns) past 8192. dbus-daemon defaults
+   max_replies_per_connection to 128 (system) / 50000 (session); 512 sits between
+   so a busy session client isn't refused while a flood stays bounded. */
+#define SDBUS_MAX_REPLIES_PER_CONN 512
+#define SDBUS_MAX_REPLIES_PER_UID  8192
+
+typedef struct { int callee, caller; uint32_t serial; long deadline; long uid; } sdbus_reply_ent;
 struct sdbus_replies { sdbus_reply_ent *ents; int n; };
 typedef struct sdbus_replies sdbus_replies;
 
@@ -30,21 +38,26 @@ static inline long sdbus__now_ms(void) {
 
 static inline sdbus_replies *sdbus_replies_new(void) { return calloc(1, sizeof(sdbus_replies)); }
 
-static inline void sdbus_replies_record(sdbus_replies *t, int callee, uint32_t serial, int caller) {
-    long deadline = sdbus__now_ms() + SDBUS_REPLY_TIMEOUT_MS;
-    for (int i = 0; i < t->n; i++)             /* reuse a dead slot */
-        if (!t->ents[i].live) {
-            t->ents[i].callee = callee; t->ents[i].serial = serial;
-            t->ents[i].caller = caller; t->ents[i].live = 1;
-            t->ents[i].deadline = deadline;
-            return;
-        }
-    t->ents = realloc(t->ents, (t->n + 1) * sizeof *t->ents);
-    t->ents[t->n].callee = callee; t->ents[t->n].serial = serial;
-    t->ents[t->n].caller = caller; t->ents[t->n].live = 1;
-    t->ents[t->n].deadline = deadline;
+/* Returns 0 recorded, -1 over a cap (the call must be refused, not forwarded). */
+static inline int sdbus_replies_record(sdbus_replies *t, int callee, uint32_t serial,
+                                       int caller, long caller_uid) {
+    int per_conn = 0, per_uid = 0;
+    for (int i = 0; i < t->n; i++) {
+        if (t->ents[i].caller == caller) per_conn++;
+        if (t->ents[i].uid == caller_uid) per_uid++;
+    }
+    if (per_conn >= SDBUS_MAX_REPLIES_PER_CONN || per_uid >= SDBUS_MAX_REPLIES_PER_UID) return -1;
+    sdbus_reply_ent *ne = realloc(t->ents, (t->n + 1) * sizeof *t->ents);
+    if (!ne) return -1;
+    t->ents = ne;
+    t->ents[t->n] = (sdbus_reply_ent){ callee, caller, serial,
+                                       sdbus__now_ms() + SDBUS_REPLY_TIMEOUT_MS, caller_uid };
     t->n++;
+    return 0;
 }
+
+/* swap-remove keeps the table compact; callers iterating must not advance i */
+static inline void sdbus__reply_drop(sdbus_replies *t, int i) { t->ents[i] = t->ents[--t->n]; }
 
 /* Returns the caller conn to deliver the reply to, consuming the entry; -1 if no
    matching pending call (the reply should be dropped). Serials are per-connection,
@@ -54,10 +67,11 @@ static inline void sdbus_replies_record(sdbus_replies *t, int callee, uint32_t s
 static inline int sdbus_replies_match(sdbus_replies *t, int from, uint32_t reply_serial,
                                       int want_caller) {
     for (int i = 0; i < t->n; i++)
-        if (t->ents[i].live && t->ents[i].callee == from && t->ents[i].serial == reply_serial
+        if (t->ents[i].callee == from && t->ents[i].serial == reply_serial
             && (want_caller < 0 || t->ents[i].caller == want_caller)) {
-            t->ents[i].live = 0;
-            return t->ents[i].caller;
+            int caller = t->ents[i].caller;
+            sdbus__reply_drop(t, i);
+            return caller;
         }
     return -1;
 }
@@ -70,7 +84,7 @@ static inline int sdbus_replies_pending_on(sdbus_replies *t, int callee, int exc
                                            int *callers, uint32_t *serials, int max) {
     int n = 0;
     for (int i = 0; i < t->n && n < max; i++)
-        if (t->ents[i].live && t->ents[i].callee == callee && t->ents[i].caller != except) {
+        if (t->ents[i].callee == callee && t->ents[i].caller != except) {
             callers[n] = t->ents[i].caller;
             serials[n] = t->ents[i].serial;
             n++;
@@ -78,12 +92,12 @@ static inline int sdbus_replies_pending_on(sdbus_replies *t, int callee, int exc
     return n;
 }
 
-/* Earliest live-entry deadline (monotonic ms), or -1 if none pending. Lets the
+/* Earliest deadline (monotonic ms), or -1 if none pending. Lets the
    event loop wake exactly when the next reply expires instead of polling. */
 static inline long sdbus_replies_next_deadline(sdbus_replies *t) {
     long best = -1;
     for (int i = 0; i < t->n; i++)
-        if (t->ents[i].live && (best < 0 || t->ents[i].deadline < best))
+        if ((best < 0 || t->ents[i].deadline < best))
             best = t->ents[i].deadline;
     return best;
 }
@@ -94,19 +108,19 @@ static inline long sdbus_replies_next_deadline(sdbus_replies *t) {
 static inline int sdbus_replies_reap_expired(sdbus_replies *t, long now_ms,
                                              int *callers, uint32_t *serials, int max) {
     int n = 0;
-    for (int i = 0; i < t->n; i++)
-        if (t->ents[i].live && t->ents[i].deadline <= now_ms) {
+    for (int i = 0; i < t->n; )
+        if (t->ents[i].deadline <= now_ms) {
             if (n < max) { callers[n] = t->ents[i].caller; serials[n] = t->ents[i].serial; n++; }
-            t->ents[i].live = 0;
-        }
+            sdbus__reply_drop(t, i);
+        } else i++;
     return n;
 }
 
 /* Purge every entry where conn is caller or callee (on disconnect). */
 static inline void sdbus_replies_purge(sdbus_replies *t, int conn) {
-    for (int i = 0; i < t->n; i++)
-        if (t->ents[i].live && (t->ents[i].caller == conn || t->ents[i].callee == conn))
-            t->ents[i].live = 0;
+    for (int i = 0; i < t->n; )
+        if (t->ents[i].caller == conn || t->ents[i].callee == conn) sdbus__reply_drop(t, i);
+        else i++;
 }
 
 static inline void sdbus_replies_free(sdbus_replies *t) {

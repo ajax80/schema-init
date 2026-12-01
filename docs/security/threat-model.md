@@ -240,8 +240,13 @@ never boot, so their `init=` is untrusted.
   enforced (#179). Fuzzed in CI on every PR (#318, `tests/fuzz`).
 - **Resource pinning:** pre-auth floods and match rules (#180), per-connection
   inbound buffering (#472), and 512 names per connection (ac11c28) are capped.
-  **Pending replies have no count cap**; they are reaped after 120 s. A peer
-  can pin that many until the reaper runs.
+  A match rule is at most 1024 bytes (dbus-daemon's limit), for AddMatch and
+  BecomeMonitor alike. Pending replies are capped at 512 per connection and
+  8192 per uid; a call over the cap is answered `LimitsExceeded` and not
+  delivered. Unanswered calls are also reaped after 120 s. The reply table holds
+  only live entries, so its scans cost what is pending, not what ever was.
+  Match rules have no aggregate byte cap beyond 512 x 1024 per connection; the
+  16 MB inbound buffer each connection may hold is the larger ceiling.
 - **Policy:** the dbus-daemon policy files decide who may send what. CI checks
   the broker's matcher against a synthetic policy with verdicts from an
   independent oracle (`tests/fixtures/dbus`). The real-corpus comparison, `make
@@ -366,6 +371,7 @@ Every boundary fix needs a test that fails without the fix.
 | #625 template runner: `stop` ends a running job (SIGTERM/SIGKILL its group, no re-mark active), Ctrl-C doesn't leave it running unlocked, a stale stop mark can't wedge the instance | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`; each case checked to fail with its fix reverted |
 | #626 template (resolved through symlinks) and every directory above it must be root-owned and not writable by others | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`: a 0666 template, a 0777 directory, and a symlink into a 0777 directory are refused |
 | #627 a call held for activation keeps its own fds (it kept numbers the broker had closed, so the service could get another client's socket and the broker closed that client's connection); client fds are CLOEXEC and never reach an activated service; fds the broker cannot account for drop the connection; fd messages' signatures are validated, monitors included | schema-dbus | `tests/test_dbus_activation_fds.py` (live broker), `tests/test_sdbus_activate.c` `test_hold_fds`, `tests/test_sdbus_forward.c`; each fix checked to fail with it reverted (receive CLOEXEC and the exec-side close cover each other) |
+| pending-reply cap (512/conn, 8192/uid) and 1024-byte match rules (Charles deep pass #2, #3) | schema-dbus | `tests/test_dbus_limits.py` (live broker: call 513 with 512 unanswered gets LimitsExceeded, a reply frees a slot, AddMatch / BecomeMonitor refuse a 1025-byte rule), `tests/test_sdbus_reply.c` (caps, compaction), `tests/test_sdbus_route.c`, `tests/test_sdbus_driver.c`; each check fails with its fix reverted |
 | #624 ISO attestation outside the privileged PR build | CI | none automated; checked by dispatch run 46483046804 (`gh attestation verify` passes, a fake ISO fails) |
 
 The three added in #600 were each checked to fail with their fix removed. `test_ctl_gate.c`

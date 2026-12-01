@@ -46,6 +46,7 @@ int main(void) {
     assert(sdbus_match_add(cs[1]->matches, "type='signal',member='NameOwnerChanged',arg0=':1.7'") == 0);
     cs[2]->authed = cs[2]->auth_ok = cs[2]->said_hello = 1;
     cs[2]->is_monitor = 1;
+    cs[2]->uid = 1234;
     cs[2]->mon_matches = sdbus_match_new();
     assert(sdbus_match_add(cs[2]->mon_matches, "type='method_call'") == 0);
 
@@ -54,7 +55,7 @@ int main(void) {
     assert(sdbus_names_request(nm, 3, "org.a", SDBUS_REQ_DO_NOT_QUEUE, tr, &ntr) == SDBUS_REQ_EXISTS);
     assert(sdbus_names_request(nm, 3, "org.a", 0, tr, &ntr) == SDBUS_REQ_IN_QUEUE);
     nm->names[0].holders[1].flags = 4;
-    sdbus_replies_record(rp, 2, 555, 3);
+    assert(sdbus_replies_record(rp, 2, 555, 3, 1234) == 0);
     rp->ents[0].deadline = sdbus__now_ms() + 5000;
 
     assert(snapshot(mfd, cs, 3, nm, rp, 41, 17) == 0);
@@ -106,8 +107,9 @@ int main(void) {
     sdbus_name_ent *e = sdbus__name_find(nm2, "org.a");
     assert(e && e->n_holders == 2 && e->holders[0].conn_id == 2 && e->holders[1].conn_id == 3);
     assert(e->holders[1].flags == 4);
-    assert(rp2->n == 1 && rp2->ents[0].live && rp2->ents[0].serial == 555);
+    assert(rp2->n == 1 && rp2->ents[0].serial == 555);
     assert(rp2->ents[0].caller == 3 && rp2->ents[0].callee == 2);
+    assert(rp2->ents[0].uid == 1234);    /* not in the snapshot: rebuilt from conn 3 */
     long left = rp2->ents[0].deadline - sdbus__now_ms();
     assert(left > 4900 && left <= 5100);
     free_conns(rc, nrc);
@@ -181,7 +183,7 @@ int main(void) {
         c3[1]->unique = sdbus_names_alloc_unique(n3, 2);
         sdbus_transition t3[2]; int nt3;
         sdbus_names_request(n3, 2, "org.z", 0, t3, &nt3);
-        sdbus_replies_record(r3, 2, 9, 1);
+        sdbus_replies_record(r3, 2, 9, 1, 1000);
         n3->next_unique = 17;
         assert(snapshot(mfd, c3, 3, n3, r3, 4, 17) == 0);
         off_t sz = lseek(mfd, 0, SEEK_END);

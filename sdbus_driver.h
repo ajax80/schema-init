@@ -414,7 +414,12 @@ static inline int sdbus_driver_dispatch(sdbus_msg *call, sdbus_conn *c,
             sdbus__reply_error(c, m, DBUS_ERROR_LIMITS_EXCEEDED, "too many match rules");
             return 0;
         }
-        if (sdbus_match_add(c->matches, rule) != 0) {
+        int ar = sdbus_match_add(c->matches, rule);
+        if (ar == SDBUS_MATCH_TOO_LONG) {
+            sdbus__reply_error(c, m, DBUS_ERROR_LIMITS_EXCEEDED, "match rule too long");
+            return 0;
+        }
+        if (ar != 0) {
             sdbus__reply_error(c, m, DBUS_ERROR_MATCH_RULE_INVALID, "invalid match rule");
             return 0;
         }

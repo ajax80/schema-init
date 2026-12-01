@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# Regression test for the broker's resource limits, on the live broker:
+#   - a caller holding SDBUS_MAX_REPLIES_PER_CONN unanswered calls gets
+#     LimitsExceeded for the next one (pending-reply table stays bounded), and a
+#     reply frees a slot;
+#   - AddMatch and BecomeMonitor refuse a rule over 1024 bytes with LimitsExceeded.
+import os, re, subprocess, sys, tempfile, time
+
+try:
+    import dbus
+except ImportError:
+    print("test_dbus_limits: skipped (no dbus-python)")
+    sys.exit(0)
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BROKER = os.path.join(REPO, "schema-dbus")
+with open(os.path.join(REPO, "sdbus_reply.h")) as f:
+    CAP = int(re.search(r"#define SDBUS_MAX_REPLIES_PER_CONN (\d+)", f.read()).group(1))
+with open(os.path.join(REPO, "sdbus_match.h")) as f:
+    RULE_MAX = int(re.search(r"#define SDBUS_MAX_MATCH_RULE_LEN (\d+)", f.read()).group(1))
+LIMITS = "org.freedesktop.DBus.Error.LimitsExceeded"
+SINK = "org.schema.TestSink"
+results = []
+
+
+def check(name, cond, detail=""):
+    results.append(bool(cond))
+    print(("  ok  " if cond else "  FAIL ") + name + ("" if cond else "  " + str(detail)))
+
+
+def err_name(fn):
+    try:
+        fn()
+        return None
+    except dbus.exceptions.DBusException as e:
+        return e.get_dbus_name()
+
+
+d = tempfile.mkdtemp(prefix="sdbus-limits-")
+bus = os.path.join(d, "bus")
+env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d,
+       "SCHEMA_DBUS_SOCKET": bus, "SCHEMA_DBUS_SVCDIRS": d + "/svc",
+       "SCHEMA_DBUS_OVERRIDE_DIR": d + "/ovr", "SCHEMA_DBUS_MASKFILE": d + "/masked",
+       "SCHEMA_DBUS_SYSTEM_CONF": d + "/system.conf"}
+log = open(os.path.join(d, "broker.log"), "w")
+proc = subprocess.Popen([BROKER], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+for _ in range(100):
+    if os.path.exists(bus):
+        break
+    time.sleep(0.05)
+
+addr = "unix:path=" + bus
+try:
+    # the sink owns a name and never answers: every call to it stays pending
+    sink = dbus.bus.BusConnection(addr)
+    sink.request_name(SINK, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
+    caller = dbus.bus.BusConnection(addr)
+    sent = []
+    for i in range(CAP):
+        m = dbus.lowlevel.MethodCallMessage(SINK, "/", "org.schema.Test", "Hang")
+        caller.send_message(m)
+        sent.append(m)
+    over = err_name(lambda: caller.call_blocking(SINK, "/", "org.schema.Test", "Hang",
+                                                 "", (), timeout=5))
+    check("call %d with %d unanswered gets LimitsExceeded" % (CAP + 1, CAP), over == LIMITS, over)
+
+    # a NO_REPLY_EXPECTED call records nothing, so the cap doesn't apply
+    nr = dbus.lowlevel.MethodCallMessage(SINK, "/", "org.schema.Test", "Oneway")
+    caller.send_message(nr)
+
+    other = dbus.bus.BusConnection(addr)
+    ping = err_name(lambda: other.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                                "org.freedesktop.DBus", "GetId", "", (), timeout=5))
+    check("another connection is unaffected", ping is None, ping)
+
+    # the sink answers one pending call: the caller gets a slot back
+    first = sent[0]
+    r = dbus.lowlevel.MethodReturnMessage(first)
+    r.set_destination(caller.get_unique_name())
+    # MethodReturnMessage copies reply_serial from the call, which was stamped on send
+    sink.send_message(r)
+    sink.flush()
+    time.sleep(0.2)
+    again = None
+    for _ in range(10):
+        again = err_name(lambda: caller.call_blocking(SINK, "/", "org.schema.Test", "Hang",
+                                                      "", (), timeout=0.3))
+        if again != LIMITS:
+            break
+    check("a reply frees a slot (next call is delivered, then times out)",
+          again == "org.freedesktop.DBus.Error.NoReply", again)
+
+    rule_ok = "type='signal',member='" + "M" * (RULE_MAX - len("type='signal',member=''")) + "'"
+    rule_long = rule_ok[:-1] + "M'"
+    assert len(rule_ok) == RULE_MAX and len(rule_long) == RULE_MAX + 1
+    m2 = dbus.bus.BusConnection(addr)
+    check("AddMatch of a %d-byte rule succeeds" % RULE_MAX,
+          err_name(lambda: m2.add_match_string(rule_ok)) is None)
+    e = err_name(lambda: m2.add_match_string(rule_long))
+    check("AddMatch of a %d-byte rule gets LimitsExceeded" % (RULE_MAX + 1), e == LIMITS, e)
+
+    mon = dbus.bus.BusConnection(addr)
+    e = err_name(lambda: mon.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                           "org.freedesktop.DBus.Monitoring", "BecomeMonitor",
+                                           "asu", ([rule_long], 0), timeout=5))
+    check("BecomeMonitor with an over-long rule gets LimitsExceeded", e == LIMITS, e)
+    check("the broker is still running", proc.poll() is None)
+finally:
+    proc.terminate()
+    proc.wait(5)
+
+if not all(results):
+    log.flush()
+    print(open(os.path.join(d, "broker.log")).read()[-2000:])
+    print("test_dbus_limits: FAILED")
+    sys.exit(1)
+print("test_dbus_limits: all %d passed" % len(results))
