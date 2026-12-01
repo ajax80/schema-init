@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 
 static void put(const char *dir, const char *name, const char *val) {
     char p[512];
@@ -108,6 +109,62 @@ int main(void) {
     put(root, "n.svc", "name=n\nexec=/bin/true\nverify_memory_max=67108864\n");
     memset(&svc, 0, sizeof svc);
     assert(service_load_one(q, &svc) != 0);
+
+    /* notify_access=: main by default; refused where no sender could ever count */
+    {
+        static const struct { const char *body; int ok, access, set; } na[] = {
+            { "notify=1\n",                                         1, NOTIFY_ACCESS_MAIN, 0 },
+            { "notify=1\nnotify_access=ALL\n",                      1, NOTIFY_ACCESS_ALL,  1 },
+            { "notify=1\nnotify_access=main\n",                     1, NOTIFY_ACCESS_MAIN, 1 },
+            { "notify=1\nnotify_access=none\n",                     0, 0, 0 },
+            { "notify=1\nnotify_access=bogus\n",                    0, 0, 0 },
+            { "notify=1\nmain_pid_notify=1\n",                      1, NOTIFY_ACCESS_ALL,  0 },
+            { "notify=1\nmain_pid_notify=1\nnotify_access=all\n",   1, NOTIFY_ACCESS_ALL,  1 },
+            { "notify=1\nmain_pid_notify=1\nnotify_access=main\n",  0, 0, 0 },
+            { "notify=1\nmain_pid_notify=1\nnotify_access=none\n",  0, 0, 0 },
+            { "notify_access=all\n",                                1, NOTIFY_ACCESS_ALL,  1 },
+            /* empty resets to the default, as a drop-in clears a key */
+            { "notify=1\nnotify_access=all\nnotify_access=\n",     1, NOTIFY_ACCESS_MAIN, 0 },
+        };
+        for (size_t i = 0; i < sizeof na / sizeof *na; i++) {
+            char body[200];
+            snprintf(body, sizeof body, "name=n\nexec=/bin/true\n%s", na[i].body);
+            put(root, "n.svc", body);
+            memset(&svc, 0, sizeof svc);
+            int rc = service_load_one(q, &svc);
+            if ((rc == 0) != na[i].ok || (rc == 0 && (svc.notify_access != na[i].access ||
+                                                       svc.notify_access_set != na[i].set))) {
+                fprintf(stderr, "notify_access case %zu: rc=%d access=%d set=%d\n%s",
+                        i, rc, svc.notify_access, svc.notify_access_set, body);
+                assert(0);
+            }
+        }
+    }
+
+    /* the notify_access WARNs are for verify (--check), not every boot's console */
+    {
+        char ef[300], eb[4096];
+        snprintf(ef, sizeof ef, "%s/err", root);
+        put(root, "n.svc", "name=n\nexec=/bin/true\nnotify=1\n");
+        for (int on = 0; on < 2; on++) {
+            service_warn_defaults = on;
+            fflush(stderr);
+            int save = dup(2), efd = open(ef, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            dup2(efd, 2);
+            memset(&svc, 0, sizeof svc);
+            assert(service_load_one(q, &svc) == 0);
+            fflush(stderr);
+            dup2(save, 2);
+            close(save);
+            close(efd);
+            FILE *f = fopen(ef, "r");
+            size_t n = fread(eb, 1, sizeof eb - 1, f);
+            fclose(f);
+            eb[n] = 0;
+            assert((strstr(eb, "notify_access") != NULL) == on);
+        }
+        service_warn_defaults = 0;
+    }
 
     /* bind=: one per .svc, also a dep (not counted twice), survives a drop-in's dep= reset */
     {

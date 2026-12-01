@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "fdclose.h"
+#include "service.h"
 
 #define NOTIFY_SOCK_PATH "/run/schema-init/notify"
 #define NOTIFY_MSG_MAX   4096
@@ -96,6 +97,31 @@ static inline int notify_parse(const char *buf, size_t len, struct notify_msg *m
         p += l + 1;
     }
     return any;
+}
+
+/* notify_access: may SENDER (kernel-attested) notify for a service whose
+ * supervised pid is CHILD_PID? Decided once per datagram, before any field of
+ * it is applied, so no field can widen the sender's say over another. */
+static inline int notify_sender_ok(int access, pid_t sender, pid_t child_pid, int has_cgroup, int sender_in_cgroup) {
+    if (sender <= 0) return 0;
+    if (access == NOTIFY_ACCESS_MAIN) return child_pid > 0 && sender == child_pid;
+    if (access == NOTIFY_ACCESS_ALL)
+        return (child_pid > 0 && sender == child_pid) || (has_cgroup && sender_in_cgroup);
+    return 0;
+}
+
+/* the fields a datagram carried, for the refusal log: "READY,WATCHDOG" or "-" */
+static inline void notify_fields(const struct notify_msg *m, char *out, size_t sz) {
+    const struct { int on; const char *n; } f[] = {
+        { m->ready, "READY" }, { m->reloading, "RELOADING" }, { m->stopping, "STOPPING" },
+        { m->watchdog, "WATCHDOG" }, { m->status[0] != 0, "STATUS" }, { m->mainpid > 0, "MAINPID" },
+        { m->fdstore, "FDSTORE" }, { m->fdstore_remove, "FDSTOREREMOVE" },
+    };
+    size_t n = 0;
+    out[0] = 0;
+    for (size_t i = 0; i < sizeof f / sizeof *f; i++)
+        if (f[i].on && n < sz) n += (size_t)snprintf(out + n, sz - n, "%s%s", n ? "," : "", f[i].n);
+    if (!out[0]) snprintf(out, sz, "-");
 }
 
 /* Does the "0::<path>" line of a /proc/<pid>/cgroup text place the process

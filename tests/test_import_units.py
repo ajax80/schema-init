@@ -1198,12 +1198,12 @@ _F_FSTRIM_S = ("[Service]\nType=oneshot\nExecStart=/usr/bin/fstrim --listed-in /
                "--quiet-unsupported\nProtectKernelTunables=yes\n")
 # 4.1: ExecReload=/bin/kill -HUP $MAINPID is reload_signal=HUP; 4.2: Restart=on-failure is restart=;
 # 4.3: KillMode=process is kill_mode=process (a stop keeps the sessions)
-check("Fedora sshd.service output unchanged but for reload_signal, restart, kill_mode, syscall_deny, keyring_mode", si.unit_to_svc("sshd", si.parse_unit(_F_SSHD)) ==
-      'name=sshd\nexec=/usr/sbin/sshd\nargs=-D\nargs=$OPTIONS\nenv=OPTIONS=\nenv_file=-/etc/sysconfig/sshd\nexpand_args=1\nreload_signal=HUP\nnotify=1\n'
+check("Fedora sshd.service output unchanged but for reload_signal, restart, kill_mode, syscall_deny, keyring_mode, notify_access", si.unit_to_svc("sshd", si.parse_unit(_F_SSHD)) ==
+      'name=sshd\nexec=/usr/sbin/sshd\nargs=-D\nargs=$OPTIONS\nenv=OPTIONS=\nenv_file=-/etc/sysconfig/sshd\nexpand_args=1\nreload_signal=HUP\nnotify=1\nnotify_access=main\n'
       'restart=on-failure\nrestart_sec=42\nkill_mode=process\nneeds_root=1\ncritical=0\nno_new_privs=0\nprivate_tmp=0\nprotect_system=0\nprotect_home=0\nsyscall_deny=0\nkeyring_mode=private\n')
-check("Fedora chronyd.service output unchanged but for syscall_deny, bounding_caps, keyring_mode", si.unit_to_svc("chronyd", si.parse_unit(_F_CHRONY)) ==
+check("Fedora chronyd.service output unchanged but for syscall_deny, bounding_caps, keyring_mode, notify_access", si.unit_to_svc("chronyd", si.parse_unit(_F_CHRONY)) ==
       '# schema-import WARN: ProtectSystem=strict mapped to protect_system=full (/ not read-only)\nname=chronyd\n'
-      'exec=/usr/sbin/chronyd\nargs=-n\nargs=$OPTIONS\nenv=OPTIONS=\nenv_file=-/etc/sysconfig/chronyd\nexpand_args=1\nnotify=1\n'
+      'exec=/usr/sbin/chronyd\nargs=-n\nargs=$OPTIONS\nenv=OPTIONS=\nenv_file=-/etc/sysconfig/chronyd\nexpand_args=1\nnotify=1\nnotify_access=main\n'
       'no_restart=1\nneeds_root=1\ncritical=0\nno_new_privs=0\nprivate_tmp=1\nprotect_system=full\nprotect_home=1\nsyscall_deny=0\n'
       'bounding_caps=~CAP_AUDIT_CONTROL,CAP_AUDIT_READ\nkeyring_mode=private\n')
 check("Fedora fstrim.timer output unchanged but for randomized_delay_sec, syscall_deny, keyring_mode, start_timeout_sec",
@@ -1699,6 +1699,25 @@ check("NotifyAccess=main: no warning",
 _na = _ls("[Service]\nType=notify\nNotifyAccess=all\nExecStart=/bin/x\n")
 check("NotifyAccess=all on a system unit: warned, main_pid_notify not set",
       "not enforced: NotifyAccess" in _na and "main_pid_notify" not in _na)
+# notify_access= (Charles 11-30 #5): systemd's default for a notify unit is main
+_nx = lambda na, t="notify": _ls("[Service]\nType=%s\n%sExecStart=/bin/x\n" % (t, na and "NotifyAccess=%s\n" % na))
+check("Type=notify, NotifyAccess unset -> notify_access=main, no warning",
+      "notify_access=main\n" in _nx("") and "NotifyAccess" not in _nx(""))
+check("NotifyAccess=main -> notify_access=main", "notify_access=main\n" in _nx("main"))
+check("NotifyAccess=exec -> main, warned about control processes",
+      "notify_access=main\n" in _nx("exec") and "NotifyAccess=exec" in _nx("exec")
+      and "control process" in _nx("exec"))
+check("NotifyAccess=all -> notify_access=all", "notify_access=all\n" in _na)
+check("NotifyAccess=none on notify -> main, warned systemd forces main",
+      "notify_access=main\n" in _nx("none") and "systemd forces main" in _nx("none"))
+check("Type=notify-reload maps like notify", "notify_access=main\n" in _nx("", "notify-reload"))
+check("NotifyAccess=all on Type=simple: no notify_access key",
+      "notify_access" not in _ls("[Service]\nNotifyAccess=all\nExecStart=/bin/x\n"))
+si.set_user_mode(si.user_context("/home/u", 1000, "u", {"XDG_RUNTIME_DIR": "/run/user/1000"}))
+_ua = hard("Type=notify\nNotifyAccess=all\n")
+check("user NotifyAccess=all -> main_pid_notify=1 + notify_access=all",
+      "main_pid_notify=1\n" in _ua and "notify_access=all\n" in _ua)
+si.set_user_mode(None)
 _kt = lambda extra: si.unit_to_svc("kt", si.parse_unit("[Service]\nExecStart=/bin/kt\n" + extra))
 check("ReadWritePaths= under /sys with ProtectKernelTunables= -> rw_path (fprintd)",
       "rw_path=/sys/devices\n" in _kt("ProtectKernelTunables=yes\nReadWritePaths=/sys/devices\n"))

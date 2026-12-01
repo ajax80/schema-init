@@ -43,6 +43,7 @@ main-pid-no-cgroup
 main-pid-rejected
 main-pid-timeout
 notify-ready
+notify-refused
 oneshot-done
 path-done
 path-failed

@@ -286,6 +286,11 @@ static void em_flags(lines_t *L, const service_t *s) {
 
 static void em_ready(lines_t *L, const service_t *s) {
     add_int(L, s, "notify", s->notify);
+    static const char *const na[] = { "main", "all", "none", "?" };
+    /* written only when the .svc says it: a baseline from before the key must
+     * not read a change on every service (diff_services treats empty as unset) */
+    add_raw(L, s, "notify_access", s->notify_access_set ? na[s->notify_access & 3] : "",
+            s->notify_access_set ? "explicit" : NULL);
     add_str(L, s, "ready_bus_name", s->ready_bus_name);
     add_str(L, s, "ready_path", s->ready_path);
     add_str(L, s, "pid_file", s->pid_file);
@@ -434,7 +439,7 @@ static const struct {
                "lock_personality", "restrict_realtime", "restrict_namespaces" } },
     { em_deps, { "dep", "bind", "after", "before" } },
     { em_flags, { "oneshot", "needs_root", "critical", "stop_first", "main_pid_notify", "persistent" } },
-    { em_ready, { "notify", "ready_bus_name", "ready_path", "pid_file", "wait_socket", "ready_poll_hz",
+    { em_ready, { "notify", "notify_access", "ready_bus_name", "ready_path", "pid_file", "wait_socket", "ready_poll_hz",
                   "stable_secs", "start_timeout_sec", "fdstore", "verify_memory_max", "verify_cpu_max",
                   "verify_pids_max" } },
     { em_lifecycle, { "restart", "no_restart", "success_exit_status", "restart_prevent_exit_status",

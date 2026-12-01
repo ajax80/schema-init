@@ -181,6 +181,13 @@ static void test_notes(void) {
          NHDR "note: dependency graph: no cycles\nnote: x.svc: masked\n"
          "note: a: protect_system dropped (default would hide exec)\na.exec=/a\n");
     assert(nf == 1 && f[0].kind == F_WARN && strstr(f[0].text, "dropped"));
+    /* notify_access defaults are the loader's WARNs: verify warns on them too */
+    diff(HDR "a.exec=/a\n",
+         NHDR "note: WARN: 'a' notify=1 without notify_access= defaults to main; a service whose READY "
+         "comes from a wrapper script or helper needs notify_access=all\n"
+         "note: WARN: 'c' main_pid_notify=1 implies notify_access=all; set notify_access=all to acknowledge\n"
+         "note: x.svc: masked\na.exec=/a\n");
+    assert(nf == 2 && count(F_WARN) == 2 && find(F_WARN, "defaults to main") && find(F_WARN, "implies notify_access=all"));
     assert(is_empty_hash(hash));
     printf("ok test_notes\n");
 }

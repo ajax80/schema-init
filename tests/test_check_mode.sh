@@ -71,6 +71,23 @@ check --root "$R" --cmdline "schema.hardening_default=1"
 [ $rc -eq 0 ] || fail "drop: exit $rc"
 grep -q '^note:.*dropped' "$T/out" || fail "drop: no dropped note"
 
+# notify_access: the loader's own WARN reaches --check as a note, explicit is quiet,
+# a refused combination is a load error
+newroot na
+svc "$S" a /bin/true 'notify=1\n'
+svc "$S" b /bin/true 'notify=1\nnotify_access=main\n'
+svc "$S" c /bin/true 'notify=1\nmain_pid_notify=1\n'
+svc "$S" d /bin/true 'notify=1\nnotify_access=none\n'
+check --root "$R" --cmdline "root=UUID=1"
+grep -q "^note: WARN: 'a' notify=1 without notify_access= defaults to main" "$T/out" || fail "na: no note for a"
+grep -q "^note: .*'b'" "$T/out" && fail "na: explicit main noted"
+grep -q "^note: WARN: 'c' main_pid_notify=1 implies notify_access=all" "$T/out" || fail "na: no note for c"
+grep -q '^b\.notify_access=main' "$T/out" || fail "na: b.notify_access not serialized"
+# unset serializes empty: a baseline from before the key must not see a change on every notify service
+grep -q '^a\.notify_access=	\|^a\.notify_access=$' "$T/out" || fail "na: unset a.notify_access not empty: $(grep '^a\.notify_access' "$T/out")"
+grep -q '^d\.' "$T/out" && fail "na: d loaded"
+grep -q '^error: .*d\.svc.*notify_access=none' "$T/out" || fail "na: d not an error"
+
 # cmdline flips the hardening default
 newroot hd
 svc "$S" x

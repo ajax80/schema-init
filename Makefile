@@ -325,6 +325,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_schema_user_reexec.sh
 	sh tests/test_svc_reload_live.sh
 	sh tests/test_restart_policy_live.sh
+	sh tests/test_notify_access_live.sh
 	sh tests/test_kill_signal_live.sh
 	sh tests/test_exec_dirs_live.sh
 	sh tests/test_watch_path_live.sh

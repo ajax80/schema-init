@@ -95,6 +95,8 @@ typedef struct {
     X(PID,  main_pid)            \
     X(INT,  main_wait)           \
     X(TS,   main_wait_due)       \
+    X(TS,   notify_refused_at)   \
+    X(U8,   notify_advised)      \
     X(U8,   fallback_live)       \
     X(U8,   standby_up)          \
     X(FDS,  listen_fd)
