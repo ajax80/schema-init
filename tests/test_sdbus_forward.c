@@ -28,6 +28,13 @@ static int add_str(unsigned char *b, int n, int code, char t, const char *v) {
     return n;
 }
 
+static int add_u32(unsigned char *b, int n, int code, unsigned v) {
+    n = pad8(b, n);
+    b[n++] = (unsigned char)code; b[n++] = 1; b[n++] = 'u'; b[n++] = 0;
+    b[n++] = v & 0xff; b[n++] = (v >> 8) & 0xff; b[n++] = (v >> 16) & 0xff; b[n++] = (v >> 24) & 0xff;
+    return n;
+}
+
 /* assemble fixed header + field array (built into fbuf, flen) + body */
 static int build(unsigned char *out, int type, unsigned serial,
                  const unsigned char *fbuf, int flen,
@@ -120,6 +127,23 @@ int main(void) {
         int len = build(out, SDBUS_TYPE_SIGNAL, 8, f, flen, NULL, 0);
         assert(sdbus_wire_parse(out, len, &w) == len);
         assert(sdbus_wire_forwardable(out, len, &w) == 0);
+    }
+
+    /* --- an fd-bearing body is opaque to the broker, but its SIGNATURE is in the
+       header: an invalid one is rejected, a valid one still forwards. --- */
+    for (int bad = 0; bad < 2; bad++) {
+        int flen = 0;
+        flen = add_str(f, flen, 1, 'o', "/org/o");
+        flen = add_str(f, flen, 2, 's', "org.foo.Bar");
+        flen = add_str(f, flen, 3, 's', "Changed");
+        flen = add_str(f, flen, 8, 'g', bad ? "h(" : "h");
+        flen = add_u32(f, flen, 9, 1);
+        int blen = 0;
+        body[blen++] = 0; body[blen++] = 0; body[blen++] = 0; body[blen++] = 0;   /* fd index 0 */
+        int len = build(out, SDBUS_TYPE_SIGNAL, 9, f, flen, body, blen);
+        assert(sdbus_wire_parse(out, len, &w) == len);
+        assert(sdbus_wire_n_fds(&w) == 1);
+        assert(sdbus_wire_forwardable(out, len, &w) == !bad);
     }
 
     printf("all sdbus_forward tests passed\n");
