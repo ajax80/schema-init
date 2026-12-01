@@ -2282,18 +2282,21 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
         lines.append("oneshot=1")
     elif stype in ("notify", "notify-reload"):
         lines.append("notify=1")
-        # user mode only, like exec_stop: a system re-import must not change
-        # which pid PID 1 supervises
-        # main/exec: the engine takes a message only from the service's own
-        # cgroup, the spoofing those values guard against
+        # main_pid_notify: user mode only, like exec_stop: a system re-import
+        # must not change which pid PID 1 supervises
         na = _get_last(svc, "NotifyAccess").lower()
+        lines.append("notify_access=%s" % ("all" if na == "all" else "main"))
         if _USER and na == "all":
             lines.append("main_pid_notify=1")
         elif na == "all":
             life_warns.append("NotifyAccess=all: MAINPID= from another process not honoured, PID 1 keeps "
                          "supervising the pid it started; not enforced: NotifyAccess")
+        elif na == "exec":
+            life_warns.append("NotifyAccess=exec: messages from a control process (ExecStartPre= and the like) are "
+                              "refused, only the main process may notify; not enforced: NotifyAccess")
         elif na == "none":
-            life_warns.append("NotifyAccess=none: READY=1 still taken from the service; not enforced: NotifyAccess")
+            life_warns.append("NotifyAccess=none on a notify unit: systemd forces main, so does this import "
+                              "(notify_access=main); not enforced: NotifyAccess")
     elif _get_last(svc, "NotifyAccess").lower() not in ("", "none"):
         # systemd hands NOTIFY_SOCKET to any type with it (STATUS=, MAINPID=)
         life_warns.append("NotifyAccess=%s on Type=%s: no notify socket without Type=notify; "

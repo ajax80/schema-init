@@ -12,3 +12,4 @@ protect_system=1
 protect_home=1
 syscall_deny=0
 notify=1
+notify_access=main
