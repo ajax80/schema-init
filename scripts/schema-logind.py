@@ -106,7 +106,8 @@ _run_user_authz_hinted = False
 
 def authz_uid():
     files = [r for r in scan_session_files().values() if not r.synthesised and r.data.get('UID')]
-    recs = [r for r in files if not r.remote and r.state != 'closing']
+    # a dead leader's session loses the console now, not at the next reconcile
+    recs = [r for r in files if not r.remote and r.state != 'closing' and r.leader_alive()]
     if not files:
         # No session files (a legacy login script that registers none). Strict
         # by default: a lingering user's background jobs keep /run/user/<uid>
@@ -749,20 +750,58 @@ def read_file_value(path, key):
     return ""
 
 
+# A session file decides who holds the console, so only root's counts: a
+# regular file (no link followed, no fifo to hang on), not group/world
+# writable, of sane size. Our own euid too, so a test tree can stand in.
+STATE_FILE_OWNERS = {0, os.geteuid()}
+STATE_FILE_MAX = 64 * 1024
+STATE_KEY_MAX, STATE_VALUE_MAX, STATE_KEYS_MAX = 64, 4096, 256
+
+
+def read_state_text(path):
+    """The file's text if it passes the trust checks above, else None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid not in STATE_FILE_OWNERS
+                or st.st_mode & 0o022 or st.st_size > STATE_FILE_MAX):
+            return None
+        raw = b''
+        while len(raw) <= STATE_FILE_MAX:
+            chunk = os.read(fd, STATE_FILE_MAX + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return None if len(raw) > STATE_FILE_MAX else raw.decode('utf-8', 'replace')
+
+
+def parse_state_text(text):
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        k, v = k.strip(), v.strip()
+        if len(k) > STATE_KEY_MAX or len(v) > STATE_VALUE_MAX:
+            continue
+        if k not in out and len(out) >= STATE_KEYS_MAX:
+            continue
+        out[k] = v
+    return out
+
+
 def read_state_file(path):
     """Whole KEY=value file as a dict. Comment lines and junk are skipped."""
-    out = {}
-    try:
-        with open(path, 'r') as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith('#') or '=' not in line:
-                    continue
-                k, v = line.split('=', 1)
-                out[k.strip()] = v.strip()
-    except Exception:
-        pass
-    return out
+    text = read_state_text(path)
+    return parse_state_text(text) if text is not None else {}
 
 
 def _int_or(val, default):
@@ -1245,19 +1284,29 @@ class Login1Session(dbus.service.Object):
         if self.record.synthesised:
             return
         path = session_file_for(self.sid)
-        data = read_state_file(path)
-        if not data:
+        text = read_state_text(path)
+        if not text or not parse_state_text(text):
             return
-        data['ACTIVE'] = '1' if active else '0'
-        data['STATE'] = 'active' if active else 'online'
-        body = ['# This is private data. Do not parse.']
-        body += ['%s=%s' % (k, v) for k, v in data.items()]
+        # edit the two lines in place: a re-serialised parse would lose any
+        # line the parser's limits skip
+        want = {'ACTIVE': '1' if active else '0', 'STATE': 'active' if active else 'online'}
+        body = []
+        for line in text.splitlines():
+            k = line.split('=', 1)[0].strip() if '=' in line and not line.lstrip().startswith('#') else None
+            if k in want:
+                if want[k] is not None:
+                    body.append('%s=%s' % (k, want[k]))
+                    want[k] = None
+                continue
+            body.append(line)
+        body += ['%s=%s' % (k, v) for k, v in want.items() if v is not None]
         tmp = path + '.tmp'
         try:
             with open(tmp, 'w') as f:
                 f.write('\n'.join(body) + '\n')
+            os.chmod(tmp, 0o644)        # read_state_file drops a group/world-writable one
             os.rename(tmp, path)
-            self.record.data = data
+            self.record.data = parse_state_text('\n'.join(body))
         except OSError as e:
             print(f"login1-stub: cannot update {path}: {e}", file=sys.stderr)
             try:

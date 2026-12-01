@@ -497,12 +497,26 @@ def _sessions():
         return out
     for n in names:
         kv = {}
+        # what schema-logind counts (read_state_text): no link, no fifo to
+        # hang on, root's (or ours, for a test root), not group/world writable
         try:
-            for line in open(os.path.join(d, n)):
-                k, _, v = line.strip().partition("=")
-                kv[k] = v
+            fd = os.open(os.path.join(d, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                         | os.O_NOCTTY | os.O_CLOEXEC)
         except OSError:
             continue
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid())
+                    or st.st_mode & 0o022 or st.st_size > 64 * 1024):
+                continue
+            text = os.read(fd, 64 * 1024 + 1).decode("utf-8", "replace")
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        for line in text.splitlines():
+            k, _, v = line.strip().partition("=")
+            kv[k] = v
         out[n] = kv
     return out
 

@@ -47,7 +47,7 @@ def denied(fn):
 # --- who the gate trusts (audit 2026-11-12, 1.3) -----------------------------
 # Not get_active_uid(): it falls back to 1000 at the login screen and to min()
 # with two users. authz_uid() reads the root-written session files and the VT.
-def authz_case(sessions, run_user, vt, run_user_authz=False):
+def authz_case(sessions, run_user, vt, run_user_authz=False, prep=None):
     d = tempfile.mkdtemp(prefix="logind-authz-")
     try:
         for sub_ in ("sessions", "run-user", "linger"):
@@ -61,6 +61,8 @@ def authz_case(sessions, run_user, vt, run_user_authz=False):
             os.mkdir(os.path.join(d, "run-user", str(u)))
         with open(os.path.join(d, "vt"), "w") as f:
             f.write(vt + "\n")
+        if prep:
+            prep(d + "/sessions")
         saved = (m.SESSIONS_DIR, m.RUN_USER_DIR, m.ACTIVE_VT_PATH, m.LINGER_DIR, m.RUN_USER_AUTHZ_FLAG)
         m.SESSIONS_DIR, m.RUN_USER_DIR = d + "/sessions", d + "/run-user"
         m.ACTIVE_VT_PATH, m.LINGER_DIR = d + "/vt", d + "/linger"
@@ -98,6 +100,106 @@ check("session files present, none active, none in front: nobody",
       authz_case({"1": sess(1000, 3, 0)}, [1000], "tty1") is None)
 check("a remote session marked active is not the console",
       authz_case({"1": sess(1001, 0, 1, "REMOTE=1\n")}, [1001], "tty1") is None)
+
+
+# --- the session files are root's (Charles audit 11-30, #8) -------------------
+# Only a regular, root-written (here: our own), not group/world-writable file,
+# opened without following a link, of sane size, counts as a session.
+def _symlinked(sd):
+    os.rename(sd + "/1", sd + "/../elsewhere")
+    os.symlink("../elsewhere", sd + "/1")
+
+
+def _mode(bits):
+    return lambda sd: os.chmod(sd + "/1", bits)
+
+
+def _foreign_owner(sd):
+    m.STATE_FILE_OWNERS = {65534}        # as if our own uid (even root's) were a stranger's
+
+
+def _huge(sd):
+    with open(sd + "/1", "a") as f:
+        f.write("X=" + "y" * (70 * 1024) + "\n")
+
+
+def _fifo(sd):
+    os.unlink(sd + "/1")
+    os.mkfifo(sd + "/1")
+
+
+def file_case(prep):
+    saved_owners = m.STATE_FILE_OWNERS
+    try:
+        return authz_case({"1": sess(1000, 1, 1)}, [1000], "tty1", prep=prep)
+    finally:
+        m.STATE_FILE_OWNERS = saved_owners
+
+
+check("session file: the plain case passes", file_case(None) == 1000)
+check("session file: a symlink is not a session", file_case(_symlinked) is None)
+check("session file: world-writable is not a session", file_case(_mode(0o666)) is None)
+check("session file: group-writable is not a session", file_case(_mode(0o664)) is None)
+check("session file: owned by someone else is not a session", file_case(_foreign_owner) is None)
+check("session file: over the size limit is not a session", file_case(_huge) is None)
+check("session file: a fifo is not a session (and doesn't hang the read)", file_case(_fifo) is None)
+check("session file: an oversized value is dropped, the rest kept",
+      authz_case({"1": sess(1000, 1, 1, "JUNK=" + "z" * 5000 + "\n")}, [1000], "tty1") == 1000)
+
+def parsed(body):
+    d = tempfile.mkdtemp(prefix="logind-parse-")
+    try:
+        with open(d + "/s", "w") as f:
+            f.write(body)
+        return m.read_state_file(d + "/s")
+    finally:
+        shutil.rmtree(d)
+
+
+_p = parsed("UID=1000\nJUNK=%s\n%s=1\n" % ("z" * 5000, "K" * 100))
+check("parse: oversized value and key dropped, the rest kept",
+      _p == {"UID": "1000"})
+_p = parsed("".join("K%d=1\n" % i for i in range(400)))
+check("parse: at most STATE_KEYS_MAX keys", len(_p) == m.STATE_KEYS_MAX and "K0" in _p)
+_p = parsed("UID=1\n" + "".join("K%d=1\n" % i for i in range(400)) + "UID=1000\n")
+check("parse: past the key cap, a known key still takes its last value", _p.get("UID") == "1000")
+
+# the ACTIVE= write-back edits two lines; a line the parser skips survives it
+def write_back_case(body, active):
+    d = tempfile.mkdtemp(prefix="logind-wb-")
+    saved = m.SESSIONS_DIR
+    try:
+        m.SESSIONS_DIR = d
+        with open(d + "/1", "w") as f:
+            f.write(body)
+        fake = types.SimpleNamespace(sid="1", record=types.SimpleNamespace(synthesised=False, data={}))
+        WB.__get__(fake)(active)
+        with open(d + "/1") as f:
+            return f.read(), fake.record.data, os.stat(d + "/1").st_mode & 0o777
+    finally:
+        m.SESSIONS_DIR = saved
+        shutil.rmtree(d)
+
+
+WB = next(c for c in vars(m).values()
+          if isinstance(c, type) and "_write_back_active" in vars(c))._write_back_active
+_long = "DESKTOP=" + "d" * 5000
+_txt, _data, _mode = write_back_case("# c\nUID=1000\nACTIVE=1\nSTATE=active\n%s\n" % _long, False)
+check("write-back: ACTIVE/STATE flipped, an over-limit line kept, 0644",
+      "ACTIVE=0\n" in _txt and "STATE=online\n" in _txt and _long in _txt and "# c\n" in _txt
+      and _data.get("ACTIVE") == "0" and _data.get("UID") == "1000" and _mode == 0o644)
+_txt, _data, _ = write_back_case("UID=1000\n", True)
+check("write-back: missing keys appended", "ACTIVE=1\n" in _txt and "STATE=active\n" in _txt)
+
+# a dead leader loses the console now, not at the next 250 ms reconcile
+_dead = os.fork()
+if _dead == 0:
+    os._exit(0)
+os.waitpid(_dead, 0)
+check("dead leader: its session no longer authorizes",
+      authz_case({"1": sess(1000, 1, 1, "LEADER=%d\n" % _dead)}, [1000], "tty1") is None)
+check("live leader: authorizes",
+      authz_case({"1": sess(1000, 1, 1, "LEADER=%d\n" % os.getpid())}, [1000], "tty1") == 1000)
 
 
 def linger_case(run_user, lingering, run_user_authz=True):
