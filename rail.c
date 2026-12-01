@@ -231,6 +231,7 @@ static const struct { const char *key; int kind; rail_chip_t chip; const char *w
     { "main-pid-rejected",   K_QUIET, CHIP_NONE, "a refused MAINPID=; main-pid-timeout shows if none comes" },
     { "main-pid-timeout",    K_CHIP,  CHIP_CUT, "" },
     { "notify-ready",        K_READY, CHIP_NONE, "" },
+    { "notify-refused",      K_QUIET, CHIP_NONE, "a sender notify_access does not allow; the service is unchanged, a missing READY shows on its own" },
     { "oneshot-done",        K_CHIP,  CHIP_DONE, "" },
     { "path-done",           K_QUIET, CHIP_NONE, "the activation finished cleanly" },
     { "path-failed",         K_CHIP,  CHIP_FAILED, "" },

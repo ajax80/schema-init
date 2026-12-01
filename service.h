@@ -363,6 +363,8 @@ typedef struct {
     int              notify_ready;     /* READY=1 received since the last spawn */
     char             ready_bus_name[256]; /* promote once this system-bus name has an owner in our cgroup */
     char             notify_status[128]; /* last STATUS= from the daemon */
+    struct timespec  notify_refused_at;  /* last notify-refused logged this run (logging only, never enforcement) */
+    uint8_t          notify_advised;     /* the notify_access advisory was logged this run */
     int              ctl_killed;       /* 1 after schema-ctl stop/restart SIGTERM; readiness check paused until respawn */
     pid_t            failsafe_pid;     /* PID of running failsafe command, 0 if none */
     struct timespec  failsafe_start;   /* CLOCK_MONOTONIC when failsafe execution began */

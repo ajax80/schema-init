@@ -3017,6 +3017,27 @@ static void ctl_init(void) {
     listen(ctl_fd, 4);
 }
 
+/* A refusal is a fact about a sender, not a config error: it may be a
+ * misbehaving or compromised worker. Logged first, then at most every 10 s
+ * per run; every message is refused either way. */
+static void notify_refused(service_t *svc, pid_t pid, const struct notify_msg *m) {
+    static const char *const na[] = { "main", "all", "none", "?" };
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (svc->notify_refused_at.tv_sec && now.tv_sec - svc->notify_refused_at.tv_sec < 10) return;
+    svc->notify_refused_at = now;
+    char fl[96], ev[192];
+    notify_fields(m, fl, sizeof fl);
+    snprintf(ev, sizeof ev, "notify-refused pid=%d main_pid=%d notify_access=%s fields=%s",
+             (int)pid, (int)svc->child_pid, na[svc->notify_access & 3], fl);
+    service_log(svc, ev);
+    if (!svc->notify_advised) {
+        svc->notify_advised = 1;
+        elog(stdout, "%s: only the supervised main process may notify; if helper notifications are "
+             "intentional, set notify_access=all\n", svc->name);
+    }
+}
+
 /* Drain the sd_notify socket. A message counts only for a notify=1 service
  * whose cgroup (or main pid, when cgroups are unavailable) holds the sender. */
 static void notify_poll(int max_batch) {
@@ -3077,6 +3098,13 @@ static void notify_poll(int max_batch) {
                 if (!svc->cgroup_path[0]) continue;
                 if (have_cg < 0) have_cg = notify_read_cgroup(pid, cgtext, sizeof cgtext);
                 if (!have_cg || !notify_cgroup_text_matches(cgtext, svc->cgroup_path)) continue;
+            }
+            /* attributed to this service; now may it speak for it? Decided here,
+             * once, before MAINPID= below can move child_pid */
+            if (svc->notify && !notify_sender_ok(svc->notify_access, pid, svc->child_pid,
+                                                 svc->cgroup_path[0] != 0, svc->child_pid != pid)) {
+                notify_refused(svc, pid, &m);
+                break;
             }
             if (stores && m.fdstore) {
                 int kept = 0;

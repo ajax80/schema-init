@@ -2214,6 +2214,8 @@ int service_spawn(service_t *svc) {
     svc->wd_armed_sec = svc->notify && svc->watchdog_sec > 0 ? svc->watchdog_sec : 0;
     svc->notify_ready = 0;
     svc->notify_status[0] = '\0';
+    svc->notify_refused_at = (struct timespec){ 0, 0 };
+    svc->notify_advised = 0;
     if (service_cgroup_root[0]) cgroup_assign(svc, pid);
     if (!svc->cgroup_path[0] && (service_verifies_limits(svc) || (svc->flags & SVC_MAIN_PID_NOTIFY))) {
         /* nothing to check limits or MAINPID= against: never let it start */
