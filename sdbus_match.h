@@ -21,7 +21,9 @@ typedef struct {
     char *raw;                 /* verbatim rule, for exact-string removal */
 } sdbus_match_rule;
 
-struct sdbus_matchset { sdbus_match_rule *rules; int n; };
+/* bytes: what the stored rules retain (sdbus_match_rule_cost each); peaks for
+   Debug.Stats, which sizes the per-uid and broker-wide caps */
+struct sdbus_matchset { sdbus_match_rule *rules; int n, peak_n; size_t bytes, peak_bytes; };
 typedef struct sdbus_matchset sdbus_matchset;
 
 static inline sdbus_matchset *sdbus_match_new(void) { return calloc(1, sizeof(sdbus_matchset)); }
@@ -92,11 +94,22 @@ static inline int sdbus__parse_rule(const char *rule, sdbus_match_rule *r, int s
 #define SDBUS_MAX_MATCH_RULE_LEN 1024
 #define SDBUS_MATCH_TOO_LONG (-2)
 
+/* Conservative retained cost of a len-byte rule: its slot in the rules array, the
+   raw copy, parsed copies of up to 10 fields (values together <= len), and malloc
+   overhead for those 11 allocations (glibc: <= 24 B each, rounded up). */
+#define SDBUS_MATCH_ALLOC_OVERHEAD 32
+static inline size_t sdbus_match_rule_cost(size_t len) {
+    return sizeof(sdbus_match_rule) + (len + 1) + (len + 10) + 11 * SDBUS_MATCH_ALLOC_OVERHEAD;
+}
+
 static inline int sdbus__match_append(sdbus_matchset *m, const char *rule, int strict) {
     sdbus_match_rule r;
     if (sdbus__parse_rule(rule, &r, strict) != 0) return -1;
     m->rules = realloc(m->rules, (m->n + 1) * sizeof *m->rules);
     m->rules[m->n++] = r;
+    m->bytes += sdbus_match_rule_cost(strlen(rule));
+    if (m->n > m->peak_n) m->peak_n = m->n;
+    if (m->bytes > m->peak_bytes) m->peak_bytes = m->bytes;
     return 0;
 }
 
@@ -109,6 +122,7 @@ static inline int sdbus_match_add(sdbus_matchset *m, const char *rule) {
 static inline int sdbus_match_remove(sdbus_matchset *m, const char *rule) {
     for (int i = 0; i < m->n; i++) {
         if (!strcmp(m->rules[i].raw, rule)) {
+            m->bytes -= sdbus_match_rule_cost(strlen(m->rules[i].raw));
             sdbus__rule_clear(&m->rules[i]);
             m->rules[i] = m->rules[--m->n];
             return 0;

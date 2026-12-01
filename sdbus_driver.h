@@ -16,9 +16,11 @@
 #include "sdbus_activate.h"
 #include "sdbus_policy.h"
 #include <string.h>
+#include <unistd.h>
 
 #define SDBUS_DRIVER_NAME "org.freedesktop.DBus"
 #define SDBUS_DRIVER_PATH "/org/freedesktop/DBus"
+#define SDBUS_STATS_IFACE "org.freedesktop.DBus.Debug.Stats"
 
 static const char sdbus__driver_introspect_xml[] =
     DBUS_INTROSPECT_1_0_XML_DOCTYPE_DECL_NODE
@@ -50,6 +52,10 @@ static const char sdbus__driver_introspect_xml[] =
     " <interface name=\"org.freedesktop.DBus.Monitoring\">\n"
     "  <method name=\"BecomeMonitor\"><arg direction=\"in\" type=\"as\"/><arg direction=\"in\" type=\"u\"/></method>\n"
     " </interface>\n"
+    " <interface name=\"org.freedesktop.DBus.Debug.Stats\">\n"
+    "  <method name=\"GetStats\"><arg direction=\"out\" type=\"a{sv}\"/></method>\n"
+    "  <method name=\"GetConnectionStats\"><arg direction=\"in\" type=\"s\"/><arg direction=\"out\" type=\"a{sv}\"/></method>\n"
+    " </interface>\n"
     " <interface name=\"org.freedesktop.DBus.Properties\">\n"
     "  <method name=\"Get\"><arg direction=\"in\" type=\"s\"/><arg direction=\"in\" type=\"s\"/><arg direction=\"out\" type=\"v\"/></method>\n"
     "  <method name=\"GetAll\"><arg direction=\"in\" type=\"s\"/><arg direction=\"out\" type=\"a{sv}\"/></method>\n"
@@ -67,7 +73,7 @@ static const char sdbus__driver_introspect_xml[] =
 /* the driver's read-only properties: Features is empty; Interfaces names the
    optional interfaces beyond org.freedesktop.DBus itself */
 static inline void sdbus__append_prop_variant(DBusMessageIter *it, const char *prop) {
-    static const char *ifaces[] = { "org.freedesktop.DBus.Monitoring" };
+    static const char *ifaces[] = { "org.freedesktop.DBus.Monitoring", SDBUS_STATS_IFACE };
     DBusMessageIter var, arr;
     dbus_message_iter_open_container(it, DBUS_TYPE_VARIANT, "as", &var);
     dbus_message_iter_open_container(&var, DBUS_TYPE_ARRAY, "s", &arr);
@@ -187,6 +193,93 @@ static inline void sdbus__reply_credentials(sdbus_conn *c, DBusMessage *call, sd
     sdbus__driver_emit(c, r);
 }
 
+/* a conn's match rules (AddMatch and BecomeMonitor sets) for Debug.Stats */
+typedef struct { dbus_uint32_t rules, bytes, peak_rules, peak_bytes; } sdbus__mstat;
+static inline dbus_uint32_t sdbus__sat32(size_t v) { return v > 0xffffffffu ? 0xffffffffu : (dbus_uint32_t)v; }
+static inline sdbus__mstat sdbus__conn_mstat(const sdbus_conn *o) {
+    size_t r = 0, b = 0, pr = 0, pb = 0;
+    const sdbus_matchset *sets[2] = { o->matches, o->mon_matches };
+    for (int i = 0; i < 2; i++)
+        if (sets[i]) { r += sets[i]->n; b += sets[i]->bytes; pr += sets[i]->peak_n; pb += sets[i]->peak_bytes; }
+    sdbus__mstat s = { sdbus__sat32(r), sdbus__sat32(b), sdbus__sat32(pr), sdbus__sat32(pb) };
+    return s;
+}
+
+/* org.freedesktop.DBus.Debug.Stats: rule counts and retained bytes, per conn
+   (GetConnectionStats) and per bus with a per-uid breakdown (GetStats: Users is
+   uid -> connections, rules, bytes, sum of the conns' peak bytes). Root or the
+   bus owner only: it inventories every client. */
+static inline int sdbus__driver_stats(sdbus_conn *c, DBusMessage *m, const char *member,
+                                      sdbus_names *names, sdbus_conn **all, int n_all) {
+    int conn = !strcmp(member, "GetConnectionStats");
+    if (!conn && strcmp(member, "GetStats")) return -1;
+    if (!(c->uid == 0 || (uid_t)c->uid == getuid())) {
+        sdbus__reply_error(c, m, DBUS_ERROR_ACCESS_DENIED, "Debug.Stats not permitted");
+        return 0;
+    }
+    sdbus_conn *o = NULL;
+    if (conn) {
+        const char *name = NULL;
+        DBusError e; dbus_error_init(&e);
+        if (!dbus_message_get_args(m, &e, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID)) {
+            dbus_error_free(&e);
+            sdbus__reply_error(c, m, DBUS_ERROR_INVALID_ARGS, "args");
+            return 0;
+        }
+        int oid = sdbus__resolve_conn_id(names, all, n_all, name);
+        o = oid >= 0 ? sdbus__conn_by_id(all, n_all, oid) : NULL;
+        if (!o) { sdbus__reply_error(c, m, DBUS_ERROR_NAME_HAS_NO_OWNER, "no owner"); return 0; }
+    }
+    DBusMessage *r = dbus_message_new_method_return(m);
+    DBusMessageIter it, arr;
+    dbus_message_iter_init_append(r, &it);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &arr);
+    if (conn) {
+        sdbus__mstat s = sdbus__conn_mstat(o);
+        sdbus__cred_u32(&arr, "UnixUserID", (dbus_uint32_t)o->uid);
+        sdbus__cred_u32(&arr, "MatchRules", s.rules);
+        sdbus__cred_u32(&arr, "MatchBytes", s.bytes);
+        sdbus__cred_u32(&arr, "PeakMatchRules", s.peak_rules);
+        sdbus__cred_u32(&arr, "PeakMatchBytes", s.peak_bytes);
+    } else {
+        size_t tr = 0, tb = 0;
+        for (int i = 0; i < n_all; i++) { sdbus__mstat s = sdbus__conn_mstat(all[i]); tr += s.rules; tb += s.bytes; }
+        sdbus__cred_u32(&arr, "ActiveConnections", (dbus_uint32_t)n_all);
+        sdbus__cred_u32(&arr, "MatchRules", sdbus__sat32(tr));
+        sdbus__cred_u32(&arr, "MatchBytes", sdbus__sat32(tb));
+        DBusMessageIter ent, var, users, ue, st;
+        const char *key = "Users";
+        dbus_message_iter_open_container(&arr, DBUS_TYPE_DICT_ENTRY, NULL, &ent);
+        dbus_message_iter_append_basic(&ent, DBUS_TYPE_STRING, &key);
+        dbus_message_iter_open_container(&ent, DBUS_TYPE_VARIANT, "a{u(uuuu)}", &var);
+        dbus_message_iter_open_container(&var, DBUS_TYPE_ARRAY, "{u(uuuu)}", &users);
+        for (int i = 0; i < n_all; i++) {
+            int first = 1;
+            for (int j = 0; j < i && first; j++) if (all[j]->uid == all[i]->uid) first = 0;
+            if (!first) continue;
+            size_t row[4] = {0};
+            for (int j = i; j < n_all; j++) {
+                if (all[j]->uid != all[i]->uid) continue;
+                sdbus__mstat s = sdbus__conn_mstat(all[j]);
+                row[0]++; row[1] += s.rules; row[2] += s.bytes; row[3] += s.peak_bytes;
+            }
+            dbus_uint32_t u = (dbus_uint32_t)all[i]->uid;
+            dbus_message_iter_open_container(&users, DBUS_TYPE_DICT_ENTRY, NULL, &ue);
+            dbus_message_iter_append_basic(&ue, DBUS_TYPE_UINT32, &u);
+            dbus_message_iter_open_container(&ue, DBUS_TYPE_STRUCT, NULL, &st);
+            for (int k = 0; k < 4; k++) { dbus_uint32_t v = sdbus__sat32(row[k]); dbus_message_iter_append_basic(&st, DBUS_TYPE_UINT32, &v); }
+            dbus_message_iter_close_container(&ue, &st);
+            dbus_message_iter_close_container(&users, &ue);
+        }
+        dbus_message_iter_close_container(&var, &users);
+        dbus_message_iter_close_container(&ent, &var);
+        dbus_message_iter_close_container(&arr, &ent);
+    }
+    dbus_message_iter_close_container(&it, &arr);
+    sdbus__driver_emit(c, r);
+    return 0;
+}
+
 static inline int sdbus_driver_dispatch(sdbus_msg *call, sdbus_conn *c,
         sdbus_names *names, sdbus_conn **all, int n_all,
         const sdbus_svctab *svctab, const sdbus_policy *policy,
@@ -201,6 +294,8 @@ static inline int sdbus_driver_dispatch(sdbus_msg *call, sdbus_conn *c,
         sdbus__reply_string(c, m, sdbus__driver_introspect_xml);
         return 0;
     }
+    if (iface && !strcmp(iface, SDBUS_STATS_IFACE))
+        return sdbus__driver_stats(c, m, member, names, all, n_all);
     if (iface && !strcmp(iface, "org.freedesktop.DBus.Properties")) {
         const char *pif = NULL, *prop = NULL;
         DBusError e; dbus_error_init(&e);
