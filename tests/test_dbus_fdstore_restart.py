@@ -417,6 +417,7 @@ class FdstoreRestart(unittest.TestCase):
         self.assertNotIn('org.test.A', noc)
         self.assertNotIn(a.unique, noc)
 
+    @unittest.skipIf(os.getuid() == 0, 'root is exempt from the match quota')
     def test_restart_keeps_match_quota(self):
         # the resumed broker charges the rules it inherited: a uid at its match
         # quota before the restart is still at it after, and RemoveMatch frees room

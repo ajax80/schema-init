@@ -142,46 +142,52 @@ try:
                                            "asu", ([rule_long], 0), timeout=5))
     check("BecomeMonitor with an over-long rule gets LimitsExceeded", e == LIMITS, e)
 
-    # aggregate match memory: one uid's connections together stop at the per-uid quota
-    def uid_bytes():
-        return stats("GetStats")["Users"].get(os.getuid(), (0, 0, 0, 0))[2]
-    base = uid_bytes()
-    conns, refused, nrules = [], None, 0
-    while refused is None and len(conns) < 64:
-        cn = dbus.bus.BusConnection(addr)
-        conns.append(cn)
-        for i in range(PER_CONN):
-            r = "type='signal',member='Q%d_%d" % (len(conns), i)
-            r += "x" * (RULE_MAX - len(r) - 1) + "'"
-            refused = err_name(lambda: cn.add_match_string(r))
-            if refused:
+    if os.getuid() == 0:
+        print("  skip match-quota checks (root is exempt)")
+    else:
+        # aggregate match memory: one uid's connections together stop at the per-uid quota
+        # (root is exempt, so a run as root has nothing to hit)
+        def uid_bytes():
+            return stats("GetStats")["Users"].get(os.getuid(), (0, 0, 0, 0))[2]
+        base = uid_bytes()
+        conns, refused, nrules = [], None, 0
+        while refused is None and len(conns) < 64:
+            cn = dbus.bus.BusConnection(addr)
+            conns.append(cn)
+            for i in range(PER_CONN):
+                r = "type='signal',member='Q%d_%d" % (len(conns), i)
+                r += "x" * (RULE_MAX - len(r) - 1) + "'"
+                refused = err_name(lambda: cn.add_match_string(r))
+                if refused:
+                    break
+                nrules += 1
+        held = uid_bytes()
+        check("AddMatch past the per-uid match quota gets LimitsExceeded", refused == LIMITS, refused)
+        check("it took several connections to get there (%d rules, %d conns)" % (nrules, len(conns)),
+              len(conns) > 1)
+        check("the uid holds no more than its quota", held <= UID_QUOTA and held > UID_QUOTA - 4096, held)
+        fresh = dbus.bus.BusConnection(addr)
+        e = err_name(lambda: fresh.add_match_string(rule_ok))
+        check("a new connection of the same uid is refused too", e == LIMITS, e)
+        e = err_name(lambda: fresh.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                                 "org.freedesktop.DBus.Monitoring", "BecomeMonitor",
+                                                 "asu", ([rule_ok], 0), timeout=5))
+        check("BecomeMonitor past the quota gets LimitsExceeded", e == LIMITS, e)
+        check("and the refusal left the connection usable",
+              err_name(lambda: fresh.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                                   "org.freedesktop.DBus", "GetId", "", (), timeout=5)) is None)
+        check("refusals left the accounting unchanged", uid_bytes() == held)
+        first = "type='signal',member='Q1_0" + "x" * (RULE_MAX - len("type='signal',member='Q1_0") - 1) + "'"
+        check("RemoveMatch frees room", err_name(lambda: conns[0].remove_match_string(first)) is None
+              and uid_bytes() < held)
+        check("which another connection can use", err_name(lambda: fresh.add_match_string(rule_ok)) is None)
+        for cn in conns + [fresh]:
+            cn.close()
+        for _ in range(50):
+            if uid_bytes() <= base:
                 break
-            nrules += 1
-    held = uid_bytes()
-    check("AddMatch past the per-uid match quota gets LimitsExceeded", refused == LIMITS, refused)
-    check("it took several connections to get there (%d rules, %d conns)" % (nrules, len(conns)),
-          len(conns) > 1)
-    check("the uid holds no more than its quota", held <= UID_QUOTA and held > UID_QUOTA - 4096, held)
-    fresh = dbus.bus.BusConnection(addr)
-    e = err_name(lambda: fresh.add_match_string(rule_ok))
-    check("a new connection of the same uid is refused too", e == LIMITS, e)
-    e = err_name(lambda: fresh.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                             "org.freedesktop.DBus.Monitoring", "BecomeMonitor",
-                                             "asu", ([rule_ok], 0), timeout=5))
-    check("BecomeMonitor past the quota gets LimitsExceeded", e == LIMITS, e)
-    check("and the refusal left the connection usable", err_name(lambda: fresh.get_unique_name()) is None)
-    check("refusals left the accounting unchanged", uid_bytes() == held)
-    first = "type='signal',member='Q1_0" + "x" * (RULE_MAX - len("type='signal',member='Q1_0") - 1) + "'"
-    check("RemoveMatch frees room", err_name(lambda: conns[0].remove_match_string(first)) is None
-          and uid_bytes() < held)
-    check("which another connection can use", err_name(lambda: fresh.add_match_string(rule_ok)) is None)
-    for cn in conns + [fresh]:
-        cn.close()
-    for _ in range(50):
-        if uid_bytes() <= base:
-            break
-        time.sleep(0.1)
-    check("disconnecting gives the bytes back", uid_bytes() <= base, (uid_bytes(), base))
+            time.sleep(0.1)
+        check("disconnecting gives the bytes back", uid_bytes() <= base, (uid_bytes(), base))
     check("the broker is still running", proc.poll() is None)
 finally:
     proc.terminate()

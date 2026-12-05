@@ -650,15 +650,22 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
                 if (nr > SDBUS_MAX_MATCH_RULES) {
                     sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "too many match rules");
                 } else {
-                    rules = sdbus_match_new();
-                    int ar = rules ? 0 : -1;
-                    for (int i = 0; i < nr && ar == 0; i++) ar = sdbus_match_add(rules, rv[i]);
-                    if (ar != 0) { sdbus_match_free(rules); rules = NULL; }
                     /* the monitor set replaces the AddMatch set, so only growth past
-                       what c already holds is new; refused, rules was never charged */
-                    if (ar == 0 && rules->bytes > c->match_charged &&
-                        sdbus_mquota_refuses(c, rules->bytes - c->match_charged)) {
-                        sdbus_match_free(rules); rules = NULL;
+                       what c already holds is new; summed before any rule is built.
+                       An over-long rule falls through to its own error below. */
+                    size_t need = 0; int sized = 1;
+                    for (int i = 0; i < nr; i++) {
+                        size_t l = strlen(rv[i]);
+                        if (l > SDBUS_MAX_MATCH_RULE_LEN) { sized = 0; break; }
+                        need += sdbus_match_rule_cost(l);
+                    }
+                    int over = sized && need > c->match_charged &&
+                               sdbus_mquota_refuses(c, need - c->match_charged);
+                    int ar = over ? 0 : (rules = sdbus_match_new()) ? 0 : -1;
+                    for (int i = 0; !over && i < nr && ar == 0; i++) ar = sdbus_match_add(rules, rv[i]);
+                    if (ar != 0) { sdbus_match_free(rules); rules = NULL; }
+                    if (over) {
+                        sdbus_mquota_sync(c);            /* drop the empty slot refuses() made */
                         sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "match rule memory quota exceeded");
                     } else if (ar == SDBUS_MATCH_TOO_LONG)
                         sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "match rule too long");

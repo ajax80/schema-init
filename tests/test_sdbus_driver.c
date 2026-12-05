@@ -243,8 +243,23 @@ static void test_match_quota(sdbus_names *names) {
         if (sdbus__mq.total + cost > TOT) break;
         assert(sdbus_mquota_uid_bytes(uid) + cost > UID);
     }
-    assert(sdbus__mq.total <= TOT);
-    assert(sdbus_mquota_uid_bytes(b[nb - 1]->uid) + cost <= UID);   /* refused by the total, not its uid */
+    assert(sdbus__mq.total <= TOT && sdbus__mq.total + cost > TOT);
+    /* a uid holding nothing is refused: the total, not its own ceiling */
+    sdbus_conn *late = quota_conn(4000, 4000);
+    why = match_call(late, names, "AddMatch", big_rule(4000, 0));
+    assert(why && !strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED) && sdbus_mquota_uid_bytes(4000) == 0);
+    /* a malformed rule is still reported as one, not as over quota */
+    why = match_call(late, names, "AddMatch", "type=signal");
+    assert(why && !strcmp(why, DBUS_ERROR_MATCH_RULE_INVALID));
+    free_conn(late);
+    /* system accounts stay out of the shared total: polkitd-style uids still add
+       while it's full, up to their own per-uid ceiling */
+    size_t tot0 = sdbus__mq.total;
+    sdbus_conn *sys = quota_conn(990, 990);
+    assert(!match_call(sys, names, "AddMatch", big_rule(990, 0)));
+    assert(sdbus_mquota_uid_bytes(990) == cost && sdbus__mq.total == tot0);
+    free_conn(sys);
+    assert(sdbus_mquota_uid_bytes(990) == 0 && sdbus__mq.total == tot0);
 
     /* the check can't wrap, even when already past a ceiling (a restored set) */
     sdbus_conn *probe = quota_conn(3000, 5000);
