@@ -843,7 +843,9 @@ static void add_conn(int fd) {
        root (system daemons) is exempt, as in dbus-daemon. */
     if (c->uid != 0 && c->uid != (uid_t)-1) {
         int same = 0;
-        for (int i = 0; i < g_nconns; i++) if (g_conns[i]->uid == c->uid) same++;
+        uid_t pr = sdbus_conn_principal(c);
+        for (int i = 0; i < g_nconns; i++)
+            if (g_conns[i]->uid != 0 && sdbus_conn_principal(g_conns[i]) == pr) same++;
         if (same >= SDBUS_MAX_CONN_PER_UID) { free(c); close(fd); return; }
     }
     g_conns = realloc(g_conns, (g_nconns + 1) * sizeof *g_conns);
@@ -1526,6 +1528,7 @@ int main(int argc, char **argv) {
     if (getenv("NOTIFY_SOCKET")) g_notify_sock = strdup(getenv("NOTIFY_SOCKET"));
     unsetenv("LISTEN_PID"); unsetenv("LISTEN_FDS"); unsetenv("LISTEN_FDNAMES"); unsetenv("NOTIFY_SOCKET");
 
+    if (getenv("SCHEMA_DBUS_SUBUID")) sdbus__subuid_path = getenv("SCHEMA_DBUS_SUBUID");   /* tests */
     const char *sock = getenv("SCHEMA_DBUS_SOCKET");
     if (!sock) sock = DEFAULT_SOCKET;
     snprintf(g_bus_addr, sizeof g_bus_addr, "unix:path=%s", sock);

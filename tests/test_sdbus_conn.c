@@ -2,10 +2,86 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 static int fd_open(int fd) { return fcntl(fd, F_GETFD) != -1; }
 
+static char g_subpath[] = "/tmp/sdbus-subuid-XXXXXX";
+
+/* rewrite the test subuid file; a fresh inode each time, so the cache sees it */
+static void write_subuid(const char *text, mode_t mode) {
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "%s.new", g_subpath);
+    FILE *f = fopen(tmp, "w");
+    assert(f && fputs(text, f) >= 0 && fclose(f) == 0);
+    assert(chmod(tmp, mode) == 0 && rename(tmp, g_subpath) == 0);
+}
+
+/* uids well above any real account on a test box, so is_account stays 0 */
+static void test_subuid_principal(void) {
+    int fd = mkstemp(g_subpath);
+    assert(fd >= 0); close(fd);
+    sdbus__subuid_path = g_subpath;
+    sdbus__subuid_trusted_owner = getuid();
+    const uid_t A = 1000, B = 1001, AMB = SDBUS_PRINCIPAL_AMBIGUOUS;
+
+    write_subuid("1000:100000:65536\n"
+                 "1000:300000:10\n"                  /* second range, same owner */
+                 "1001:200000:65536\n"
+                 "1001:300005:10\n"                  /* overlaps 1000's second range */
+                 "no-such-user-sdbus:400000:10\n"    /* owner doesn't resolve */
+                 "0:500000:10\n"                     /* root's range: never folded */
+                 "garbage\n1000:600000:x\n1000:700000:0\n"
+                 "1000:4294967290:10\n"              /* past the uid space */
+                 "1000:800000:5", 0644);              /* no trailing newline */
+    assert(sdbus_subuid_principal(99999, 0) == 99999);    /* unmapped */
+    assert(sdbus_subuid_principal(100000, 0) == A);       /* first of range */
+    assert(sdbus_subuid_principal(165535, 0) == A);       /* last of range */
+    assert(sdbus_subuid_principal(165536, 0) == 165536);  /* one past: unmapped */
+    assert(sdbus_subuid_principal(200123, 0) == B);
+    assert(sdbus_subuid_principal(300002, 0) == A);       /* 1000 only */
+    assert(sdbus_subuid_principal(300005, 0) == AMB);     /* both owners */
+    assert(sdbus_subuid_principal(300012, 0) == B);       /* 1001 only */
+    assert(sdbus_subuid_principal(400001, 0) == AMB);
+    assert(sdbus_subuid_principal(500001, 0) == 500001);
+    assert(sdbus_subuid_principal(600000, 0) == 600000);
+    assert(sdbus_subuid_principal(700000, 0) == 700000);
+    assert(sdbus_subuid_principal(4294967291u, 0) == 4294967291u);
+    assert(sdbus_subuid_principal(800004, 0) == A);
+    /* a real account is its own principal even inside a range; root and the
+       no-creds uid never move */
+    assert(sdbus_subuid_principal(100005, 1) == 100005);
+    assert(sdbus_subuid_principal(0, 0) == 0 && sdbus_subuid_principal((uid_t)-1, 0) == (uid_t)-1);
+
+    /* pinned at connect: a later edit moves new conns, not existing ones */
+    sdbus_conn c; memset(&c, 0, sizeof c);
+    c.uid = 100007;
+    sdbus_conn_pin_principal(&c, 0);
+    assert(sdbus_conn_principal(&c) == A);
+    write_subuid("1001:100000:65536\n", 0644);
+    assert(sdbus_conn_principal(&c) == A);
+    assert(sdbus_subuid_principal(100007, 0) == B);
+    /* an unpinned conn is charged to its own uid */
+    sdbus_conn u; memset(&u, 0, sizeof u); u.uid = 100007;
+    assert(sdbus_conn_principal(&u) == 100007);
+
+    /* an untrusted file folds nothing */
+    write_subuid("1000:100000:65536\n", 0666);
+    assert(sdbus_subuid_principal(100000, 0) == 100000);
+    write_subuid("1000:100000:65536\n", 0644);
+    sdbus__subuid_trusted_owner = getuid() + 1;
+    write_subuid("1000:100000:65536\n", 0640);
+    assert(sdbus_subuid_principal(100000, 0) == 100000);
+    sdbus__subuid_trusted_owner = getuid();
+    write_subuid("1000:100000:65536\n", 0600);
+    assert(sdbus_subuid_principal(100000, 0) == A);
+    /* file gone: nothing folds */
+    assert(unlink(g_subpath) == 0);
+    assert(sdbus_subuid_principal(100000, 0) == 100000);
+}
+
 int main(void) {
+    test_subuid_principal();
     /* F3: fds bound to un-flushed outbound chunks must be closed on teardown,
        not leaked. Enqueue two chunks carrying live pipe read-ends, then free
        the conn's fields with the queue never flushed. */

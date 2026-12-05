@@ -159,7 +159,8 @@ static inline int sdbus_route_targets(sdbus_wire_msg *msg, sdbus_conn *sender,
     /* record a pending reply for calls that expect one; over the caller's cap the
        call is not delivered (the broker answers LimitsExceeded) */
     if (msg->type == SDBUS_TYPE_METHOD_CALL && !(msg->flags & SDBUS_FLAG_NO_REPLY) &&
-        sdbus_replies_record(replies, dest_owner, msg->serial, sender->id, (long)sender->uid) != 0) {
+        sdbus_replies_record(replies, dest_owner, msg->serial, sender->id,
+                             sender->uid == 0 ? 0L : (long)sdbus_conn_principal(sender)) != 0) {
         *synth_error = SDBUS_ROUTE_LIMITED;
         return 0;
     }
