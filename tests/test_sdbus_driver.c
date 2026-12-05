@@ -298,11 +298,17 @@ static void test_match_quota(sdbus_names *names) {
     why = match_call(owner, names, "AddMatch", big_rule(6999, 0));
     assert(why && !strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED));
     /* a subordinate uid of a system-account owner is still in the shared total:
-       membership follows the authenticated uid, not the principal */
+       either identity being unprivileged puts it there */
     sdbus_conn *sysub = quota_conn(300000, 7000);
     sysub->principal = 990; sysub->principal_set = 1;
     assert(!match_call(sysub, names, "AddMatch", big_rule(7000, 0)));
     assert(sdbus_mquota_uid_bytes(990) == cost && sdbus__mq.total == held + cost);
+    /* and the reverse: a range reaching below SYS_UID_END owned by an
+       unprivileged user stays in the shared total */
+    sdbus_conn *lowsub = quota_conn(900, 7004);
+    lowsub->principal = 1001; lowsub->principal_set = 1;
+    assert(!match_call(lowsub, names, "AddMatch", big_rule(7004, 0)));
+    assert(sdbus_mquota_uid_bytes(1001) == cost && sdbus__mq.total == held + 2 * cost);
     /* ambiguous uids all share one principal */
     sdbus_conn *amb1 = quota_conn(400000, 7001), *amb2 = quota_conn(400001, 7002);
     amb1->principal = amb2->principal = SDBUS_PRINCIPAL_AMBIGUOUS;
@@ -316,7 +322,7 @@ static void test_match_quota(sdbus_names *names) {
     assert(!match_call(r2, names, "AddMatch", big_rule(7003, 0)));
     assert(sdbus_mquota_uid_bytes(1000) == held);
     for (int i = 0; i < ns; i++) free_conn(s[i]);
-    free_conn(owner); free_conn(sysub); free_conn(amb1); free_conn(amb2); free_conn(r2);
+    free_conn(owner); free_conn(sysub); free_conn(lowsub); free_conn(amb1); free_conn(amb2); free_conn(r2);
     assert(sdbus__mq.total == 0 && sdbus__mq.n == 0);
 }
 
