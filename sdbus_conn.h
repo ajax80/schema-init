@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include "sdbus_match.h"
 
@@ -85,7 +86,9 @@ typedef struct {
      as owners here) goes to one shared AMBIGUOUS principal: an unclear mapping
      never yields more allowance, and never charges one owner for another's;
    - the file is trusted only if it's a regular file owned by root and not
-     group/other-writable; otherwise nothing folds (the pre-fold behaviour).
+     group/other-writable; an untrusted or unreadable file keeps the last good
+     mapping (nothing folds if there never was one), only an absent file
+     drops it (see sdbus__subuid_load).
    Owner names are resolved at connect, for the matching ranges only, never
    cached: a slow NSS doesn't stall a reload, and a user re-created with a new
    uid is charged to the new one. Only /etc/subuid is read: subid ranges served
@@ -121,14 +124,18 @@ static inline void sdbus__subuid_free(sdbus__subrange *r, int n) {
 
 /* re-read the table only when the file changed (stat is per connect, the parse
    isn't). Lines that don't parse are skipped, as newuidmap skips them: such a
-   range was never grantable, so it can't hide extra uids. A read that fails
-   part-way (fds, memory) isn't remembered: nothing folds, and the next connect
-   tries again. */
+   range was never grantable, so it can't hide extra uids. Fails closed: only a
+   file that is genuinely absent drops the table. A read that fails (fds,
+   memory) or a replacement that isn't trusted keeps the last good mapping, so
+   pressure on the broker or a bad edit can't hand subordinate uids their own
+   budgets; a failed read isn't stamped, so the next connect tries again. */
 static inline void sdbus__subuid_load(void) {
     struct stat st;
     if (stat(sdbus__subuid_path, &st) != 0) {
-        sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
-        sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0;
+        if (errno == ENOENT || errno == ENOTDIR) {
+            sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
+            sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0;
+        }
         return;
     }
     if (sdbus__sub.have && st.st_dev == sdbus__sub.dev && st.st_ino == sdbus__sub.ino &&
@@ -136,14 +143,13 @@ static inline void sdbus__subuid_load(void) {
         st.st_mtim.tv_sec == sdbus__sub.mtim.tv_sec && st.st_mtim.tv_nsec == sdbus__sub.mtim.tv_nsec &&
         st.st_ctim.tv_sec == sdbus__sub.ctim.tv_sec && st.st_ctim.tv_nsec == sdbus__sub.ctim.tv_nsec)
         return;
-    sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
-    sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0;
     FILE *f = fopen(sdbus__subuid_path, "re");
     if (!f) return;
     struct stat fs;
-    int ok = fstat(fileno(f), &fs) == 0;
+    int ok = fstat(fileno(f), &fs) == 0, trusted = 0;
     sdbus__subrange *t = NULL; int n = 0, cap = 0;
     if (ok && S_ISREG(fs.st_mode) && fs.st_uid == sdbus__subuid_trusted_owner && !(fs.st_mode & 022)) {
+        trusted = 1;
         char *line = NULL; size_t lcap = 0;
         while (ok && getline(&line, &lcap, f) > 0) {
             char *a = strchr(line, ':'), *b = a ? strchr(a + 1, ':') : NULL, *end;
@@ -168,9 +174,16 @@ static inline void sdbus__subuid_load(void) {
     }
     fclose(f);
     if (!ok) { sdbus__subuid_free(t, n); return; }
-    sdbus__sub.r = t; sdbus__sub.n = n;
+    /* stamped either way: an untrusted file is reported once per change, not per connect */
     sdbus__sub.have = 1; sdbus__sub.dev = st.st_dev; sdbus__sub.ino = st.st_ino;
     sdbus__sub.size = st.st_size; sdbus__sub.mtim = st.st_mtim; sdbus__sub.ctim = st.st_ctim;
+    if (!trusted) {
+        fprintf(stderr, "schema-dbus: %s is not a root-owned regular file closed to group/other writes; "
+                "keeping the previous subordinate-uid mapping (%d ranges)\n", sdbus__subuid_path, sdbus__sub.n);
+        return;
+    }
+    sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
+    sdbus__sub.r = t; sdbus__sub.n = n;
 }
 
 static inline uid_t sdbus_subuid_principal(uid_t uid, int is_account) {
@@ -220,7 +233,12 @@ typedef struct { uid_t uid; size_t bytes; } sdbus__uid_bytes;
    short. total: login and subordinate uids only (see above). */
 static struct { sdbus__uid_bytes *u; int n, cap; size_t total; } sdbus__mq;
 
-static inline int sdbus__mq_shared(uid_t uid) { return uid >= SDBUS_SYS_UID_END; }
+/* in the shared total if either identity is unprivileged: a subordinate range
+   reaching below SDBUS_SYS_UID_END must not take an unprivileged owner's uids
+   outside the ceiling. Root's exemption stays on the authenticated uid. */
+static inline int sdbus__mq_shared(const sdbus_conn *c) {
+    return c->uid >= SDBUS_SYS_UID_END || sdbus_conn_principal(c) >= SDBUS_SYS_UID_END;
+}
 
 static inline size_t sdbus_conn_match_bytes(const sdbus_conn *c) {
     return (c->matches ? c->matches->bytes : 0) + (c->mon_matches ? c->mon_matches->bytes : 0);
@@ -254,7 +272,7 @@ static inline int sdbus_mquota_refuses(const sdbus_conn *c, size_t add) {
     if (!s) return 1;
     size_t u = s->bytes, t = sdbus__mq.total;
     if (u > SDBUS_MAX_MATCH_BYTES_PER_UID || add > SDBUS_MAX_MATCH_BYTES_PER_UID - u) return 1;
-    return sdbus__mq_shared(c->uid) && (t > SDBUS_MAX_MATCH_BYTES_TOTAL || add > SDBUS_MAX_MATCH_BYTES_TOTAL - t);
+    return sdbus__mq_shared(c) && (t > SDBUS_MAX_MATCH_BYTES_TOTAL || add > SDBUS_MAX_MATCH_BYTES_TOTAL - t);
 }
 
 /* charge or refund the difference between what c's sets retain now and what it
@@ -267,7 +285,7 @@ static inline void sdbus_mquota_sync(sdbus_conn *c) {
     sdbus__uid_bytes *s = sdbus__mq_slot(sdbus_conn_principal(c), now != c->match_charged);
     if (!s) return;                             /* nothing to change, or OOM on a restore */
     s->bytes = s->bytes - c->match_charged + now;
-    if (sdbus__mq_shared(c->uid)) sdbus__mq.total = sdbus__mq.total - c->match_charged + now;
+    if (sdbus__mq_shared(c)) sdbus__mq.total = sdbus__mq.total - c->match_charged + now;
     c->match_charged = now;
     if (!s->bytes) *s = sdbus__mq.u[--sdbus__mq.n];
 }

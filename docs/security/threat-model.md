@@ -277,7 +277,9 @@ never boot, so their `init=` is untrusted.
   range (a rootless container) is charged to that owner, so a 65536-uid range
   buys one user's allowance, not 65536. Only accounting moves: authorization,
   policy, `GetConnectionCredentials` and the root exemption keep the
-  authenticated uid, and membership of the shared total follows it too. The
+  authenticated uid. A connection is in the shared total if either its
+  authenticated uid or its principal is unprivileged, so a range reaching
+  below uid 1000 can't take an owner's uids outside the ceiling. The
   principal is pinned when the connection is made and carried across a re-exec,
   so editing the file later never moves an existing connection's charge. A uid
   that is a real account stays its own principal even inside a range (a range
@@ -289,9 +291,16 @@ never boot, so their `init=` is untrusted.
   mapping only ever yields less allowance and never charges one owner for
   another's containers. Owner names are resolved at connect for the matching
   ranges only, never cached, so a user re-created with a new uid is charged to
-  the new one; a read of the file that fails part-way isn't remembered. The
-  file is trusted only as a regular file owned by root and not group/other-
-  writable; otherwise nothing folds. `Debug.Stats` `GetStats` reports `Users`
+  the new one. The file is trusted only as a regular file owned by root and
+  not group/other-writable. The mapping fails closed: only a file that is
+  genuinely absent drops it; a read that fails (fds, memory) or an untrusted
+  replacement keeps the last good mapping (logged), so pressure on the broker
+  or a bad edit can't give subordinate uids budgets of their own. With no
+  good mapping ever loaded, nothing folds. Across a downgrade (new broker →
+  pre-principal broker → new broker) the older broker drops the snapshot
+  trailer, so the returning broker resolves each connection afresh against
+  the file as it is then: a charge moves only if the file was edited in
+  between. `Debug.Stats` `GetStats` reports `Users`
   by principal, so a refused subordinate uid's usage shows under its owner.
   Known gap: only
   `/etc/subuid` is read, so subid ranges served by NSS (sssd) still count
@@ -421,7 +430,7 @@ Every boundary fix needs a test that fails without the fix.
 | #479 control socket stuck reader, line deadline | control socket | `tests/test_ctl_socket.py` |
 | read-only verbs for group `schema` (7ceeaad) | control socket | `tests/test_ctl_gate.c` (the verb allowlist, anchored); `tests/qemu-ci/pid1-boot.sh`: the socket is 0660 root:schema, a uid-1000 member of `schema` runs `status` and is refused `stop` |
 | broker per-uid connection cap | D-Bus | `tests/test_dbus_conn_cap.py`: the live broker keeps 256 connections from one uid, closes the 257th, frees a slot on close; as root (a CI step), the same for an ordinary uid, then 256 distinct subordinate uids of one owner are kept, the next one and the owner itself are closed, an unmapped uid is kept |
-| subordinate uids charged to their owner (accounting principal) | schema-dbus | `tests/test_sdbus_conn.c` `test_subuid_principal` (ranges, boundaries, multiple ranges, overlap → ambiguous incl. root or unresolved names, unresolved owner and root's range not folded, a name and its own number, real account, malformed lines, untrusted or missing file, a failed read not remembered, pinned across a file edit), `Debug.Stats` Users by principal, `tests/test_sdbus_driver.c` `test_match_quota` (subuids share the owner's match allowance, owner refused too, shared-total membership by authenticated uid, ambiguous shared, root exempt), `tests/test_sdbus_route.c` (pending-reply cap by principal, root exempt), `tests/test_sdbus_state.c` (principals carried across a restart, replies re-keyed, trailer-less snapshot resolved afresh, truncated trailer rejected); each check fails with its fix reverted |
+| subordinate uids charged to their owner (accounting principal) | schema-dbus | `tests/test_sdbus_conn.c` `test_subuid_principal` (ranges, boundaries, multiple ranges, overlap → ambiguous incl. root or unresolved names, unresolved owner and root's range not folded, a name and its own number, real account, malformed lines, untrusted or unreadable file keeps the last good mapping, absent file drops it, a failed first read retried, pinned across a file edit), `Debug.Stats` Users by principal, `tests/test_sdbus_driver.c` `test_match_quota` (subuids share the owner's match allowance, owner refused too, shared total when either identity is unprivileged, ambiguous shared, root exempt), `tests/test_sdbus_route.c` (pending-reply cap by principal, root exempt), `tests/test_sdbus_state.c` (principals carried across a restart, replies re-keyed, trailer-less snapshot resolved afresh, truncated trailer rejected); each check fails with its fix reverted |
 | #572 logind extra-name bus policy | logind / D-Bus | `tests/test_logind_authz.py` |
 | #583 lingering-user authz opt-in | logind | `tests/test_logind_authz.py` (`linger_case`) |
 | #590 verify sandbox | verify | `sudo make verify-sandbox-live` (18 hostile probes and an unbuildable-sandbox case), CI job `verify-sandbox` |

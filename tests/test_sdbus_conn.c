@@ -69,14 +69,25 @@ static void test_subuid_principal(void) {
     assert(sdbus_subuid_principal(700000, 0) == 700000);
     assert(sdbus_subuid_principal(4294967291u, 0) == 4294967291u);
     assert(sdbus_subuid_principal(800004, 0) == A);
-    /* a read that fails (out of fds) isn't remembered: the same unchanged file
-       folds once the read can succeed */
+    /* a first read that fails (out of fds) isn't stamped: the same unchanged
+       file folds once the read can succeed */
+    assert(unlink(g_subpath) == 0);
+    assert(sdbus_subuid_principal(100000, 0) == 100000);
     write_subuid("1000:100000:65536\n", 0644);
     struct rlimit rl; assert(getrlimit(RLIMIT_NOFILE, &rl) == 0);
     struct rlimit tight = { 3, rl.rlim_max };
     assert(setrlimit(RLIMIT_NOFILE, &tight) == 0);
     assert(sdbus_subuid_principal(100000, 0) == 100000);
     assert(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+    assert(sdbus_subuid_principal(100000, 0) == A);
+    /* a changed file that can't be read keeps the last good mapping (fail
+       closed), and is picked up once it can */
+    write_subuid("1001:100000:65536\n", 0644);
+    assert(setrlimit(RLIMIT_NOFILE, &tight) == 0);
+    assert(sdbus_subuid_principal(100000, 0) == A);
+    assert(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+    assert(sdbus_subuid_principal(100000, 0) == B);
+    write_subuid("1000:100000:65536\n", 0644);
     assert(sdbus_subuid_principal(100000, 0) == A);
     /* a real account is its own principal even inside a range; root and the
        no-creds uid never move */
@@ -95,19 +106,39 @@ static void test_subuid_principal(void) {
     sdbus_conn u; memset(&u, 0, sizeof u); u.uid = 100007;
     assert(sdbus_conn_principal(&u) == 100007);
 
-    /* an untrusted file folds nothing */
+    /* an untrusted replacement keeps the last good mapping (B here), never
+       its own content */
     write_subuid("1000:100000:65536\n", 0666);
-    assert(sdbus_subuid_principal(100000, 0) == 100000);
-    write_subuid("1000:100000:65536\n", 0644);
+    assert(sdbus_subuid_principal(100000, 0) == B);
     sdbus__subuid_trusted_owner = getuid() + 1;
     write_subuid("1000:100000:65536\n", 0640);
-    assert(sdbus_subuid_principal(100000, 0) == 100000);
+    assert(sdbus_subuid_principal(100000, 0) == B);
     sdbus__subuid_trusted_owner = getuid();
     write_subuid("1000:100000:65536\n", 0600);
     assert(sdbus_subuid_principal(100000, 0) == A);
-    /* file gone: nothing folds */
+    /* a stat that fails for any reason but absence (a directory turned
+       unsearchable) keeps the last good mapping too */
+    {
+        char dir[] = "/tmp/sdbus-subdir-XXXXXX", path[64];
+        assert(mkdtemp(dir));
+        snprintf(path, sizeof path, "%s/subuid", dir);
+        FILE *f = fopen(path, "w");
+        assert(f && fputs("1001:100000:65536\n", f) >= 0 && fclose(f) == 0);
+        sdbus__subuid_path = path;
+        assert(sdbus_subuid_principal(100000, 0) == B);
+        assert(chmod(dir, 0) == 0);
+        assert(sdbus_subuid_principal(100000, 0) == B);
+        assert(chmod(dir, 0700) == 0 && unlink(path) == 0 && rmdir(dir) == 0);
+        sdbus__subuid_path = g_subpath;
+        assert(sdbus_subuid_principal(100000, 0) == A);
+    }
+    /* file gone: the mapping is dropped */
     assert(unlink(g_subpath) == 0);
     assert(sdbus_subuid_principal(100000, 0) == 100000);
+    /* untrusted with no good mapping before it: nothing folds */
+    write_subuid("1000:100000:65536\n", 0666);
+    assert(sdbus_subuid_principal(100000, 0) == 100000);
+    assert(unlink(g_subpath) == 0);
 }
 
 int main(void) {
