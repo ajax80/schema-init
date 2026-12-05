@@ -260,15 +260,28 @@ never boot, so their `init=` is untrusted.
   BecomeMonitor alike. The memory a connection's rules retain is accounted
   (raw and parsed copies plus allocation overhead) and reported by
   `org.freedesktop.DBus.Debug.Stats` (`GetStats`, `GetConnectionStats`; root or
-  the bus owner only), the measurement for per-uid and broker-wide byte caps
-  (Charles 11-30: 256 conns × 512 rules × 1 KB ≈ 128 MB per uid today). Pending replies are capped at 512 per connection and
+  the bus owner only). That retained size is capped in aggregate: 16 MiB per
+  uid across all its connections, and 64 MiB for login and subordinate uids
+  together. Root is exempt and uncounted; system accounts (uid < 1000) keep the
+  per-uid cap but stay out of the shared total, so other uids filling it cannot
+  starve polkitd, colord or avahi. AddMatch or BecomeMonitor past a cap is
+  answered `LimitsExceeded` before the rules are stored (BecomeMonitor sums its
+  rules' cost before building any), and the connection stays up;
+  RemoveMatch and disconnect give the bytes back, and rules inherited across a
+  re-exec are charged, never dropped. Sized from Debug.Stats on a KDE desktop
+  (largest per-uid peak 1.25 MB over 3 days); before it one uid could pin
+  ~320 MB of retained rules (256 conns × 512 rules × 1 KB). Known gap: uids
+  from one user's `/etc/subuid` range count as separate uids, here as for the
+  per-uid connection cap, so a user can fill the shared total (other login users'
+  AddMatch is then refused) or the broker's fds; folding subuid ranges into their
+  owner is a follow-up. Within one uid the quota is shared by its connections, so
+  one leaking process can starve its siblings of the same uid; that uid already
+  controls them, so it is not a boundary. Pending replies are capped at 512 per connection and
   8192 per uid; a call over the cap is answered `LimitsExceeded` and not
   delivered (root has no per-uid cap, since the callee decides when a call
   ends). Calls held while a service starts are capped at 512 / 16 MB per
   connection. Unanswered calls are also reaped after 120 s. The reply table holds
   only live entries, so its scans cost what is pending, not what ever was.
-  Match rules have no aggregate byte cap beyond 512 x 1024 per connection; the
-  16 MB inbound buffer each connection may hold is the larger ceiling.
 - **Policy:** the dbus-daemon policy files decide who may send what. CI checks
   the broker's matcher against a synthetic policy with verdicts from an
   independent oracle (`tests/fixtures/dbus`). The real-corpus comparison, `make
@@ -393,7 +406,7 @@ Every boundary fix needs a test that fails without the fix.
 | #625 template runner: `stop` ends a running job (SIGTERM/SIGKILL its group, no re-mark active), Ctrl-C doesn't leave it running unlocked, a stale stop mark can't wedge the instance | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`; each case checked to fail with its fix reverted |
 | #626 template (resolved through symlinks) and every directory above it must be root-owned and not writable by others | systemctl shim | `tests/test_systemctl_shim.c` `test_instance_wants_stop`: a 0666 template, a 0777 directory, and a symlink into a 0777 directory are refused |
 | #627 a call held for activation keeps its own fds (it kept numbers the broker had closed, so the service could get another client's socket and the broker closed that client's connection); client fds are CLOEXEC and never reach an activated service; fds the broker cannot account for drop the connection; fd messages' signatures are validated, monitors included | schema-dbus | `tests/test_dbus_activation_fds.py` (live broker), `tests/test_sdbus_activate.c` `test_hold_fds`, `tests/test_sdbus_forward.c`; each fix checked to fail with it reverted (receive CLOEXEC and the exec-side close cover each other) |
-| pending-reply cap (512/conn, 8192/uid, root exempt from per-uid), held-activation cap (512 / 16 MB per conn) and 1024-byte match rules (Charles deep pass #2, #3) | schema-dbus | `tests/test_dbus_limits.py` (live broker: call 513 with 512 unanswered gets LimitsExceeded, a reply frees a slot, held call 513 and StartServiceByName refused, AddMatch / BecomeMonitor refuse a 1025-byte rule), `tests/test_sdbus_reply.c` (caps, root exemption, compaction), `tests/test_sdbus_activate.c` `test_hold_cap`, `tests/test_sdbus_route.c`, `tests/test_sdbus_driver.c`; each check fails with its fix reverted |
+| pending-reply cap (512/conn, 8192/uid, root exempt from per-uid), held-activation cap (512 / 16 MB per conn), 1024-byte match rules and the match-memory quota (16 MiB/uid, 64 MiB non-root total) (Charles deep pass #2, #3) | schema-dbus | `tests/test_dbus_limits.py` (live broker: call 513 with 512 unanswered gets LimitsExceeded, a reply frees a slot, held call 513 and StartServiceByName refused, AddMatch / BecomeMonitor refuse a 1025-byte rule; one uid's 14 connections stop at the quota, a new same-uid connection and BecomeMonitor are refused and stay connected, RemoveMatch / disconnect refund), `tests/test_dbus_fdstore_restart.py` `test_restart_keeps_match_quota` (inherited rules charged after a re-exec), `tests/test_sdbus_driver.c` `test_match_quota` (per-uid and broker-wide ceilings, root exempt, system uids outside the total, malformed rule reported before quota, refused add leaves accounting unchanged, duplicates, overflow, restored set over the cap), `tests/test_sdbus_reply.c` (caps, root exemption, compaction), `tests/test_sdbus_activate.c` `test_hold_cap`, `tests/test_sdbus_route.c`, `tests/test_sdbus_driver.c`; each check fails with its fix reverted |
 | #624 ISO attestation outside the privileged PR build | CI | none automated; checked by dispatch run 46483046804 (`gh attestation verify` passes, a fake ISO fails) |
 
 The three added in #600 were each checked to fail with their fix removed. `test_ctl_gate.c`

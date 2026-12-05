@@ -521,7 +521,24 @@ static inline int sdbus_driver_dispatch(sdbus_msg *call, sdbus_conn *c,
             sdbus__reply_error(c, m, DBUS_ERROR_LIMITS_EXCEEDED, "too many match rules");
             return 0;
         }
+        /* the quota is checked before the rule is stored, so a refused rule leaves
+           the accounting as it was; a malformed rule is reported as one first */
+        size_t rlen = strlen(rule);
+        if (rlen <= SDBUS_MAX_MATCH_RULE_LEN) {
+            sdbus_match_rule probe;
+            if (sdbus__parse_rule(rule, &probe, 1) != 0) {
+                sdbus__reply_error(c, m, DBUS_ERROR_MATCH_RULE_INVALID, "invalid match rule");
+                return 0;
+            }
+            sdbus__rule_clear(&probe);
+            if (sdbus_mquota_refuses(c, sdbus_match_rule_cost(rlen))) {
+                sdbus_mquota_sync(c);                /* drop the empty slot refuses() made */
+                sdbus__reply_error(c, m, DBUS_ERROR_LIMITS_EXCEEDED, "match rule memory quota exceeded");
+                return 0;
+            }
+        }
         int ar = sdbus_match_add(c->matches, rule);
+        sdbus_mquota_sync(c);
         if (ar == SDBUS_MATCH_TOO_LONG) {
             sdbus__reply_error(c, m, DBUS_ERROR_LIMITS_EXCEEDED, "match rule too long");
             return 0;
@@ -543,8 +560,10 @@ static inline int sdbus_driver_dispatch(sdbus_msg *call, sdbus_conn *c,
         }
         if (!c->matches || sdbus_match_remove(c->matches, rule) != 0)
             sdbus__reply_error(c, m, DBUS_ERROR_MATCH_RULE_NOT_FOUND, "no such match rule");
-        else
+        else {
+            sdbus_mquota_sync(c);
             sdbus__reply_empty(c, m);
+        }
         return 0;
     }
     if (!strcmp(member, "GetConnectionUnixUser") ||

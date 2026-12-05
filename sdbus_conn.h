@@ -62,7 +62,79 @@ typedef struct {
     sdbus_matchset *matches;
     int is_monitor;                             /* BecomeMonitor: receive-only copy tap */
     sdbus_matchset *mon_matches;                /* its rules; NULL = everything */
+    size_t match_charged;                       /* bytes of both sets charged to sdbus__mq */
 } sdbus_conn;
+
+/* Aggregate match-rule memory. The per-conn ceilings (512 rules, 1024 B each) still
+   let one uid retain ~320 MB through 256 conns (rule text ~128 MB), and nothing
+   bounded all uids together. Charged at sdbus_match_rule_cost per stored rule, both
+   sets, duplicates included. Root is exempt from both ceilings and not counted.
+   System accounts (uid < SDBUS_SYS_UID_END: polkitd, colord, avahi...) have the
+   per-uid ceiling but stay out of the shared total, so login and subordinate uids
+   filling the total cannot starve the daemons the bus exists for. Sized from
+   Debug.Stats on a KDE desktop over 3 days: the largest per-uid peak was 1.25 MB
+   (session bus; 0.34 MB on the system bus), so 16 MiB/uid is ~13x, and the total
+   lets four uids sit at their ceiling at once. */
+#define SDBUS_MAX_MATCH_BYTES_PER_UID ((size_t)16 << 20)
+#define SDBUS_MAX_MATCH_BYTES_TOTAL   ((size_t)64 << 20)
+#define SDBUS_SYS_UID_END 1000                  /* Fedora/Debian SYS_UID_MAX 999 */
+
+typedef struct { uid_t uid; size_t bytes; } sdbus__uid_bytes;
+/* one table per broker process: distinct uids, not conns, so the lookup stays
+   short. total: login and subordinate uids only (see above). */
+static struct { sdbus__uid_bytes *u; int n, cap; size_t total; } sdbus__mq;
+
+static inline int sdbus__mq_shared(uid_t uid) { return uid >= SDBUS_SYS_UID_END; }
+
+static inline size_t sdbus_conn_match_bytes(const sdbus_conn *c) {
+    return (c->matches ? c->matches->bytes : 0) + (c->mon_matches ? c->mon_matches->bytes : 0);
+}
+
+static inline sdbus__uid_bytes *sdbus__mq_slot(uid_t uid, int create) {
+    for (int i = 0; i < sdbus__mq.n; i++) if (sdbus__mq.u[i].uid == uid) return &sdbus__mq.u[i];
+    if (!create) return NULL;
+    if (sdbus__mq.n == sdbus__mq.cap) {
+        int nc = sdbus__mq.cap ? sdbus__mq.cap * 2 : 8;
+        sdbus__uid_bytes *t = realloc(sdbus__mq.u, nc * sizeof *t);
+        if (!t) return NULL;
+        sdbus__mq.u = t; sdbus__mq.cap = nc;
+    }
+    sdbus__mq.u[sdbus__mq.n] = (sdbus__uid_bytes){ uid, 0 };
+    return &sdbus__mq.u[sdbus__mq.n++];
+}
+
+static inline size_t sdbus_mquota_uid_bytes(uid_t uid) {
+    sdbus__uid_bytes *s = sdbus__mq_slot(uid, 0);
+    return s ? s->bytes : 0;
+}
+
+/* would c retaining `add` more bytes cross a ceiling? Written so neither the sum
+   nor a total already past its cap (restored after a re-exec) can wrap. Makes the
+   uid's slot now, so the sync after the add can always charge it; no slot (OOM)
+   refuses. */
+static inline int sdbus_mquota_refuses(const sdbus_conn *c, size_t add) {
+    if (c->uid == 0) return 0;
+    sdbus__uid_bytes *s = sdbus__mq_slot(c->uid, 1);
+    if (!s) return 1;
+    size_t u = s->bytes, t = sdbus__mq.total;
+    if (u > SDBUS_MAX_MATCH_BYTES_PER_UID || add > SDBUS_MAX_MATCH_BYTES_PER_UID - u) return 1;
+    return sdbus__mq_shared(c->uid) && (t > SDBUS_MAX_MATCH_BYTES_TOTAL || add > SDBUS_MAX_MATCH_BYTES_TOTAL - t);
+}
+
+/* charge or refund the difference between what c's sets retain now and what it
+   was last charged. Called after every change to them, and from free_fields, so
+   a disconnect gives everything back. Also drops a slot left empty (one refuses()
+   made for an add that was then refused or invalid). */
+static inline void sdbus_mquota_sync(sdbus_conn *c) {
+    if (c->uid == 0) return;
+    size_t now = sdbus_conn_match_bytes(c);
+    sdbus__uid_bytes *s = sdbus__mq_slot(c->uid, now != c->match_charged);
+    if (!s) return;                             /* nothing to change, or OOM on a restore */
+    s->bytes = s->bytes - c->match_charged + now;
+    if (sdbus__mq_shared(c->uid)) sdbus__mq.total = sdbus__mq.total - c->match_charged + now;
+    c->match_charged = now;
+    if (!s->bytes) *s = sdbus__mq.u[--sdbus__mq.n];
+}
 
 /* enqueue one outbound message (its bytes are copied). fds may be NULL. Once the
    unsent backlog would exceed the cap the message is dropped and the connection is
@@ -168,6 +240,7 @@ static inline void sdbus_conn_free_fields(sdbus_conn *c) {
     if (c->matches) sdbus_match_free(c->matches);
     if (c->mon_matches) sdbus_match_free(c->mon_matches);
     c->in = c->out = NULL; c->matches = NULL; c->mon_matches = NULL;
+    sdbus_mquota_sync(c);
 }
 
 #endif

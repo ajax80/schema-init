@@ -650,11 +650,24 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
                 if (nr > SDBUS_MAX_MATCH_RULES) {
                     sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "too many match rules");
                 } else {
-                    rules = sdbus_match_new();
-                    int ar = rules ? 0 : -1;
-                    for (int i = 0; i < nr && ar == 0; i++) ar = sdbus_match_add(rules, rv[i]);
+                    /* the monitor set replaces the AddMatch set, so only growth past
+                       what c already holds is new; summed before any rule is built.
+                       An over-long rule falls through to its own error below. */
+                    size_t need = 0; int sized = 1;
+                    for (int i = 0; i < nr; i++) {
+                        size_t l = strlen(rv[i]);
+                        if (l > SDBUS_MAX_MATCH_RULE_LEN) { sized = 0; break; }
+                        need += sdbus_match_rule_cost(l);
+                    }
+                    int over = sized && need > c->match_charged &&
+                               sdbus_mquota_refuses(c, need - c->match_charged);
+                    int ar = over ? 0 : (rules = sdbus_match_new()) ? 0 : -1;
+                    for (int i = 0; !over && i < nr && ar == 0; i++) ar = sdbus_match_add(rules, rv[i]);
                     if (ar != 0) { sdbus_match_free(rules); rules = NULL; }
-                    if (ar == SDBUS_MATCH_TOO_LONG)
+                    if (over) {
+                        sdbus_mquota_sync(c);            /* drop the empty slot refuses() made */
+                        sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "match rule memory quota exceeded");
+                    } else if (ar == SDBUS_MATCH_TOO_LONG)
                         sdbus__reply_error(c, dm.msg, DBUS_ERROR_LIMITS_EXCEEDED, "match rule too long");
                     else if (ar != 0)
                         sdbus__reply_error(c, dm.msg, DBUS_ERROR_MATCH_RULE_INVALID, "invalid match rule");
@@ -687,6 +700,7 @@ static void handle_message(sdbus_conn *c, sdbus_wire_msg *w, const unsigned char
             if (uniq) { broadcast_unique_gone(uniq, c->id); free(uniq); }
             if (c->matches) { sdbus_match_free(c->matches); c->matches = NULL; }
             c->mon_matches = rules;
+            sdbus_mquota_sync(c);
             c->is_monitor = 1;
             g_nmonitors++;
         }
@@ -1402,6 +1416,8 @@ static int resume_from_fds(const char *fdnames, int n) {
                 fcntl(cs[i]->fd, F_SETFL, fcntl(cs[i]->fd, F_GETFL) | O_NONBLOCK);
                 g_conns[g_nconns++] = cs[i];
                 if (cs[i]->is_monitor) g_nmonitors++;
+                /* charged, never refused: what the old broker held stays held */
+                sdbus_mquota_sync(cs[i]);
                 ep_add(cs[i]);
             }
             g_next_id = h.next_id;

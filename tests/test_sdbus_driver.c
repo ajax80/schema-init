@@ -113,8 +113,175 @@ static int strv_has(sdbus_msg *m, const char *want) {
     return 0;
 }
 
+/* AddMatch/RemoveMatch rule on c; NULL on success, else the error name (static) */
+static const char *match_call(sdbus_conn *c, sdbus_names *names, const char *member, const char *rule) {
+    static char err[128];
+    DBusMessage *m = mkcall(member);
+    dbus_message_append_args(m, DBUS_TYPE_STRING, &rule, DBUS_TYPE_INVALID);
+    sdbus_conn *all[] = { c };
+    sdbus_msg r = do_call_in(c, names, all, 1, m);
+    const char *res = NULL;
+    if (dbus_message_get_type(r.msg) == DBUS_MESSAGE_TYPE_ERROR) {
+        snprintf(err, sizeof err, "%s", dbus_message_get_error_name(r.msg));
+        res = err;
+    }
+    sdbus_msg_free(&r); dbus_message_unref(m);
+    return res;
+}
+
+static sdbus_conn *quota_conn(uid_t uid, int id) {
+    sdbus_conn *c = calloc(1, sizeof *c);
+    c->uid = uid; c->id = id;
+    return c;
+}
+
+/* a distinct 1024-byte rule per (conn, n), so each is retained at full cost */
+static const char *big_rule(int id, int n) {
+    static char b[SDBUS_MAX_MATCH_RULE_LEN + 1];
+    int pl = snprintf(b, sizeof b, "type='signal',member='M%d_%d", id, n);
+    memset(b + pl, 'x', SDBUS_MAX_MATCH_RULE_LEN - pl - 1);
+    strcpy(b + SDBUS_MAX_MATCH_RULE_LEN - 1, "'");
+    return b;
+}
+
+/* AddMatch big rules on c until refused or full; returns rules stored */
+static int fill(sdbus_conn *c, sdbus_names *names, const char **why) {
+    int n = 0;
+    *why = NULL;
+    while (n < SDBUS_MAX_MATCH_RULES && !(*why = match_call(c, names, "AddMatch", big_rule(c->id, n)))) n++;
+    return n;
+}
+
+static void free_conn(sdbus_conn *c) { sdbus_conn_free_fields(c); free(c); }
+
+static void test_match_quota(sdbus_names *names) {
+    const size_t cost = sdbus_match_rule_cost(SDBUS_MAX_MATCH_RULE_LEN);
+    const size_t UID = SDBUS_MAX_MATCH_BYTES_PER_UID, TOT = SDBUS_MAX_MATCH_BYTES_TOTAL;
+    const char *why;
+    assert(sdbus__mq.total == 0 && sdbus__mq.n == 0);
+
+    /* one uid across many connections stops at the per-uid ceiling: extra conns
+       don't buy more, and the refusal is LimitsExceeded, not a disconnect */
+    enum { MAXC = 64 };
+    sdbus_conn *a[MAXC]; int na = 0;
+    why = NULL;
+    while (!why) {
+        assert(na < MAXC);
+        a[na] = quota_conn(1000, 100 + na);
+        fill(a[na], names, &why);
+        na++;
+    }
+    assert(!strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED));
+    size_t held = sdbus_mquota_uid_bytes(1000);
+    assert(held <= UID && held + cost > UID);
+    assert(sdbus__mq.total == held);
+    size_t sum = 0;
+    for (int i = 0; i < na; i++) { sum += sdbus_conn_match_bytes(a[i]); assert(a[i]->match_charged == sdbus_conn_match_bytes(a[i])); }
+    assert(sum == held);
+    /* a refused add left the caller's set and the accounting unchanged */
+    sdbus_conn *last = a[na - 1];
+    int before = last->matches ? last->matches->n : 0;
+    assert(match_call(last, names, "AddMatch", big_rule(last->id, 9999)));
+    assert((last->matches ? last->matches->n : 0) == before && sdbus_mquota_uid_bytes(1000) == held);
+    /* a brand-new connection of the same uid is refused too */
+    sdbus_conn *fresh = quota_conn(1000, 99);
+    why = match_call(fresh, names, "AddMatch", big_rule(99, 0));
+    assert(why && !strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED));
+    assert(sdbus_conn_match_bytes(fresh) == 0);
+    /* a short rule still fits if there's room for it, a long one doesn't */
+    size_t small = sdbus_match_rule_cost(strlen("type='signal'"));
+    assert((held + small <= UID) == (match_call(fresh, names, "AddMatch", "type='signal'") == NULL));
+    if (sdbus_conn_match_bytes(fresh)) assert(!match_call(fresh, names, "RemoveMatch", "type='signal'"));
+    assert(sdbus_mquota_uid_bytes(1000) == held);
+    /* root is exempt and not counted; another uid has its own allowance */
+    sdbus_conn *root = quota_conn(0, 98), *other = quota_conn(1001, 97);
+    assert(!match_call(root, names, "AddMatch", big_rule(98, 0)));
+    assert(!match_call(other, names, "AddMatch", big_rule(97, 0)));
+    assert(sdbus__mq.total == held + cost && sdbus_mquota_uid_bytes(0) == 0);
+
+    /* RemoveMatch gives the bytes back, and the room is usable again */
+    assert(!match_call(a[0], names, "RemoveMatch", big_rule(a[0]->id, 0)));
+    assert(sdbus_mquota_uid_bytes(1000) == held - cost);
+    assert(!match_call(fresh, names, "AddMatch", big_rule(99, 0)));
+    assert(sdbus_mquota_uid_bytes(1000) == held);
+    assert(!match_call(fresh, names, "RemoveMatch", big_rule(99, 0)));
+    /* an unknown rule's RemoveMatch changes nothing */
+    assert(match_call(fresh, names, "RemoveMatch", big_rule(99, 1)));
+    assert(sdbus_mquota_uid_bytes(1000) == held - cost);
+
+    /* duplicates are stored and charged per copy, removed one at a time */
+    size_t b0 = sdbus_mquota_uid_bytes(1001);
+    assert(!match_call(other, names, "AddMatch", "type='signal',member='Dup'"));
+    assert(!match_call(other, names, "AddMatch", "type='signal',member='Dup'"));
+    size_t dc = sdbus_match_rule_cost(strlen("type='signal',member='Dup'"));
+    assert(sdbus_mquota_uid_bytes(1001) == b0 + 2 * dc);
+    assert(!match_call(other, names, "RemoveMatch", "type='signal',member='Dup'"));
+    assert(sdbus_mquota_uid_bytes(1001) == b0 + dc);
+
+    /* a disconnect refunds everything the conn held */
+    for (int i = 0; i < na; i++) free_conn(a[i]);
+    free_conn(fresh);
+    assert(sdbus_mquota_uid_bytes(1000) == 0);
+    free_conn(other); free_conn(root);
+    assert(sdbus__mq.total == 0 && sdbus__mq.n == 0);
+
+    /* broker-wide: uids each under their own ceiling still stop at the total */
+    enum { MAXB = 256 };
+    sdbus_conn *b[MAXB]; int nb = 0;
+    /* fill uid after uid; a refusal while the total still has room is that uid's
+       own ceiling, so move on to the next uid */
+    for (uid_t uid = 2000; ; uid++) {
+        for (;;) {
+            assert(nb < MAXB);
+            b[nb] = quota_conn(uid, 1000 + nb);
+            fill(b[nb], names, &why);
+            nb++;
+            if (!why) continue;
+            assert(!strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED));
+            break;
+        }
+        if (sdbus__mq.total + cost > TOT) break;
+        assert(sdbus_mquota_uid_bytes(uid) + cost > UID);
+    }
+    assert(sdbus__mq.total <= TOT && sdbus__mq.total + cost > TOT);
+    /* a uid holding nothing is refused: the total, not its own ceiling */
+    sdbus_conn *late = quota_conn(4000, 4000);
+    why = match_call(late, names, "AddMatch", big_rule(4000, 0));
+    assert(why && !strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED) && sdbus_mquota_uid_bytes(4000) == 0);
+    /* a malformed rule is still reported as one, not as over quota */
+    why = match_call(late, names, "AddMatch", "type=signal");
+    assert(why && !strcmp(why, DBUS_ERROR_MATCH_RULE_INVALID));
+    free_conn(late);
+    /* system accounts stay out of the shared total: polkitd-style uids still add
+       while it's full, up to their own per-uid ceiling */
+    size_t tot0 = sdbus__mq.total;
+    sdbus_conn *sys = quota_conn(990, 990);
+    assert(!match_call(sys, names, "AddMatch", big_rule(990, 0)));
+    assert(sdbus_mquota_uid_bytes(990) == cost && sdbus__mq.total == tot0);
+    free_conn(sys);
+    assert(sdbus_mquota_uid_bytes(990) == 0 && sdbus__mq.total == tot0);
+
+    /* the check can't wrap, even when already past a ceiling (a restored set) */
+    sdbus_conn *probe = quota_conn(3000, 5000);
+    assert(sdbus_mquota_refuses(probe, (size_t)-1));
+    for (int i = 0; i < nb; i++) free_conn(b[i]);
+    assert(sdbus__mq.total == 0);
+    sdbus_matchset *rest = sdbus_match_new();
+    while (rest->bytes <= UID) assert(sdbus__match_append(rest, big_rule(5000, rest->n), 0) == 0);
+    probe->matches = rest;
+    sdbus_mquota_sync(probe);                    /* restore: charged, never refused */
+    assert(sdbus_mquota_uid_bytes(3000) > UID);
+    assert(sdbus_mquota_refuses(probe, 1));
+    why = match_call(probe, names, "AddMatch", "type='signal'");
+    assert(why && !strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED));
+    assert(!match_call(probe, names, "RemoveMatch", big_rule(5000, 0)));   /* shrinking still works */
+    free_conn(probe);
+    assert(sdbus__mq.total == 0 && sdbus__mq.n == 0);
+}
+
 int main(void) {
     sdbus_names *names = sdbus_names_new();
+    test_match_quota(names);
     sdbus_conn c; memset(&c, 0, sizeof c); c.id = 1;
 
     /* Hello -> unique name, said_hello set */

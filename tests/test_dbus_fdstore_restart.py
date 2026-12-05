@@ -417,6 +417,32 @@ class FdstoreRestart(unittest.TestCase):
         self.assertNotIn('org.test.A', noc)
         self.assertNotIn(a.unique, noc)
 
+    @unittest.skipIf(os.getuid() == 0, 'root is exempt from the match quota')
+    def test_restart_keeps_match_quota(self):
+        # the resumed broker charges the rules it inherited: a uid at its match
+        # quota before the restart is still at it after, and RemoveMatch frees room
+        self.start()
+        rule = lambda i: (lambda r: r + 'x' * (1023 - len(r)) + "'")(f"type='signal',member='R{i}_")
+        held, refused, i = [], None, 0
+        while refused is None:
+            c = self.client()
+            held.append(c)
+            for _ in range(512):
+                try:
+                    c.driver('AddMatch', 's', [rule(i)])
+                except RuntimeError as e:
+                    refused = str(e)
+                    break
+                i += 1
+            self.assertLess(len(held), 64)
+        self.assertIn('LimitsExceeded', refused)
+        self.restart()
+        late = self.client()
+        with self.assertRaisesRegex(RuntimeError, 'LimitsExceeded'):
+            late.driver('AddMatch', 's', [rule(i)])
+        held[0].driver('RemoveMatch', 's', [rule(0)])
+        late.driver('AddMatch', 's', [rule(i)])
+
     def test_restart_mid_send(self):
         self.start()
         a, b = self.client(), self.client()
