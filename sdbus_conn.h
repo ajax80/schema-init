@@ -14,6 +14,9 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <sys/stat.h>
 #include "sdbus_match.h"
 
 #define SDBUS_MAX_GIDS 64
@@ -63,11 +66,144 @@ typedef struct {
     int is_monitor;                             /* BecomeMonitor: receive-only copy tap */
     sdbus_matchset *mon_matches;                /* its rules; NULL = everything */
     size_t match_charged;                       /* bytes of both sets charged to sdbus__mq */
+    uid_t principal; int principal_set;         /* resource-accounting identity, pinned at connect */
 } sdbus_conn;
+
+/* Accounting principal. Subordinate uids (/etc/subuid: rootless containers) are
+   each a distinct uid to SO_PEERCRED, so one user owning a 65536-uid range would
+   get 65536 times every per-uid limit (connections, match memory, pending
+   replies). They are charged to the range's owner instead. Only accounting
+   changes: authorization, policy, credentials and the root exemption all keep
+   the authenticated uid. Pinned when the connection is made (and carried across
+   a restart), so editing the file later never moves an existing conn's charge.
+   - a uid that is a real account (getpwuid) is its own principal, even inside a
+     range: a range proves what newuidmap may grant, not who runs a process;
+   - a range owned by root, or by a name that doesn't resolve (podman's
+     "containers" entry for rootful --userns=auto), isn't folded: no
+     unprivileged user can be granted its uids, only root can use them;
+   - a uid in ranges of two different owners (root and unresolved names count
+     as owners here) goes to one shared AMBIGUOUS principal: an unclear mapping
+     never yields more allowance, and never charges one owner for another's;
+   - the file is trusted only if it's a regular file owned by root and not
+     group/other-writable; otherwise nothing folds (the pre-fold behaviour).
+   Owner names are resolved at connect, for the matching ranges only, never
+   cached: a slow NSS doesn't stall a reload, and a user re-created with a new
+   uid is charged to the new one. Only /etc/subuid is read: subid ranges served
+   by NSS (sss) are not folded. */
+/* also a legal uid: a process running as 4294967294 shares the ambiguous
+   bucket. Accepted: nothing runs as it, and it can only mean less allowance. */
+#define SDBUS_PRINCIPAL_AMBIGUOUS ((uid_t)-2)
+
+typedef struct { char *owner; uint64_t lo, hi; } sdbus__subrange;   /* [lo, hi) */
+static const char *sdbus__subuid_path = "/etc/subuid";
+static uid_t sdbus__subuid_trusted_owner = 0;   /* tests point both at a temp file */
+static struct {
+    sdbus__subrange *r; int n;
+    int have; dev_t dev; ino_t ino; off_t size; struct timespec mtim, ctim;
+} sdbus__sub;
+
+/* owner field: a numeric uid or a user name, as shadow accepts; 0 if unresolved */
+static inline int sdbus__subuid_owner(const char *name, uid_t *out) {
+    char *end;
+    if (*name >= '0' && *name <= '9') {
+        unsigned long long v = strtoull(name, &end, 10);
+        if (!*end && v < (uid_t)-1) { *out = (uid_t)v; return 1; }
+    }
+    struct passwd *pw = getpwnam(name);
+    if (pw) *out = pw->pw_uid;
+    return pw != NULL;
+}
+
+static inline void sdbus__subuid_free(sdbus__subrange *r, int n) {
+    for (int i = 0; i < n; i++) free(r[i].owner);
+    free(r);
+}
+
+/* re-read the table only when the file changed (stat is per connect, the parse
+   isn't). Lines that don't parse are skipped, as newuidmap skips them: such a
+   range was never grantable, so it can't hide extra uids. A read that fails
+   part-way (fds, memory) isn't remembered: nothing folds, and the next connect
+   tries again. */
+static inline void sdbus__subuid_load(void) {
+    struct stat st;
+    if (stat(sdbus__subuid_path, &st) != 0) {
+        sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
+        sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0;
+        return;
+    }
+    if (sdbus__sub.have && st.st_dev == sdbus__sub.dev && st.st_ino == sdbus__sub.ino &&
+        st.st_size == sdbus__sub.size &&
+        st.st_mtim.tv_sec == sdbus__sub.mtim.tv_sec && st.st_mtim.tv_nsec == sdbus__sub.mtim.tv_nsec &&
+        st.st_ctim.tv_sec == sdbus__sub.ctim.tv_sec && st.st_ctim.tv_nsec == sdbus__sub.ctim.tv_nsec)
+        return;
+    sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
+    sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0;
+    FILE *f = fopen(sdbus__subuid_path, "re");
+    if (!f) return;
+    struct stat fs;
+    int ok = fstat(fileno(f), &fs) == 0;
+    sdbus__subrange *t = NULL; int n = 0, cap = 0;
+    if (ok && S_ISREG(fs.st_mode) && fs.st_uid == sdbus__subuid_trusted_owner && !(fs.st_mode & 022)) {
+        char *line = NULL; size_t lcap = 0;
+        while (ok && getline(&line, &lcap, f) > 0) {
+            char *a = strchr(line, ':'), *b = a ? strchr(a + 1, ':') : NULL, *end;
+            if (!a || !b || a == line) continue;
+            *a = *b = 0;
+            if (b[1] < '0' || b[1] > '9' || a[1] < '0' || a[1] > '9') continue;
+            unsigned long long lo = strtoull(a + 1, &end, 10);
+            if (*end) continue;
+            unsigned long long cnt = strtoull(b + 1, &end, 10);
+            if ((*end && *end != '\n') || cnt == 0 || lo > UINT32_MAX || cnt > (1ULL << 32) - lo) continue;
+            if (n == cap) {
+                int nc = cap ? cap * 2 : 16;
+                sdbus__subrange *g = realloc(t, nc * sizeof *g);
+                if (!g) { ok = 0; break; }
+                t = g; cap = nc;
+            }
+            if (!(t[n].owner = strdup(line))) { ok = 0; break; }
+            t[n].lo = lo; t[n].hi = lo + cnt; n++;
+        }
+        if (ferror(f)) ok = 0;
+        free(line);
+    }
+    fclose(f);
+    if (!ok) { sdbus__subuid_free(t, n); return; }
+    sdbus__sub.r = t; sdbus__sub.n = n;
+    sdbus__sub.have = 1; sdbus__sub.dev = st.st_dev; sdbus__sub.ino = st.st_ino;
+    sdbus__sub.size = st.st_size; sdbus__sub.mtim = st.st_mtim; sdbus__sub.ctim = st.st_ctim;
+}
+
+static inline uid_t sdbus_subuid_principal(uid_t uid, int is_account) {
+    if (uid == 0 || uid == (uid_t)-1 || is_account) return uid;
+    sdbus__subuid_load();
+    const char *first = NULL; uid_t who = 0; int known = 0;
+    for (int i = 0; i < sdbus__sub.n; i++) {
+        const sdbus__subrange *r = &sdbus__sub.r[i];
+        if (uid < r->lo || uid >= r->hi) continue;
+        uid_t o = 0;
+        int k = sdbus__subuid_owner(r->owner, &o);
+        if (!first) { first = r->owner; who = o; known = k; continue; }
+        /* same owner: the same uid, or the same unresolved name */
+        if (k != known || (k ? o != who : strcmp(r->owner, first) != 0)) return SDBUS_PRINCIPAL_AMBIGUOUS;
+    }
+    return first && who != 0 ? who : uid;   /* unresolved leaves who 0 */
+}
+
+static inline void sdbus_conn_pin_principal(sdbus_conn *c, int is_account) {
+    c->principal = sdbus_subuid_principal(c->uid, is_account);
+    c->principal_set = 1;
+}
+
+/* unpinned (a conn built without creds capture): the uid itself */
+static inline uid_t sdbus_conn_principal(const sdbus_conn *c) {
+    return c->principal_set ? c->principal : c->uid;
+}
 
 /* Aggregate match-rule memory. The per-conn ceilings (512 rules, 1024 B each) still
    let one uid retain ~320 MB through 256 conns (rule text ~128 MB), and nothing
-   bounded all uids together. Charged at sdbus_match_rule_cost per stored rule, both
+   bounded uids together. Per-uid means per accounting principal (above). The
+   total is a shared ceiling for unprivileged uids only, not a broker-wide bound:
+   root and system accounts sit outside it. Charged at sdbus_match_rule_cost per stored rule, both
    sets, duplicates included. Root is exempt from both ceilings and not counted.
    System accounts (uid < SDBUS_SYS_UID_END: polkitd, colord, avahi...) have the
    per-uid ceiling but stay out of the shared total, so login and subordinate uids
@@ -114,7 +250,7 @@ static inline size_t sdbus_mquota_uid_bytes(uid_t uid) {
    refuses. */
 static inline int sdbus_mquota_refuses(const sdbus_conn *c, size_t add) {
     if (c->uid == 0) return 0;
-    sdbus__uid_bytes *s = sdbus__mq_slot(c->uid, 1);
+    sdbus__uid_bytes *s = sdbus__mq_slot(sdbus_conn_principal(c), 1);
     if (!s) return 1;
     size_t u = s->bytes, t = sdbus__mq.total;
     if (u > SDBUS_MAX_MATCH_BYTES_PER_UID || add > SDBUS_MAX_MATCH_BYTES_PER_UID - u) return 1;
@@ -128,7 +264,7 @@ static inline int sdbus_mquota_refuses(const sdbus_conn *c, size_t add) {
 static inline void sdbus_mquota_sync(sdbus_conn *c) {
     if (c->uid == 0) return;
     size_t now = sdbus_conn_match_bytes(c);
-    sdbus__uid_bytes *s = sdbus__mq_slot(c->uid, now != c->match_charged);
+    sdbus__uid_bytes *s = sdbus__mq_slot(sdbus_conn_principal(c), now != c->match_charged);
     if (!s) return;                             /* nothing to change, or OOM on a restore */
     s->bytes = s->bytes - c->match_charged + now;
     if (sdbus__mq_shared(c->uid)) sdbus__mq.total = sdbus__mq.total - c->match_charged + now;
@@ -173,6 +309,7 @@ static inline void sdbus_conn_capture_creds(sdbus_conn *c) {
     struct ucred cred;
     socklen_t len = sizeof cred;
     c->uid = (uid_t)-1; c->gid = (gid_t)-1; c->pid = 0; c->n_gids = 0;
+    c->principal = (uid_t)-1; c->principal_set = 1;
     if (getsockopt(c->fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return;
     c->uid = cred.uid; c->gid = cred.gid; c->pid = cred.pid;
 
@@ -197,6 +334,7 @@ static inline void sdbus_conn_capture_creds(sdbus_conn *c) {
         }
         free(heap);
     }
+    sdbus_conn_pin_principal(c, pw != NULL);
     if (c->n_gids == 0) {
         c->gids[0] = (int)cred.gid;    /* fall back to the primary gid */
         c->n_gids = 1;

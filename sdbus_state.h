@@ -20,6 +20,7 @@
 
 #define SDBUS_STATE_MAGIC 0x53444253u
 #define SDBUS_STATE_VERSION 1u
+#define SDBUS_STATE_PRINCIPAL_TAG 0x5052494eu   /* "PRIN" */
 #define SDBUS_STATE_MAX_BYTES (64u * 1024 * 1024)
 
 typedef struct { unsigned next_id; unsigned next_unique; uint32_t driver_serial; } sdbus_state_hdr;
@@ -100,6 +101,13 @@ static inline int sdbus_state_write(int memfd, const sdbus_state_hdr *h, sdbus_c
         sdbus__sw_u32(&w, r->serial);
         sdbus__sw_u32(&w, left > 0 ? (uint32_t)left : 0);
     }
+
+    /* trailer: each conn's pinned accounting principal, same order as above. A
+       trailer, not a version bump, so either side of an upgrade or downgrade can
+       still hand over: an older reader stops before it, and an older snapshot
+       without it gets principals resolved afresh by the reader. */
+    sdbus__sw_u32(&w, SDBUS_STATE_PRINCIPAL_TAG);
+    for (int i = 0; i < nconns; i++) sdbus__sw_u32(&w, (uint32_t)sdbus_conn_principal(conns[i]));
 
     int rc = -1;
     if (!w.err && lseek(memfd, 0, SEEK_SET) == 0 && ftruncate(memfd, 0) == 0) {
@@ -285,6 +293,23 @@ static inline int sdbus_state_read(int memfd, sdbus_state_hdr *h, sdbus_conn **c
         rents[nrents++] = e;
     }
 
+    {
+        /* nothing left = an older snapshot; anything else must be a whole trailer */
+        int tagged = r.off < r.len;
+        if (tagged && sdbus__sr_u32(&r) != SDBUS_STATE_PRINCIPAL_TAG) goto out;
+        for (uint32_t k = 0; k < nc; k++) {
+            if (tagged) { conns[k]->principal = (uid_t)sdbus__sr_u32(&r); conns[k]->principal_set = 1; }
+            else sdbus_conn_pin_principal(conns[k], getpwuid(conns[k]->uid) != NULL);
+        }
+        if (r.bad || r.off != r.len) goto out;
+        /* recorded before the principals were known; re-key to them */
+        for (uint32_t i = 0; i < nrents; i++)
+            for (uint32_t k = 0; k < nc; k++)
+                if (conns[k]->id == rents[i].caller) {
+                    rents[i].uid = conns[k]->uid == 0 ? 0L : (long)sdbus_conn_principal(conns[k]);
+                    break;
+                }
+    }
     if (used_pfds != npfds) goto out;
     sn->next_unique = h->next_unique;
     {

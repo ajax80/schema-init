@@ -277,6 +277,47 @@ static void test_match_quota(sdbus_names *names) {
     assert(!match_call(probe, names, "RemoveMatch", big_rule(5000, 0)));   /* shrinking still works */
     free_conn(probe);
     assert(sdbus__mq.total == 0 && sdbus__mq.n == 0);
+
+    /* subordinate uids charged to their owner share the owner's one allowance:
+       a container's many uids buy no more than the user's own conns did */
+    enum { MAXS = 64 };
+    sdbus_conn *s[MAXS]; int ns = 0;
+    why = NULL;
+    while (!why) {
+        assert(ns < MAXS);
+        s[ns] = quota_conn(100000 + ns, 6000 + ns);
+        s[ns]->principal = 1000; s[ns]->principal_set = 1;
+        fill(s[ns], names, &why);
+        ns++;
+    }
+    assert(!strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED));
+    held = sdbus_mquota_uid_bytes(1000);
+    assert(held <= UID && held + cost > UID && sdbus__mq.total == held);
+    assert(sdbus_mquota_uid_bytes(100000) == 0);
+    sdbus_conn *owner = quota_conn(1000, 6999);
+    why = match_call(owner, names, "AddMatch", big_rule(6999, 0));
+    assert(why && !strcmp(why, DBUS_ERROR_LIMITS_EXCEEDED));
+    /* a subordinate uid of a system-account owner is still in the shared total:
+       membership follows the authenticated uid, not the principal */
+    sdbus_conn *sysub = quota_conn(300000, 7000);
+    sysub->principal = 990; sysub->principal_set = 1;
+    assert(!match_call(sysub, names, "AddMatch", big_rule(7000, 0)));
+    assert(sdbus_mquota_uid_bytes(990) == cost && sdbus__mq.total == held + cost);
+    /* ambiguous uids all share one principal */
+    sdbus_conn *amb1 = quota_conn(400000, 7001), *amb2 = quota_conn(400001, 7002);
+    amb1->principal = amb2->principal = SDBUS_PRINCIPAL_AMBIGUOUS;
+    amb1->principal_set = amb2->principal_set = 1;
+    assert(!match_call(amb1, names, "AddMatch", big_rule(7001, 0)));
+    assert(!match_call(amb2, names, "AddMatch", big_rule(7002, 0)));
+    assert(sdbus_mquota_uid_bytes(SDBUS_PRINCIPAL_AMBIGUOUS) == 2 * cost);
+    /* root stays exempt by its authenticated uid, whatever it's pinned to */
+    sdbus_conn *r2 = quota_conn(0, 7003);
+    r2->principal = 1000; r2->principal_set = 1;
+    assert(!match_call(r2, names, "AddMatch", big_rule(7003, 0)));
+    assert(sdbus_mquota_uid_bytes(1000) == held);
+    for (int i = 0; i < ns; i++) free_conn(s[i]);
+    free_conn(owner); free_conn(sysub); free_conn(amb1); free_conn(amb2); free_conn(r2);
+    assert(sdbus__mq.total == 0 && sdbus__mq.n == 0);
 }
 
 int main(void) {
@@ -577,7 +618,9 @@ int main(void) {
            user, for sizing the per-uid and broker-wide caps from real workloads */
         sdbus_conn d, f; memset(&d, 0, sizeof d); memset(&f, 0, sizeof f);
         d.id = 2; d.uid = 4001; d.unique = ":1.2"; d.matches = sdbus_match_new();
-        f.id = 3; f.uid = 4001; f.unique = ":1.3"; f.matches = sdbus_match_new();
+        /* f is a subordinate uid of 4001: Users groups by accounting principal */
+        f.id = 3; f.uid = 204001; f.principal = 4001; f.principal_set = 1;
+        f.unique = ":1.3"; f.matches = sdbus_match_new();
         f.mon_matches = sdbus_match_new();
         const char *ra = "type='signal',member='A'", *rb = "type='signal',interface='x.Y'";
         size_t ca = sdbus_match_rule_cost(strlen(ra)), cb = sdbus_match_rule_cost(strlen(rb));
@@ -608,6 +651,7 @@ int main(void) {
         dbus_message_append_args(gcs, DBUS_TYPE_STRING, &fn, DBUS_TYPE_INVALID);
         r = do_call_in(&c, names, all3, 4, gcs);
         assert(dict_u32(&r, "MatchRules") == 2 && dict_u32(&r, "MatchBytes") == (long)(ca + cb));
+        assert(dict_u32(&r, "UnixUserID") == 204001);      /* the conn's own uid */
         sdbus_msg_free(&r); dbus_message_unref(gcs);
 
         dbus_uint32_t row[4];
@@ -620,6 +664,7 @@ int main(void) {
         assert(dict_u32(&r, "MatchBytes") == (long)(c.matches->bytes + 2 * ca + cb));
         assert(users_row(&r, 4001, row));
         assert(row[0] == 2 && row[1] == 3 && row[2] == 2 * ca + cb && row[3] == (ca + cb) + (ca + cb));
+        assert(!users_row(&r, 204001, row));
         assert(users_row(&r, getuid(), row) && row[0] == 1 && row[2] == c.matches->bytes);
         sdbus_msg_free(&r); dbus_message_unref(gs);
 

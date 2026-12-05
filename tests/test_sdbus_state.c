@@ -118,6 +118,38 @@ int main(void) {
     free_conns(rc, nrc);
     sdbus_names_free(nm2); sdbus_replies_free(rp2);
 
+    /* principals: carried in the trailer, pinned as they were (a later subuid
+       edit can't move them), and the restored pending replies are re-keyed to
+       them. A snapshot without the trailer (older broker) resolves afresh. */
+    {
+        sdbus__subuid_path = "/nonexistent/sdbus-subuid";
+        sdbus_names *n3 = sdbus_names_new();
+        sdbus_replies *r3 = sdbus_replies_new();
+        sdbus_conn *c3[2] = { mk(1, 5), mk(2, 6) };
+        c3[0]->uid = 100000; c3[0]->principal = 1000; c3[0]->principal_set = 1;
+        c3[1]->uid = 1001;
+        assert(sdbus_replies_record(r3, 2, 7, 1, 1000) == 0);
+        assert(snapshot(mfd, c3, 2, n3, r3, 5, 5) == 0);
+        sdbus_state_hdr h3 = {0};
+        sdbus_names *n4 = sdbus_names_new(); sdbus_replies *r4 = sdbus_replies_new();
+        sdbus_conn *o[2]; int no = 0; int f2[2] = {30, 31};
+        assert(sdbus_state_read(mfd, &h3, o, 2, &no, f2, 2, NULL, 0, n4, r4) == 0);
+        assert(no == 2 && o[0]->principal_set && sdbus_conn_principal(o[0]) == 1000);
+        assert(o[1]->principal_set && sdbus_conn_principal(o[1]) == 1001);
+        assert(r4->n == 1 && r4->ents[0].uid == 1000);
+        free_conns(o, no);
+        sdbus_names_free(n4); sdbus_replies_free(r4);
+
+        struct stat st; assert(fstat(mfd, &st) == 0);
+        assert(ftruncate(mfd, st.st_size - 4 * 3) == 0);     /* drop the trailer */
+        n4 = sdbus_names_new(); r4 = sdbus_replies_new(); no = 0;
+        assert(sdbus_state_read(mfd, &h3, o, 2, &no, f2, 2, NULL, 0, n4, r4) == 0);
+        assert(no == 2 && o[0]->principal_set && sdbus_conn_principal(o[0]) == 100000);
+        assert(r4->n == 1 && r4->ents[0].uid == 100000);
+        free_conns(o, no); free_conns(c3, 2);
+        sdbus_names_free(n3); sdbus_replies_free(r3); sdbus_names_free(n4); sdbus_replies_free(r4);
+    }
+
     {
         sdbus_names *n3 = sdbus_names_new();
         sdbus_replies *r3 = sdbus_replies_new();
@@ -190,7 +222,9 @@ int main(void) {
         n3->next_unique = 17;
         assert(snapshot(mfd, c3, 3, n3, r3, 4, 17) == 0);
         off_t sz = lseek(mfd, 0, SEEK_END);
+        const off_t trailer = 4 * (1 + 3);
         for (off_t cut = sz - 1; cut > sz - 40; cut--) {
+            if (cut == sz - trailer) continue;   /* exactly an older, trailer-less snapshot: valid */
             assert(ftruncate(mfd, cut) == 0);
             sdbus_state_hdr h3 = {0};
             sdbus_names *n4 = sdbus_names_new();

@@ -261,20 +261,41 @@ never boot, so their `init=` is untrusted.
   (raw and parsed copies plus allocation overhead) and reported by
   `org.freedesktop.DBus.Debug.Stats` (`GetStats`, `GetConnectionStats`; root or
   the bus owner only). That retained size is capped in aggregate: 16 MiB per
-  uid across all its connections, and 64 MiB for login and subordinate uids
-  together. Root is exempt and uncounted; system accounts (uid < 1000) keep the
-  per-uid cap but stay out of the shared total, so other uids filling it cannot
-  starve polkitd, colord or avahi. AddMatch or BecomeMonitor past a cap is
+  uid across all its connections, and a 64 MiB ceiling shared by unprivileged
+  (login and subordinate) uids. The 64 MiB is not a broker-wide bound: root is
+  exempt and uncounted, and system accounts (uid < 1000) keep the per-uid cap
+  but stay out of the shared total, so other uids filling it cannot starve
+  polkitd, colord or avahi. AddMatch or BecomeMonitor past a cap is
   answered `LimitsExceeded` before the rules are stored (BecomeMonitor sums its
   rules' cost before building any), and the connection stays up;
   RemoveMatch and disconnect give the bytes back, and rules inherited across a
   re-exec are charged, never dropped. Sized from Debug.Stats on a KDE desktop
   (largest per-uid peak 1.25 MB over 3 days); before it one uid could pin
-  ~320 MB of retained rules (256 conns × 512 rules × 1 KB). Known gap: uids
-  from one user's `/etc/subuid` range count as separate uids, here as for the
-  per-uid connection cap, so a user can fill the shared total (other login users'
-  AddMatch is then refused) or the broker's fds; folding subuid ranges into their
-  owner is a follow-up. Within one uid the quota is shared by its connections, so
+  ~320 MB of retained rules (256 conns × 512 rules × 1 KB).
+- **Subordinate uids:** every per-uid limit (connections, match memory, pending
+  replies) is per *accounting principal*. A uid in one owner's `/etc/subuid`
+  range (a rootless container) is charged to that owner, so a 65536-uid range
+  buys one user's allowance, not 65536. Only accounting moves: authorization,
+  policy, `GetConnectionCredentials` and the root exemption keep the
+  authenticated uid, and membership of the shared total follows it too. The
+  principal is pinned when the connection is made and carried across a re-exec,
+  so editing the file later never moves an existing connection's charge. A uid
+  that is a real account stays its own principal even inside a range (a range
+  says what newuidmap may grant, not who runs a process). Ranges owned by root,
+  or by a name that doesn't resolve (podman's `containers` entry for rootful
+  `--userns=auto`), aren't folded: no unprivileged user can be granted those
+  uids. A uid in ranges of two different owners (root and unresolved names
+  count as owners) goes to one shared "ambiguous" principal, so an unclear
+  mapping only ever yields less allowance and never charges one owner for
+  another's containers. Owner names are resolved at connect for the matching
+  ranges only, never cached, so a user re-created with a new uid is charged to
+  the new one; a read of the file that fails part-way isn't remembered. The
+  file is trusted only as a regular file owned by root and not group/other-
+  writable; otherwise nothing folds. `Debug.Stats` `GetStats` reports `Users`
+  by principal, so a refused subordinate uid's usage shows under its owner.
+  Known gap: only
+  `/etc/subuid` is read, so subid ranges served by NSS (sssd) still count
+  separately. Within one principal the quota is shared by its connections, so
   one leaking process can starve its siblings of the same uid; that uid already
   controls them, so it is not a boundary. Pending replies are capped at 512 per connection and
   8192 per uid; a call over the cap is answered `LimitsExceeded` and not
@@ -399,7 +420,8 @@ Every boundary fix needs a test that fails without the fix.
 | #477 import sandbox loss, secret modes | import | `tests/test_import_units.py` |
 | #479 control socket stuck reader, line deadline | control socket | `tests/test_ctl_socket.py` |
 | read-only verbs for group `schema` (7ceeaad) | control socket | `tests/test_ctl_gate.c` (the verb allowlist, anchored); `tests/qemu-ci/pid1-boot.sh`: the socket is 0660 root:schema, a uid-1000 member of `schema` runs `status` and is refused `stop` |
-| broker per-uid connection cap | D-Bus | `tests/test_dbus_conn_cap.py`: the live broker keeps 256 connections from one uid, closes the 257th, frees a slot on close |
+| broker per-uid connection cap | D-Bus | `tests/test_dbus_conn_cap.py`: the live broker keeps 256 connections from one uid, closes the 257th, frees a slot on close; as root (a CI step), the same for an ordinary uid, then 256 distinct subordinate uids of one owner are kept, the next one and the owner itself are closed, an unmapped uid is kept |
+| subordinate uids charged to their owner (accounting principal) | schema-dbus | `tests/test_sdbus_conn.c` `test_subuid_principal` (ranges, boundaries, multiple ranges, overlap → ambiguous incl. root or unresolved names, unresolved owner and root's range not folded, a name and its own number, real account, malformed lines, untrusted or missing file, a failed read not remembered, pinned across a file edit), `Debug.Stats` Users by principal, `tests/test_sdbus_driver.c` `test_match_quota` (subuids share the owner's match allowance, owner refused too, shared-total membership by authenticated uid, ambiguous shared, root exempt), `tests/test_sdbus_route.c` (pending-reply cap by principal, root exempt), `tests/test_sdbus_state.c` (principals carried across a restart, replies re-keyed, trailer-less snapshot resolved afresh, truncated trailer rejected); each check fails with its fix reverted |
 | #572 logind extra-name bus policy | logind / D-Bus | `tests/test_logind_authz.py` |
 | #583 lingering-user authz opt-in | logind | `tests/test_logind_authz.py` (`linger_case`) |
 | #590 verify sandbox | verify | `sudo make verify-sandbox-live` (18 hostile probes and an unbuildable-sandbox case), CI job `verify-sandbox` |

@@ -170,6 +170,31 @@ int main(void) {
     assert(n == 1 && tg[0] == 2 && !synth);
     dbus_message_unref(call4);
 
+    /* 8. the per-uid pending-reply cap is per accounting principal: a subordinate
+       uid charged to 1000 is refused once 1000's budget is spent across other
+       conns; an unrelated uid isn't, and root stays exempt */
+    {
+        sdbus_replies *rt = sdbus_replies_new();
+        for (uint32_t i = 0; i < SDBUS_MAX_REPLIES_PER_UID; i++)
+            assert(sdbus_replies_record(rt, 2, i, 100 + (int)(i / SDBUS_MAX_REPLIES_PER_CONN), 1000) == 0);
+        sdbus_conn sub = c1; sub.id = 50; sub.uid = 100000; sub.principal = 1000; sub.principal_set = 1;
+        sdbus_conn lone = c1; lone.id = 51; lone.uid = 100001;
+        sdbus_conn root = c1; root.id = 52; root.uid = 0;
+        DBusMessage *c8 = dbus_message_new_method_call("org.svc", "/p", "org.if", "M");
+        sdbus_wire_msg m8 = wtake(c8, 14);
+        n = sdbus_route_targets(&m8, &sub, names, all, 3, allow, rt, &synth, &denied, tg, 8);
+        assert(n == 0 && synth == SDBUS_ROUTE_LIMITED);
+        sdbus_wire_msg m9 = wtake(c8, 15);
+        n = sdbus_route_targets(&m9, &lone, names, all, 3, allow, rt, &synth, &denied, tg, 8);
+        assert(n == 1 && !synth && rt->ents[rt->n - 1].uid == 100001);
+        sdbus_wire_msg m10 = wtake(c8, 16);
+        root.principal = 1000; root.principal_set = 1;     /* even mis-pinned, root is exempt */
+        n = sdbus_route_targets(&m10, &root, names, all, 3, allow, rt, &synth, &denied, tg, 8);
+        assert(n == 1 && !synth && rt->ents[rt->n - 1].uid == 0);
+        dbus_message_unref(c8);
+        sdbus_replies_free(rt);
+    }
+
     dbus_message_unref(call); dbus_message_unref(ret); dbus_message_unref(call2);
     dbus_message_unref(sig); dbus_message_unref(dsig); dbus_message_unref(call3);
     sdbus_policy_free(allow); sdbus_policy_free(narrow);
