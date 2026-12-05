@@ -2,7 +2,7 @@
 # Regression test for the broker's per-uid connection cap (SDBUS_MAX_CONN_PER_UID):
 # one local user connecting in a loop must not exhaust the root broker's fds. The
 # live broker, raw sockets: the cap is enforced at accept, before any auth.
-# As root it checks the cap instead across subordinate uids (/etc/subuid ranges):
+# As root (CI runs it so) it also checks the cap across subordinate uids (/etc/subuid ranges):
 # they are charged to the range's owner, so a container's many uids get one
 # user's allowance, not one each.
 import os, re, resource, shutil, socket, subprocess, sys, tempfile, time
@@ -77,6 +77,7 @@ def connect_as(bus, uid):
     a, b = socket.socketpair()
     pid = os.fork()
     if pid == 0:
+        code = 1
         try:
             a.close()
             os.setgroups([])
@@ -85,17 +86,21 @@ def connect_as(bus, uid):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.connect(bus)
             socket.send_fds(b, [b"x"], [s.fileno()])
+            code = 0
+        except Exception as e:
+            print("  connect as uid %d failed: %s" % (uid, e), file=sys.stderr)
         finally:
-            os._exit(0)
+            os._exit(code)
     b.close()
     _, fds, _, _ = socket.recv_fds(a, 1, 1)
     a.close()
-    os.waitpid(pid, 0)
+    _, status = os.waitpid(pid, 0)
+    if not fds or status != 0:
+        raise SystemExit("test_dbus_conn_cap: FAILED (could not connect as uid %d)" % uid)
     return socket.socket(fileno=fds[0])
 
 
 def subuid_case():
-    raise_nofile(CAP + 64)
     d = tempfile.mkdtemp(prefix="sdbus-cap-sub-")
     os.chmod(d, 0o755)
     OWNER, BASE = 60000, 200000          # numeric owner: no account needed
@@ -125,43 +130,49 @@ def subuid_case():
         stop_broker(proc, log, d)
 
 
+def plain_case(as_root):
+    d = tempfile.mkdtemp(prefix="sdbus-cap-")
+    os.chmod(d, 0o755)
+    bus, proc, log = start_broker(d)
+    if as_root:
+        os.chmod(bus, 0o666)
+
+    def connect():
+        if as_root:                      # root is exempt: connect as one ordinary uid
+            return connect_as(bus, 65000)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(bus)
+        return s
+
+    try:
+        held = [connect() for _ in range(CAP)]
+        check("the first %d connections from one uid are kept" % CAP,
+              not dropped(held[0], 0.3) and not dropped(held[-1], 0.3))
+        extra = connect()
+        check("connection %d from the same uid is closed" % (CAP + 1), dropped(extra))
+        extra.close()
+        held.pop().close()
+        # the broker may take the new connection before the closed one's EOF: retry
+        for _ in range(20):
+            again = connect()
+            if not dropped(again, 0.5):
+                break
+            again.close()
+        else:
+            again = None
+        check("closing one frees a slot", again is not None)
+        check("the broker is still running", proc.poll() is None)
+        for s in held + ([again] if again else []):
+            s.close()
+    finally:
+        stop_broker(proc, log, d)
+
+
+raise_nofile(CAP + 64)
+plain_case(os.geteuid() == 0)
 if os.geteuid() == 0:
     subuid_case()
-    print("test_dbus_conn_cap: %s" % ("ok" if all(results) else "FAILED"))
-    sys.exit(0 if all(results) else 1)
-raise_nofile(CAP + 64)
-d = tempfile.mkdtemp(prefix="sdbus-cap-")
-bus, proc, log = start_broker(d)
-
-
-def connect():
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(bus)
-    return s
-
-
-try:
-    held = [connect() for _ in range(CAP)]
-    check("the first %d connections from one uid are kept" % CAP,
-          not dropped(held[0], 0.3) and not dropped(held[-1], 0.3))
-    extra = connect()
-    check("connection %d from the same uid is closed" % (CAP + 1), dropped(extra))
-    extra.close()
-    held.pop().close()
-    # the broker may take the new connection before the closed one's EOF: retry
-    for _ in range(20):
-        again = connect()
-        if not dropped(again, 0.5):
-            break
-        again.close()
-    else:
-        again = None
-    check("closing one frees a slot", again is not None)
-    check("the broker is still running", proc.poll() is None)
-    for s in held + ([again] if again else []):
-        s.close()
-finally:
-    stop_broker(proc, log, d)
-
+else:
+    print("  (subordinate-uid case needs root: skipped)")
 print("test_dbus_conn_cap: %s" % ("ok" if all(results) else "FAILED"))
 sys.exit(0 if all(results) else 1)

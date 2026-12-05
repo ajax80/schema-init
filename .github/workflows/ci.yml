@@ -31,6 +31,9 @@ jobs:
         run: su ci -c 'make test'
       - name: python suite
         run: su ci -c "XDG_RUNTIME_DIR=/run/user/$(id -u ci) sh .github/ci-python-suite.sh"
+      # the subordinate-uid connection cap needs root to connect as many uids
+      - name: broker connection cap as root
+        run: python3 tests/test_dbus_conn_cap.py
 
   # verify's init= sandbox needs real user + mount namespaces: on the runner, as root,
   # not in the unprivileged container above

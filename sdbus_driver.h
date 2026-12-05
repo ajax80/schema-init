@@ -206,13 +206,15 @@ static inline sdbus__mstat sdbus__conn_mstat(const sdbus_conn *o) {
 }
 
 static inline int sdbus__by_uid(const void *a, const void *b) {
-    uid_t x = (*(sdbus_conn *const *)a)->uid, y = (*(sdbus_conn *const *)b)->uid;
+    uid_t x = sdbus_conn_principal(*(sdbus_conn *const *)a), y = sdbus_conn_principal(*(sdbus_conn *const *)b);
     return (x > y) - (x < y);
 }
 
 /* org.freedesktop.DBus.Debug.Stats: rule counts and retained bytes, per conn
    (GetConnectionStats) and per bus with a per-uid breakdown (GetStats: Users is
-   uid -> connections, rules, bytes, sum of the conns' peak bytes; pre-auth conns
+   uid -> connections, rules, bytes, sum of the conns' peak bytes, where uid is
+   the accounting principal the quotas are kept by, so a subordinate uid's usage
+   shows under its owner; pre-auth conns
    are only counted, as IncompleteConnections). Root or the bus owner only: it
    inventories every client. Peaks cover the time since the broker last started
    or re-exec'd, and a conn's AddMatch peak is dropped when it becomes a monitor. */
@@ -269,11 +271,11 @@ static inline int sdbus__driver_stats(sdbus_conn *c, DBusMessage *m, const char 
         dbus_message_iter_open_container(&var, DBUS_TYPE_ARRAY, "{u(uuuu)}", &users);
         for (int i = 0, j; i < na; i = j) {
             size_t row[4] = {0};
-            for (j = i; j < na && v[j]->uid == v[i]->uid; j++) {
+            for (j = i; j < na && sdbus_conn_principal(v[j]) == sdbus_conn_principal(v[i]); j++) {
                 sdbus__mstat s = sdbus__conn_mstat(v[j]);
                 row[0]++; row[1] += s.rules; row[2] += s.bytes; row[3] += s.peak_bytes;
             }
-            dbus_uint32_t u = (dbus_uint32_t)v[i]->uid;
+            dbus_uint32_t u = (dbus_uint32_t)sdbus_conn_principal(v[i]);
             dbus_message_iter_open_container(&users, DBUS_TYPE_DICT_ENTRY, NULL, &ue);
             dbus_message_iter_append_basic(&ue, DBUS_TYPE_UINT32, &u);
             dbus_message_iter_open_container(&ue, DBUS_TYPE_STRUCT, NULL, &st);

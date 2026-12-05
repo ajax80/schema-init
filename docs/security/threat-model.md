@@ -281,11 +281,19 @@ never boot, so their `init=` is untrusted.
   principal is pinned when the connection is made and carried across a re-exec,
   so editing the file later never moves an existing connection's charge. A uid
   that is a real account stays its own principal even inside a range (a range
-  says what newuidmap may grant, not who runs a process); a uid in ranges of two
-  owners, or of an owner name that doesn't resolve, goes to one shared
-  "ambiguous" principal, so an unclear mapping only ever yields less allowance.
-  Root's ranges are not folded. The file is trusted only as a regular file owned
-  by root and not group/other-writable; otherwise nothing folds. Known gap: only
+  says what newuidmap may grant, not who runs a process). Ranges owned by root,
+  or by a name that doesn't resolve (podman's `containers` entry for rootful
+  `--userns=auto`), aren't folded: no unprivileged user can be granted those
+  uids. A uid in ranges of two different owners (root and unresolved names
+  count as owners) goes to one shared "ambiguous" principal, so an unclear
+  mapping only ever yields less allowance and never charges one owner for
+  another's containers. Owner names are resolved at connect for the matching
+  ranges only, never cached, so a user re-created with a new uid is charged to
+  the new one; a read of the file that fails part-way isn't remembered. The
+  file is trusted only as a regular file owned by root and not group/other-
+  writable; otherwise nothing folds. `Debug.Stats` `GetStats` reports `Users`
+  by principal, so a refused subordinate uid's usage shows under its owner.
+  Known gap: only
   `/etc/subuid` is read, so subid ranges served by NSS (sssd) still count
   separately. Within one principal the quota is shared by its connections, so
   one leaking process can starve its siblings of the same uid; that uid already
@@ -412,8 +420,8 @@ Every boundary fix needs a test that fails without the fix.
 | #477 import sandbox loss, secret modes | import | `tests/test_import_units.py` |
 | #479 control socket stuck reader, line deadline | control socket | `tests/test_ctl_socket.py` |
 | read-only verbs for group `schema` (7ceeaad) | control socket | `tests/test_ctl_gate.c` (the verb allowlist, anchored); `tests/qemu-ci/pid1-boot.sh`: the socket is 0660 root:schema, a uid-1000 member of `schema` runs `status` and is refused `stop` |
-| broker per-uid connection cap | D-Bus | `tests/test_dbus_conn_cap.py`: the live broker keeps 256 connections from one uid, closes the 257th, frees a slot on close; as root, 256 distinct subordinate uids of one owner are kept, the next one and the owner itself are closed, an unmapped uid is kept |
-| subordinate uids charged to their owner (accounting principal) | schema-dbus | `tests/test_sdbus_conn.c` `test_subuid_principal` (ranges, boundaries, multiple ranges, overlap → ambiguous, unresolved owner, root's range, real account, malformed lines, untrusted or missing file, pinned across a file edit), `tests/test_sdbus_driver.c` `test_match_quota` (subuids share the owner's match allowance, owner refused too, shared-total membership by authenticated uid, ambiguous shared, root exempt), `tests/test_sdbus_route.c` (pending-reply cap by principal, root exempt), `tests/test_sdbus_state.c` (principals carried across a restart, replies re-keyed, trailer-less snapshot resolved afresh, truncated trailer rejected); each check fails with its fix reverted |
+| broker per-uid connection cap | D-Bus | `tests/test_dbus_conn_cap.py`: the live broker keeps 256 connections from one uid, closes the 257th, frees a slot on close; as root (a CI step), the same for an ordinary uid, then 256 distinct subordinate uids of one owner are kept, the next one and the owner itself are closed, an unmapped uid is kept |
+| subordinate uids charged to their owner (accounting principal) | schema-dbus | `tests/test_sdbus_conn.c` `test_subuid_principal` (ranges, boundaries, multiple ranges, overlap → ambiguous incl. root or unresolved names, unresolved owner and root's range not folded, a name and its own number, real account, malformed lines, untrusted or missing file, a failed read not remembered, pinned across a file edit), `Debug.Stats` Users by principal, `tests/test_sdbus_driver.c` `test_match_quota` (subuids share the owner's match allowance, owner refused too, shared-total membership by authenticated uid, ambiguous shared, root exempt), `tests/test_sdbus_route.c` (pending-reply cap by principal, root exempt), `tests/test_sdbus_state.c` (principals carried across a restart, replies re-keyed, trailer-less snapshot resolved afresh, truncated trailer rejected); each check fails with its fix reverted |
 | #572 logind extra-name bus policy | logind / D-Bus | `tests/test_logind_authz.py` |
 | #583 lingering-user authz opt-in | logind | `tests/test_logind_authz.py` (`linger_case`) |
 | #590 verify sandbox | verify | `sudo make verify-sandbox-live` (18 hostile probes and an unbuildable-sandbox case), CI job `verify-sandbox` |

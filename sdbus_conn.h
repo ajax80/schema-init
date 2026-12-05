@@ -78,89 +78,115 @@ typedef struct {
    a restart), so editing the file later never moves an existing conn's charge.
    - a uid that is a real account (getpwuid) is its own principal, even inside a
      range: a range proves what newuidmap may grant, not who runs a process;
-   - a uid in ranges of two different owners, or of an owner name that doesn't
-     resolve, goes to one shared AMBIGUOUS principal: an unclear mapping never
-     yields more allowance, only less;
-   - root's ranges aren't folded (root can already exhaust the broker, and
-     folding into uid 0 would collide with root's exemption);
+   - a range owned by root, or by a name that doesn't resolve (podman's
+     "containers" entry for rootful --userns=auto), isn't folded: no
+     unprivileged user can be granted its uids, only root can use them;
+   - a uid in ranges of two different owners (root and unresolved names count
+     as owners here) goes to one shared AMBIGUOUS principal: an unclear mapping
+     never yields more allowance, and never charges one owner for another's;
    - the file is trusted only if it's a regular file owned by root and not
      group/other-writable; otherwise nothing folds (the pre-fold behaviour).
-   Only /etc/subuid is read: subid ranges served by NSS (sss) are not folded. */
+   Owner names are resolved at connect, for the matching ranges only, never
+   cached: a slow NSS doesn't stall a reload, and a user re-created with a new
+   uid is charged to the new one. Only /etc/subuid is read: subid ranges served
+   by NSS (sss) are not folded. */
+/* also a legal uid: a process running as 4294967294 shares the ambiguous
+   bucket. Accepted: nothing runs as it, and it can only mean less allowance. */
 #define SDBUS_PRINCIPAL_AMBIGUOUS ((uid_t)-2)
 
-typedef struct { uid_t owner; uint64_t lo, hi; } sdbus__subrange;   /* [lo, hi) */
+typedef struct { char *owner; uint64_t lo, hi; } sdbus__subrange;   /* [lo, hi) */
 static const char *sdbus__subuid_path = "/etc/subuid";
 static uid_t sdbus__subuid_trusted_owner = 0;   /* tests point both at a temp file */
 static struct {
-    sdbus__subrange *r; int n, cap;
+    sdbus__subrange *r; int n;
     int have; dev_t dev; ino_t ino; off_t size; struct timespec mtim, ctim;
 } sdbus__sub;
 
-/* owner field: a numeric uid or a user name, as shadow accepts */
-static inline uid_t sdbus__subuid_owner(const char *name) {
+/* owner field: a numeric uid or a user name, as shadow accepts; 0 if unresolved */
+static inline int sdbus__subuid_owner(const char *name, uid_t *out) {
     char *end;
     if (*name >= '0' && *name <= '9') {
         unsigned long long v = strtoull(name, &end, 10);
-        if (!*end && v < (uid_t)-2) return (uid_t)v;
+        if (!*end && v < (uid_t)-1) { *out = (uid_t)v; return 1; }
     }
     struct passwd *pw = getpwnam(name);
-    return pw ? pw->pw_uid : SDBUS_PRINCIPAL_AMBIGUOUS;
+    if (pw) *out = pw->pw_uid;
+    return pw != NULL;
+}
+
+static inline void sdbus__subuid_free(sdbus__subrange *r, int n) {
+    for (int i = 0; i < n; i++) free(r[i].owner);
+    free(r);
 }
 
 /* re-read the table only when the file changed (stat is per connect, the parse
    isn't). Lines that don't parse are skipped, as newuidmap skips them: such a
-   range was never grantable, so it can't hide extra uids. */
+   range was never grantable, so it can't hide extra uids. A read that fails
+   part-way (fds, memory) isn't remembered: nothing folds, and the next connect
+   tries again. */
 static inline void sdbus__subuid_load(void) {
     struct stat st;
-    if (stat(sdbus__subuid_path, &st) != 0) { sdbus__sub.n = 0; sdbus__sub.have = 0; return; }
+    if (stat(sdbus__subuid_path, &st) != 0) {
+        sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
+        sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0;
+        return;
+    }
     if (sdbus__sub.have && st.st_dev == sdbus__sub.dev && st.st_ino == sdbus__sub.ino &&
         st.st_size == sdbus__sub.size &&
         st.st_mtim.tv_sec == sdbus__sub.mtim.tv_sec && st.st_mtim.tv_nsec == sdbus__sub.mtim.tv_nsec &&
         st.st_ctim.tv_sec == sdbus__sub.ctim.tv_sec && st.st_ctim.tv_nsec == sdbus__sub.ctim.tv_nsec)
         return;
-    sdbus__sub.n = 0;
-    sdbus__sub.have = 1; sdbus__sub.dev = st.st_dev; sdbus__sub.ino = st.st_ino;
-    sdbus__sub.size = st.st_size; sdbus__sub.mtim = st.st_mtim; sdbus__sub.ctim = st.st_ctim;
+    sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
+    sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0;
     FILE *f = fopen(sdbus__subuid_path, "re");
     if (!f) return;
     struct stat fs;
-    if (fstat(fileno(f), &fs) != 0 || !S_ISREG(fs.st_mode) ||
-        fs.st_uid != sdbus__subuid_trusted_owner || (fs.st_mode & 022)) { fclose(f); return; }
-    char *line = NULL; size_t cap = 0;
-    while (getline(&line, &cap, f) > 0) {
-        char *a = strchr(line, ':'), *b = a ? strchr(a + 1, ':') : NULL, *end;
-        if (!a || !b || a == line) continue;
-        *a = *b = 0;
-        if (b[1] < '0' || b[1] > '9' || a[1] < '0' || a[1] > '9') continue;
-        unsigned long long lo = strtoull(a + 1, &end, 10);
-        if (*end) continue;
-        unsigned long long n = strtoull(b + 1, &end, 10);
-        if ((*end && *end != '\n') || n == 0 || lo > UINT32_MAX || n > (1ULL << 32) - lo) continue;
-        uid_t owner = sdbus__subuid_owner(line);
-        if (owner == 0) continue;
-        if (sdbus__sub.n == sdbus__sub.cap) {
-            int nc = sdbus__sub.cap ? sdbus__sub.cap * 2 : 16;
-            sdbus__subrange *t = realloc(sdbus__sub.r, nc * sizeof *t);
-            if (!t) break;
-            sdbus__sub.r = t; sdbus__sub.cap = nc;
+    int ok = fstat(fileno(f), &fs) == 0;
+    sdbus__subrange *t = NULL; int n = 0, cap = 0;
+    if (ok && S_ISREG(fs.st_mode) && fs.st_uid == sdbus__subuid_trusted_owner && !(fs.st_mode & 022)) {
+        char *line = NULL; size_t lcap = 0;
+        while (ok && getline(&line, &lcap, f) > 0) {
+            char *a = strchr(line, ':'), *b = a ? strchr(a + 1, ':') : NULL, *end;
+            if (!a || !b || a == line) continue;
+            *a = *b = 0;
+            if (b[1] < '0' || b[1] > '9' || a[1] < '0' || a[1] > '9') continue;
+            unsigned long long lo = strtoull(a + 1, &end, 10);
+            if (*end) continue;
+            unsigned long long cnt = strtoull(b + 1, &end, 10);
+            if ((*end && *end != '\n') || cnt == 0 || lo > UINT32_MAX || cnt > (1ULL << 32) - lo) continue;
+            if (n == cap) {
+                int nc = cap ? cap * 2 : 16;
+                sdbus__subrange *g = realloc(t, nc * sizeof *g);
+                if (!g) { ok = 0; break; }
+                t = g; cap = nc;
+            }
+            if (!(t[n].owner = strdup(line))) { ok = 0; break; }
+            t[n].lo = lo; t[n].hi = lo + cnt; n++;
         }
-        sdbus__sub.r[sdbus__sub.n++] = (sdbus__subrange){ owner, lo, lo + n };
+        if (ferror(f)) ok = 0;
+        free(line);
     }
-    free(line);
     fclose(f);
+    if (!ok) { sdbus__subuid_free(t, n); return; }
+    sdbus__sub.r = t; sdbus__sub.n = n;
+    sdbus__sub.have = 1; sdbus__sub.dev = st.st_dev; sdbus__sub.ino = st.st_ino;
+    sdbus__sub.size = st.st_size; sdbus__sub.mtim = st.st_mtim; sdbus__sub.ctim = st.st_ctim;
 }
 
 static inline uid_t sdbus_subuid_principal(uid_t uid, int is_account) {
     if (uid == 0 || uid == (uid_t)-1 || is_account) return uid;
     sdbus__subuid_load();
-    uid_t who = uid; int found = 0;
+    const char *first = NULL; uid_t who = 0; int known = 0;
     for (int i = 0; i < sdbus__sub.n; i++) {
         const sdbus__subrange *r = &sdbus__sub.r[i];
         if (uid < r->lo || uid >= r->hi) continue;
-        if (found && r->owner != who) return SDBUS_PRINCIPAL_AMBIGUOUS;
-        who = r->owner; found = 1;
+        uid_t o = 0;
+        int k = sdbus__subuid_owner(r->owner, &o);
+        if (!first) { first = r->owner; who = o; known = k; continue; }
+        /* same owner: the same uid, or the same unresolved name */
+        if (k != known || (k ? o != who : strcmp(r->owner, first) != 0)) return SDBUS_PRINCIPAL_AMBIGUOUS;
     }
-    return who;
+    return first && who != 0 ? who : uid;   /* unresolved leaves who 0 */
 }
 
 static inline void sdbus_conn_pin_principal(sdbus_conn *c, int is_account) {
