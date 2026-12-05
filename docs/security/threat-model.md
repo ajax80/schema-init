@@ -293,10 +293,17 @@ never boot, so their `init=` is untrusted.
   ranges only, never cached, so a user re-created with a new uid is charged to
   the new one. The file is trusted only as a regular file owned by root and
   not group/other-writable. The mapping fails closed: only a file that is
-  genuinely absent drops it; a read that fails (fds, memory) or an untrusted
-  replacement keeps the last good mapping (logged), so pressure on the broker
-  or a bad edit can't give subordinate uids budgets of their own. With no
-  good mapping ever loaded, nothing folds. Across a downgrade (new broker →
+  genuinely absent (ENOENT) drops it. A stat, open or read that fails (fds,
+  memory) keeps the last good mapping and is retried on the next connect
+  (not logged: it would be per connect). An untrusted replacement keeps the
+  last good mapping and is logged once per change. With no good mapping to
+  keep (first load, or after a re-exec, which doesn't carry the table), an
+  untrusted file's ranges are still used, but every uid in them goes to the
+  ambiguous principal, so pressure on the broker or a bad edit never gives
+  subordinate uids budgets of their own. The file is never opened unless it
+  is a regular file, and is opened non-blocking, so a FIFO can't hang the
+  broker. A trusted file truncated and rewritten in place is read as it
+  stands at that moment; shadow's tools replace it by rename. Across a downgrade (new broker →
   pre-principal broker → new broker) the older broker drops the snapshot
   trailer, so the returning broker resolves each connection afresh against
   the file as it is then: a charge moves only if the file was edited in
@@ -430,7 +437,7 @@ Every boundary fix needs a test that fails without the fix.
 | #479 control socket stuck reader, line deadline | control socket | `tests/test_ctl_socket.py` |
 | read-only verbs for group `schema` (7ceeaad) | control socket | `tests/test_ctl_gate.c` (the verb allowlist, anchored); `tests/qemu-ci/pid1-boot.sh`: the socket is 0660 root:schema, a uid-1000 member of `schema` runs `status` and is refused `stop` |
 | broker per-uid connection cap | D-Bus | `tests/test_dbus_conn_cap.py`: the live broker keeps 256 connections from one uid, closes the 257th, frees a slot on close; as root (a CI step), the same for an ordinary uid, then 256 distinct subordinate uids of one owner are kept, the next one and the owner itself are closed, an unmapped uid is kept |
-| subordinate uids charged to their owner (accounting principal) | schema-dbus | `tests/test_sdbus_conn.c` `test_subuid_principal` (ranges, boundaries, multiple ranges, overlap → ambiguous incl. root or unresolved names, unresolved owner and root's range not folded, a name and its own number, real account, malformed lines, untrusted or unreadable file keeps the last good mapping, absent file drops it, a failed first read retried, pinned across a file edit), `Debug.Stats` Users by principal, `tests/test_sdbus_driver.c` `test_match_quota` (subuids share the owner's match allowance, owner refused too, shared total when either identity is unprivileged, ambiguous shared, root exempt), `tests/test_sdbus_route.c` (pending-reply cap by principal, root exempt), `tests/test_sdbus_state.c` (principals carried across a restart, replies re-keyed, trailer-less snapshot resolved afresh, truncated trailer rejected); each check fails with its fix reverted |
+| subordinate uids charged to their owner (accounting principal) | schema-dbus | `tests/test_sdbus_conn.c` `test_subuid_principal` (ranges, boundaries, multiple ranges, overlap → ambiguous incl. root or unresolved names, unresolved owner and root's range not folded, a name and its own number, real account, malformed lines, untrusted or unreadable file keeps the last good mapping, untrusted with none goes ambiguous, FIFO never opened, ENOTDIR keeps it, absent file drops it, a failed first read retried, pinned across a file edit), `Debug.Stats` Users by principal, `tests/test_sdbus_driver.c` `test_match_quota` (subuids share the owner's match allowance, owner refused too, shared total when either identity is unprivileged, ambiguous shared, root exempt), `tests/test_sdbus_route.c` (pending-reply cap by principal, root exempt), `tests/test_sdbus_state.c` (principals carried across a restart, replies re-keyed, trailer-less snapshot resolved afresh, truncated trailer rejected); each check fails with its fix reverted |
 | #572 logind extra-name bus policy | logind / D-Bus | `tests/test_logind_authz.py` |
 | #583 lingering-user authz opt-in | logind | `tests/test_logind_authz.py` (`linger_case`) |
 | #590 verify sandbox | verify | `sudo make verify-sandbox-live` (18 hostile probes and an unbuildable-sandbox case), CI job `verify-sandbox` |

@@ -124,6 +124,7 @@ static void test_subuid_principal(void) {
         snprintf(path, sizeof path, "%s/subuid", dir);
         FILE *f = fopen(path, "w");
         assert(f && fputs("1001:100000:65536\n", f) >= 0 && fclose(f) == 0);
+        assert(chmod(path, 0644) == 0);         /* not left to the umask */
         sdbus__subuid_path = path;
         assert(sdbus_subuid_principal(100000, 0) == B);
         assert(chmod(dir, 0) == 0);
@@ -135,9 +136,27 @@ static void test_subuid_principal(void) {
     /* file gone: the mapping is dropped */
     assert(unlink(g_subpath) == 0);
     assert(sdbus_subuid_principal(100000, 0) == 100000);
-    /* untrusted with no good mapping before it: nothing folds */
+    /* untrusted with no good mapping before it (first load, or after a
+       re-exec): its ranges only ever make uids AMBIGUOUS, never fold them to
+       an owner or leave them their own budgets; uids outside stay their own */
     write_subuid("1000:100000:65536\n", 0666);
-    assert(sdbus_subuid_principal(100000, 0) == 100000);
+    assert(sdbus_subuid_principal(100000, 0) == AMB);
+    assert(sdbus_subuid_principal(99999, 0) == 99999);
+    /* made trusted: folds normally */
+    write_subuid("1000:100000:65536\n", 0644);
+    assert(sdbus_subuid_principal(100000, 0) == A);
+    /* not a regular file (a FIFO): never opened, so it can't block; the good
+       mapping stays */
+    assert(unlink(g_subpath) == 0 && mkfifo(g_subpath, 0644) == 0);
+    assert(sdbus_subuid_principal(100000, 0) == A);
+    /* ENOTDIR is not absence: the mapping stays */
+    {
+        char np[80];
+        snprintf(np, sizeof np, "%s/x", g_subpath);   /* g_subpath is a FIFO, not a dir */
+        sdbus__subuid_path = np;
+        assert(sdbus_subuid_principal(100000, 0) == A);
+        sdbus__subuid_path = g_subpath;
+    }
     assert(unlink(g_subpath) == 0);
 }
 

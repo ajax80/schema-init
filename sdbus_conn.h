@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include "sdbus_match.h"
 
@@ -87,8 +88,8 @@ typedef struct {
      never yields more allowance, and never charges one owner for another's;
    - the file is trusted only if it's a regular file owned by root and not
      group/other-writable; an untrusted or unreadable file keeps the last good
-     mapping (nothing folds if there never was one), only an absent file
-     drops it (see sdbus__subuid_load).
+     mapping, and with none an untrusted file's ranges are all AMBIGUOUS; only
+     an absent file drops it (see sdbus__subuid_load).
    Owner names are resolved at connect, for the matching ranges only, never
    cached: a slow NSS doesn't stall a reload, and a user re-created with a new
    uid is charged to the new one. Only /etc/subuid is read: subid ranges served
@@ -102,6 +103,7 @@ static const char *sdbus__subuid_path = "/etc/subuid";
 static uid_t sdbus__subuid_trusted_owner = 0;   /* tests point both at a temp file */
 static struct {
     sdbus__subrange *r; int n;
+    int good;                                   /* r came from a trusted read */
     int have; dev_t dev; ino_t ino; off_t size; struct timespec mtim, ctim;
 } sdbus__sub;
 
@@ -122,19 +124,55 @@ static inline void sdbus__subuid_free(sdbus__subrange *r, int n) {
     free(r);
 }
 
+/* parse open file f into *out. Lines that don't parse are skipped, as
+   newuidmap skips them: such a range was never grantable, so it can't hide
+   extra uids. 0 on a read or allocation failure. */
+static inline int sdbus__subuid_parse(FILE *f, sdbus__subrange **out, int *nout) {
+    sdbus__subrange *t = NULL; int n = 0, cap = 0, ok = 1;
+    char *line = NULL; size_t lcap = 0;
+    while (ok && getline(&line, &lcap, f) > 0) {
+        char *a = strchr(line, ':'), *b = a ? strchr(a + 1, ':') : NULL, *end;
+        if (!a || !b || a == line) continue;
+        *a = *b = 0;
+        if (b[1] < '0' || b[1] > '9' || a[1] < '0' || a[1] > '9') continue;
+        unsigned long long lo = strtoull(a + 1, &end, 10);
+        if (*end) continue;
+        unsigned long long cnt = strtoull(b + 1, &end, 10);
+        if ((*end && *end != '\n') || cnt == 0 || lo > UINT32_MAX || cnt > (1ULL << 32) - lo) continue;
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 16;
+            sdbus__subrange *g = realloc(t, nc * sizeof *g);
+            if (!g) { ok = 0; break; }
+            t = g; cap = nc;
+        }
+        if (!(t[n].owner = strdup(line))) { ok = 0; break; }
+        t[n].lo = lo; t[n].hi = lo + cnt; n++;
+    }
+    if (ferror(f)) ok = 0;
+    free(line);
+    if (!ok) { sdbus__subuid_free(t, n); return 0; }
+    *out = t; *nout = n;
+    return 1;
+}
+
 /* re-read the table only when the file changed (stat is per connect, the parse
-   isn't). Lines that don't parse are skipped, as newuidmap skips them: such a
-   range was never grantable, so it can't hide extra uids. Fails closed: only a
-   file that is genuinely absent drops the table. A read that fails (fds,
-   memory) or a replacement that isn't trusted keeps the last good mapping, so
-   pressure on the broker or a bad edit can't hand subordinate uids their own
-   budgets; a failed read isn't stamped, so the next connect tries again. */
+   isn't). Fails closed: only a file that is genuinely absent (ENOENT) drops
+   the mapping. A stat, open or read that fails keeps the last good mapping
+   silently and isn't stamped, so the next connect tries again (logging it
+   would be per connect, under exactly the pressure that caused it). An
+   untrusted file (not a root-owned regular file closed to group/other writes)
+   is logged once per change and keeps the last good mapping; with none (first
+   load, or after a re-exec, which doesn't carry the table) its ranges are used
+   but every uid in them is AMBIGUOUS, which can only mean less allowance.
+   Never opened unless it's a regular file, and opened non-blocking, so a FIFO
+   swapped in can't hang the broker. A trusted file truncated and rewritten in
+   place is read as it stands; shadow's tools replace it by rename. */
 static inline void sdbus__subuid_load(void) {
     struct stat st;
     if (stat(sdbus__subuid_path, &st) != 0) {
-        if (errno == ENOENT || errno == ENOTDIR) {
+        if (errno == ENOENT) {
             sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
-            sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0;
+            sdbus__sub.r = NULL; sdbus__sub.n = 0; sdbus__sub.have = 0; sdbus__sub.good = 0;
         }
         return;
     }
@@ -143,47 +181,30 @@ static inline void sdbus__subuid_load(void) {
         st.st_mtim.tv_sec == sdbus__sub.mtim.tv_sec && st.st_mtim.tv_nsec == sdbus__sub.mtim.tv_nsec &&
         st.st_ctim.tv_sec == sdbus__sub.ctim.tv_sec && st.st_ctim.tv_nsec == sdbus__sub.ctim.tv_nsec)
         return;
-    FILE *f = fopen(sdbus__subuid_path, "re");
-    if (!f) return;
     struct stat fs;
-    int ok = fstat(fileno(f), &fs) == 0, trusted = 0;
-    sdbus__subrange *t = NULL; int n = 0, cap = 0;
-    if (ok && S_ISREG(fs.st_mode) && fs.st_uid == sdbus__subuid_trusted_owner && !(fs.st_mode & 022)) {
-        trusted = 1;
-        char *line = NULL; size_t lcap = 0;
-        while (ok && getline(&line, &lcap, f) > 0) {
-            char *a = strchr(line, ':'), *b = a ? strchr(a + 1, ':') : NULL, *end;
-            if (!a || !b || a == line) continue;
-            *a = *b = 0;
-            if (b[1] < '0' || b[1] > '9' || a[1] < '0' || a[1] > '9') continue;
-            unsigned long long lo = strtoull(a + 1, &end, 10);
-            if (*end) continue;
-            unsigned long long cnt = strtoull(b + 1, &end, 10);
-            if ((*end && *end != '\n') || cnt == 0 || lo > UINT32_MAX || cnt > (1ULL << 32) - lo) continue;
-            if (n == cap) {
-                int nc = cap ? cap * 2 : 16;
-                sdbus__subrange *g = realloc(t, nc * sizeof *g);
-                if (!g) { ok = 0; break; }
-                t = g; cap = nc;
-            }
-            if (!(t[n].owner = strdup(line))) { ok = 0; break; }
-            t[n].lo = lo; t[n].hi = lo + cnt; n++;
-        }
-        if (ferror(f)) ok = 0;
-        free(line);
+    FILE *f = NULL;
+    int trusted = 0;
+    if (S_ISREG(st.st_mode)) {
+        int fd = open(sdbus__subuid_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+        if (fd < 0) return;
+        if (fstat(fd, &fs) != 0 || !(f = fdopen(fd, "r"))) { close(fd); return; }
+        trusted = S_ISREG(fs.st_mode) && fs.st_uid == sdbus__subuid_trusted_owner && !(fs.st_mode & 022);
     }
-    fclose(f);
-    if (!ok) { sdbus__subuid_free(t, n); return; }
-    /* stamped either way: an untrusted file is reported once per change, not per connect */
+    sdbus__subrange *t = NULL; int n = 0;
+    /* an untrusted file is read only when there's no good mapping to keep */
+    int use = f && (trusted || !sdbus__sub.good) && S_ISREG(fs.st_mode);
+    if (use && !sdbus__subuid_parse(f, &t, &n)) { fclose(f); return; }
+    if (f) fclose(f);
     sdbus__sub.have = 1; sdbus__sub.dev = st.st_dev; sdbus__sub.ino = st.st_ino;
     sdbus__sub.size = st.st_size; sdbus__sub.mtim = st.st_mtim; sdbus__sub.ctim = st.st_ctim;
-    if (!trusted) {
-        fprintf(stderr, "schema-dbus: %s is not a root-owned regular file closed to group/other writes; "
-                "keeping the previous subordinate-uid mapping (%d ranges)\n", sdbus__subuid_path, sdbus__sub.n);
-        return;
-    }
+    if (!trusted)
+        fprintf(stderr, "schema-dbus: %s is not a root-owned regular file closed to group/other writes; %s\n",
+                sdbus__subuid_path, sdbus__sub.good ? "keeping the previous subordinate-uid mapping"
+                : use ? "uids in its ranges are charged to one shared ambiguous principal"
+                : "not read");
+    if (!use) return;
     sdbus__subuid_free(sdbus__sub.r, sdbus__sub.n);
-    sdbus__sub.r = t; sdbus__sub.n = n;
+    sdbus__sub.r = t; sdbus__sub.n = n; sdbus__sub.good = trusted;
 }
 
 static inline uid_t sdbus_subuid_principal(uid_t uid, int is_account) {
@@ -193,6 +214,7 @@ static inline uid_t sdbus_subuid_principal(uid_t uid, int is_account) {
     for (int i = 0; i < sdbus__sub.n; i++) {
         const sdbus__subrange *r = &sdbus__sub.r[i];
         if (uid < r->lo || uid >= r->hi) continue;
+        if (!sdbus__sub.good) return SDBUS_PRINCIPAL_AMBIGUOUS;   /* untrusted ranges */
         uid_t o = 0;
         int k = sdbus__subuid_owner(r->owner, &o);
         if (!first) { first = r->owner; who = o; known = k; continue; }
