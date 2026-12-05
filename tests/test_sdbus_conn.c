@@ -14,8 +14,8 @@ static void write_subuid(const char *text, mode_t mode) {
     char tmp[64];
     snprintf(tmp, sizeof tmp, "%s.new", g_subpath);
     FILE *f = fopen(tmp, "w");
-    assert(f && fputs(text, f) >= 0 && fclose(f) == 0);
-    assert(chmod(tmp, mode) == 0 && rename(tmp, g_subpath) == 0);
+    assert(f && fputs(text, f) >= 0 && fchmod(fileno(f), mode) == 0 && fclose(f) == 0);
+    assert(rename(tmp, g_subpath) == 0);
 }
 
 /* uids well above any real account on a test box, so is_account stays 0 */
@@ -122,14 +122,18 @@ static void test_subuid_principal(void) {
         char dir[] = "/tmp/sdbus-subdir-XXXXXX", path[64];
         assert(mkdtemp(dir));
         snprintf(path, sizeof path, "%s/subuid", dir);
-        FILE *f = fopen(path, "w");
-        assert(f && fputs("1001:100000:65536\n", f) >= 0 && fclose(f) == 0);
-        assert(chmod(path, 0644) == 0);         /* not left to the umask */
+        /* fd-relative ops throughout: CodeQL flags path re-use after fopen as TOCTOU */
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+        int ffd = openat(dfd, "subuid", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        FILE *f = fdopen(ffd, "w");
+        assert(f && fputs("1001:100000:65536\n", f) >= 0);
+        assert(fchmod(ffd, 0644) == 0 && fclose(f) == 0);   /* not left to the umask */
         sdbus__subuid_path = path;
         assert(sdbus_subuid_principal(100000, 0) == B);
-        assert(chmod(dir, 0) == 0);
+        assert(fchmod(dfd, 0) == 0);
         assert(sdbus_subuid_principal(100000, 0) == B);
-        assert(chmod(dir, 0700) == 0 && unlink(path) == 0 && rmdir(dir) == 0);
+        assert(fchmod(dfd, 0700) == 0 && unlinkat(dfd, "subuid", 0) == 0);
+        assert(close(dfd) == 0 && rmdir(dir) == 0);
         sdbus__subuid_path = g_subpath;
         assert(sdbus_subuid_principal(100000, 0) == A);
     }
