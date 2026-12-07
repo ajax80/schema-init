@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.37
+Version:        0.4.38
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -580,6 +580,43 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Mon Dec 07 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.38-1
+- Security hardening from an external adversarial review (11-30 deep pass
+  and its follow-ups), each fix mutation-tested and run on hardware:
+- NotifyAccess: only a notify service's main pid may send READY, STATUS,
+  WATCHDOG or MAINPID. New notify_access= key (main, all, none), default
+  main for native and imported services (#633)
+- schema-dbus: held activation calls own their fds, and a client fd never
+  reaches an exec'd child (CLOEXEC, close_range) (#627). Pending replies
+  are capped at 512 per connection and 8192 per uid, and match rules at
+  1024 bytes (#628). Unknown match keys are refused, arg0path= is
+  supported, and destination= rules no longer match broadcasts (#632)
+- schema-dbus: match-rule memory is accounted, with
+  org.freedesktop.DBus.Debug.Stats GetStats and GetConnectionStats (#634),
+  then capped: 16 MiB per uid and a 64 MiB ceiling shared by all
+  unprivileged uids (#635)
+- schema-dbus: subordinate uids (/etc/subuid, rootless containers) are
+  charged to their range's owner for every per-uid limit, so a 65536-uid
+  range buys one user's allowance (#636). The mapping keeps the last known
+  good one when the file is unreadable or untrusted, a connection counts
+  toward the shared ceiling if either its uid or its owner is unprivileged,
+  and a FIFO can't hang the broker (#637). Residual limits are documented
+  in the threat model (#639)
+- schema-logind trusts only root's session files, and a session whose
+  leader is dead no longer authorizes anything (#630)
+- schema-import reads only root-owned units and drop-ins; an untrusted
+  drop-in refuses the whole unit (#631)
+- systemctl shim: oneshot template instances run (akmods@ on a kernel-only
+  upgrade now builds the module); other unmanaged units say they did
+  nothing instead of a silent 0 (#617). Instances honour Wants=, stop
+  stops a running job (#625), and commands drop inherited fds (#629)
+- Notify services wait up to 90 s for READY=1 before promoting with
+  ready-missing, so dependents no longer start early (#619). Imported
+  units get systemd's start-timeout and keyring defaults (#618)
+- Release engineering: build attestations, SPDX SBOMs, .buildinfo and
+  SHA256SUMS on every release; the installer ISO is built, checked and
+  attested in CI; docs/verifying-releases.md (#622, #623, #624)
+- verify-status and schema-doctor fixes (#620); README pass (#621)
 * Sun Nov 29 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.37-1
 - PID 1 loads up to 512 services (was 128; every Fedora 44 unit is 211).
   The service tables are allocated, not static, and locked as they are
