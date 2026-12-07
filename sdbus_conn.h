@@ -88,8 +88,10 @@ typedef struct {
      never yields more allowance, and never charges one owner for another's;
    - the file is trusted only if it's a regular file owned by root and not
      group/other-writable; an untrusted or unreadable file keeps the last good
-     mapping, and with none an untrusted file's ranges are all AMBIGUOUS; only
-     an absent file drops it (see sdbus__subuid_load).
+     mapping, and with none an untrusted file's ranges are all AMBIGUOUS while
+     an unreadable one gives no ranges (each subuid its own principal until a
+     read succeeds; a documented gap); only an absent file drops it (see
+     sdbus__subuid_load).
    Owner names are resolved at connect, for the matching ranges only, never
    cached: a slow NSS doesn't stall a reload, and a user re-created with a new
    uid is charged to the new one. Only /etc/subuid is read: subid ranges served

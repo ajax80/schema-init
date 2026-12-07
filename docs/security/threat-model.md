@@ -292,8 +292,9 @@ never boot, so their `init=` is untrusted.
   another's containers. Owner names are resolved at connect for the matching
   ranges only, never cached, so a user re-created with a new uid is charged to
   the new one. The file is trusted only as a regular file owned by root and
-  not group/other-writable. The mapping fails closed: only a file that is
-  genuinely absent (ENOENT) drops it. A stat, open or read that fails (fds,
+  not group/other-writable. The mapping keeps the last known good one, with
+  a conservative fallback (not fail-closed in every case; see the gaps
+  below): only a file that is genuinely absent (ENOENT) drops it. A stat, open or read that fails (fds,
   memory) keeps the last good mapping and is retried on the next connect
   (not logged: it would be per connect). An untrusted replacement keeps the
   last good mapping and is logged once per change. With no good mapping to
@@ -309,9 +310,16 @@ never boot, so their `init=` is untrusted.
   the file as it is then: a charge moves only if the file was edited in
   between. `Debug.Stats` `GetStats` reports `Users`
   by principal, so a refused subordinate uid's usage shows under its owner.
-  Known gap: only
+  Known gaps: only
   `/etc/subuid` is read, so subid ranges served by NSS (sssd) still count
-  separately. Within one principal the quota is shared by its connections, so
+  separately. With no good mapping to keep, a file that can't be read at all
+  (an open or read failure, or not a regular file) gives no ranges, so until a
+  read succeeds each subordinate uid is its own principal; a connection made
+  in that window keeps that charge for its life. It is still inside the
+  shared unprivileged ceiling. A tool that rewrites the file in place, not by
+  rename, can be read part-written: the partial file is trusted, and
+  connections made before the finished write is picked up (its size or mtime
+  changes it on the next connect) keep the charge it gave them. Within one principal the quota is shared by its connections, so
   one leaking process can starve its siblings of the same uid; that uid already
   controls them, so it is not a boundary. Pending replies are capped at 512 per connection and
   8192 per uid; a call over the cap is answered `LimitsExceeded` and not
