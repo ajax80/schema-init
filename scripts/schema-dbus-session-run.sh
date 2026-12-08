@@ -62,9 +62,19 @@ stop_pid() {   # TERM, then KILL after 2s
     [ -d /proc/"$1" ] && kill -9 "$1" 2>/dev/null
 }
 
+# alive: a zombie counts as gone. The broker is a child of the exec'd session
+# command, which need not reap it, so a dead broker can sit in /proc as Z
+# forever and a bare [ -d /proc/PID ] never sees it die. read, not cut: no
+# fork per check. Fields 1-3 are pid (comm) state; a comm with spaces shifts
+# them, reads as alive, and so errs toward leaving things running.
+alive() {
+    _st=
+    read -r _ _ _st _ 2>/dev/null < /proc/"$1"/stat && [ "$_st" != Z ]
+}
+
 # A previous attempt's bus can still be ALIVE: its reaper (below) only fires
-# once that attempt's session pid is gone, polling once a second, and the
-# autologin loop respawns faster than that. If it reaps after we bind, a
+# once that attempt's session pid is gone, and the autologin loop can respawn
+# before it runs (immediately with waitpid, up to 1s on the /proc fallback). If it reaps after we bind, a
 # stock dbus-daemon unlinks the socket path on exit -- ours -- and every
 # client of this session gets ENOENT (plasmashell crash-looped on a black
 # screen, v0.4.18 ISO VM, 2026-10-24). So stop it first. Only when its
@@ -78,7 +88,7 @@ holds_our_socket() {
 }
 old_session="" old_bus=""
 [ -r "$PIDFILE" ] && read -r old_session old_bus < "$PIDFILE"
-if [ -n "$old_bus" ] && ! [ -d /proc/"$old_session" ] && holds_our_socket "$old_bus"; then
+if [ -n "$old_bus" ] && ! alive "$old_session" && holds_our_socket "$old_bus"; then
     stop_pid "$old_bus"
 fi
 
@@ -154,24 +164,17 @@ if [ -n "$BROKER_PID" ] || [ -n "$STOCK_PID" ]; then
     # sleep 1 / sleep 2 loops cost 1.5 wakeups/s. The /proc loops stay as the
     # fallback and as the check: waitpid returning early (old util-linux, or a
     # pid already gone: -c and -e cannot be combined) just falls into them.
-    # alive: a zombie counts as gone. The broker is a child of the exec'd
-    # session command, which need not reap it, so a dead broker can sit in
-    # /proc as Z forever and a bare [ -d /proc/PID ] never sees it die.
-    # read, not cut: no fork per check. Fields 1-3 are pid (comm) state; no
-    # spaces in the comm of anything watched here.
-    alive() {
-        _st=
-        read -r _ _ _st _ 2>/dev/null < /proc/"$1"/stat && [ "$_st" != Z ]
-    }
     (
         session_pid=$SESSION_PID
         watch_pid=${BROKER_PID:-$STOCK_PID}
         have_waitpid=; command -v waitpid >/dev/null 2>&1 && have_waitpid=1
         [ -n "$have_waitpid" ] && waitpid -c 1 "$session_pid" "$watch_pid" >/dev/null 2>&1
         while alive "$session_pid" && alive "$watch_pid"; do
-            sleep 2
+            sleep 1
         done
-        alive "$watch_pid" || kill "$session_pid" 2>/dev/null
+        # Only a session that is still here: if it already exited, its pid may
+        # be reaped and reused, and this TERM would land on a stranger.
+        alive "$session_pid" && ! alive "$watch_pid" && kill "$session_pid" 2>/dev/null
         [ -n "$have_waitpid" ] && waitpid -e "$session_pid" >/dev/null 2>&1
         while alive "$session_pid"; do
             sleep 1
