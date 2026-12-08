@@ -1,0 +1,89 @@
+#!/bin/bash
+# A/B boot bench (docs/benchmarks.md): A = stock systemd entry, B = schema-init
+# entry, same kernel. Run from another machine:
+#   bench-ab.sh OUT ROUNDS STOCK_ID SCHEMA_ID [ssh-opts...] HOST
+# ROUNDS is per side and must be even. BENCH_STOCK_HOST: where the target
+# answers when booted stock, if not HOST (Eli gets another DHCP address and no
+# tailscale under stock systemd). BENCH_SEED fixes the boot order.
+# The target needs passwordless sudo and grub2-set-default; tests/livetest/bench-metrics
+# is copied to /tmp/bench-metrics each boot (/tmp is cleared). One A and one B
+# warm-up boot come first and are marked discarded.
+#
+# Order: blocks of two rounds, each ABBA or BAAB at random. Fixed ABAB puts
+# every A after a B (and after whatever B leaves behind, such as a relabel
+# boot); balanced random blocks spread that carryover over both sides. The seed
+# and the whole sequence go in the header so the order can be checked.
+set -u
+out=$1 rounds=$2 stock=$3 schema=$4; shift 4
+(( rounds > 0 && rounds % 2 == 0 )) || { echo "ROUNDS must be even and > 0" >&2; exit 2; }
+ssh_opts=(-o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o BatchMode=yes "${@:1:$#-1}")
+schema_host=${!#}
+stock_host=${BENCH_STOCK_HOST:-$schema_host}
+host=$schema_host
+here=$(cd "$(dirname "$0")" && pwd)
+settle=${BENCH_SETTLE_SEC:-240}
+seed=${BENCH_SEED:-$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')}
+
+r() { timeout 120 ssh "${ssh_opts[@]}" "$host" "$@"; }
+
+wait_down() { for _ in $(seq 1 120); do r true 2>/dev/null || return 0; sleep 2; done; return 1; }
+wait_up()   { for _ in $(seq 1 150); do r true 2>/dev/null && return 0; sleep 4; done; return 1; }
+
+# $1 entry, $2 the host it will answer on.
+# grub2-set-default, not grub2-reboot: on Fedora 44 GRUB clears next_entry but
+# still boots saved_entry (DBox, 12-07).
+boot_into() {
+    local before after
+    before=$(r "cat /proc/sys/kernel/random/boot_id") || return 1
+    r "sudo -n grub2-set-default '$1'" || return 1
+    r "(sleep 1; sudo -n reboot) >/dev/null 2>&1 &" || return 1
+    wait_down || { echo "### never went down" >> "$out"; return 1; }
+    host=$2
+    wait_up || { echo "### never came back" >> "$out"; return 1; }
+    after=$(r "cat /proc/sys/kernel/random/boot_id") || return 1
+    [ "$before" != "$after" ] || { echo "### boot_id unchanged: did not reboot" >> "$out"; return 1; }
+}
+
+measure() {
+    local up
+    up=$(r "cut -d. -f1 /proc/uptime") || return 1
+    [ "$up" -lt "$settle" ] && sleep $(( settle - up ))
+    r "cat > /tmp/bench-metrics && chmod +x /tmp/bench-metrics" < "$here/bench-metrics" || return 1
+    # Collector status checked on its own: a pipeline after it would hide a failure.
+    r "sudo -n /tmp/bench-metrics" >> "$out" || return 1
+    if [ "$(r "cat /proc/1/comm")" = systemd ]; then
+        r "systemd-analyze time 2>/dev/null | head -1" >> "$out"
+    fi
+}
+
+RANDOM=$seed
+seq_=""
+for (( b = 0; b < rounds / 2; b++ )); do
+    if (( RANDOM % 2 )); then seq_+="ABBA"; else seq_+="BAAB"; fi
+done
+warm=AB; (( RANDOM % 2 )) && warm=BA
+
+r true 2>/dev/null || host=$stock_host
+orig=$(r "sudo -n grub2-editenv list" | sed -n 's/^saved_entry=//p')
+[ -n "$orig" ] || { echo "cannot read saved_entry on the target" >&2; exit 1; }
+trap 'for host in "$schema_host" "$stock_host"; do r "sudo -n grub2-set-default '"'$orig'"'" >/dev/null 2>&1 && break; done' EXIT
+echo "# $(date -Is) rounds=$rounds stock=$stock schema=$schema settle=${settle}s target=$schema_host stock_target=$stock_host" >> "$out"
+echo "# seed=$seed warmup=$warm sequence=$seq_ restore=$orig bench_metrics_sha=$(sha256sum < "$here/bench-metrics" | cut -c1-16)" >> "$out"
+na=0 nb=0
+for (( i = 0; i < ${#warm} + ${#seq_}; i++ )); do
+    if (( i < ${#warm} )); then side=${warm:i:1}; else side=${seq_:i-${#warm}:1}; fi
+    if [ "$side" = A ]; then id=$stock h=$stock_host want=systemd; else id=$schema h=$schema_host want=schema-init; fi
+    if (( i < ${#warm} )); then
+        tag="${side}0 discarded (warm-up)"
+    elif [ "$side" = A ]; then
+        tag="A$(( ++na ))"
+    else
+        tag="B$(( ++nb ))"
+    fi
+    boot_into "$id" "$h" || exit 1
+    got=$(r "cat /proc/1/comm")
+    [ "$got" = "$want" ] || { echo "### ${tag%% *} booted $got, wanted $want" >> "$out"; exit 1; }
+    echo "### $tag $(date +%T)" >> "$out"
+    measure || { echo "### measure failed" >> "$out"; exit 1; }
+done
+echo "### DONE $(date +%T)" >> "$out"
