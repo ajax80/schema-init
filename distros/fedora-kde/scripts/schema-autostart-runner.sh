@@ -1,5 +1,5 @@
 #!/bin/bash
-# schema-init Track B: classic XDG autostart sweep.
+# schema-init Track B: classic XDG autostart sweep, user and system dirs.
 # Plasma 6 defers ~/.config/autostart/*.desktop to xdg-desktop-autostart.target
 # whenever sd_booted()==1 (now native via schema-init PR#10) -- but there is no
 # `systemd --user` to run that target, so the entries are orphaned. We run the
@@ -44,7 +44,15 @@ if [ -n "$_ps" ]; then
     done < "/proc/$_ps/environ"
 fi
 [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "$_sock" ] && export WAYLAND_DISPLAY="$_sock"
-unset _ps _kv _sock
+# Without plasmashell's environ there is no DISPLAY either, and every X11 entry
+# (xembedsniproxy, kaccess) died at launch: take kwin's, the newest X socket
+# this user owns.
+if [ -z "${DISPLAY:-}" ]; then
+    _x=$(find "${SCHEMA_X11_DIR:-/tmp/.X11-unix}" -maxdepth 1 -type s -user "$_uid" -name 'X[0-9]*' \
+        -printf '%T@ %f\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2)
+    [ -n "$_x" ] && export DISPLAY=":${_x#X}"
+fi
+unset _ps _kv _sock _x
 
 # No Xwayland cookie step: Plasma 6 kwin starts Xwayland on demand with no
 # -auth and grants SI:localuser, so there is nothing to merge -- waiting for it
@@ -97,18 +105,43 @@ _argmatch() {
 }
 
 shopt -s nullglob
-for f in "$HOME"/.config/autostart/*.desktop; do
+# The user's dir, then every system config dir (/etc/xdg): stock Plasma runs
+# both, and without the system ones kaccess, DiscoverNotifier, kalendarac,
+# xembedsniproxy and the rest never started here (2026-12-08 DBox bench). The
+# first file of a name wins, so a user copy with Hidden=true turns one off.
+declare -A _seen
+IFS=: read -ra _cfgdirs <<< "${XDG_CONFIG_HOME:-$HOME/.config}:${XDG_CONFIG_DIRS:-/etc/xdg}"
+_entries=()
+for _d in "${_cfgdirs[@]}"; do _entries+=("$_d"/autostart/*.desktop); done
+for f in "${_entries[@]}"; do
     name=${f##*/}
+    [ -n "${_seen[$name]:-}" ] && continue
+    _seen[$name]=1
     val() { grep -m1 "^$1=" "$f" | cut -d= -f2-; }
 
     t=$(val Type); [ -n "$t" ] && [ "$t" != "Application" ] && { echo "skip type=$t $name" >>"$LOG"; continue; }
     [ "$(val Hidden)" = "true" ] && { echo "skip hidden $name" >>"$LOG"; continue; }
     [ "$(val X-GNOME-Autostart-enabled)" = "false" ] && { echo "skip gnome-off $name" >>"$LOG"; continue; }
-    [ "$(val X-KDE-autostart-phase)" = "0" ] && { echo "skip phase0(core) $name" >>"$LOG"; continue; }
 
     only=$(val OnlyShowIn); notin=$(val NotShowIn)
     [ -n "$only" ]  && [[ ";$only;"  != *";KDE;"* ]] && { echo "skip onlyshowin $name" >>"$LOG"; continue; }
     [ -n "$notin" ] && [[ ";$notin;" == *";KDE;"* ]] && { echo "skip notshowin $name" >>"$LOG"; continue; }
+
+    # X-systemd-skip is deliberately not honoured: on stock those entries are
+    # started by Plasma's own systemd --user units, which don't exist here.
+    cond=$(val X-KDE-autostart-condition)
+    if [ -n "$cond" ]; then
+        IFS=: read -r _cf _cg _ck _cd <<< "$cond"
+        # Plasma starts an entry whose condition it can't parse; so do we
+        if [ -z "$_cf" ] || [ -z "$_ck" ] || [ -z "$_cd" ]; then
+            :
+        # --type bool answers in the exit status and prints nothing
+        elif command -v kreadconfig6 >/dev/null 2>&1; then
+            kreadconfig6 --file "$_cf" --group "$_cg" --key "$_ck" --default "$_cd" --type bool
+        else
+            case "${_cd,,}" in true|yes|on|1) ;; *) false ;; esac
+        fi || { echo "skip condition $name ($cond)" >>"$LOG"; continue; }
+    fi
 
     tryexec=$(val TryExec)
     [ -n "$tryexec" ] && ! command -v "$tryexec" >/dev/null 2>&1 && [ ! -x "$tryexec" ] && { echo "skip tryexec $name" >>"$LOG"; continue; }
@@ -131,6 +164,8 @@ for f in "$HOME"/.config/autostart/*.desktop; do
     key=${prog##*/}
     # this user's copy only: root's, sddm's or another login's is not running
     # here. -U (real uid): a setuid program the user started is still theirs.
+    # the watchdog below owns plasmashell's respawn; two would race for the shell
+    [ "$key" = plasmashell ] && { echo "skip plasmashell $name (watchdog owns it)" >>"$LOG"; continue; }
     if [ -n "$prog" ] && { _running "$prog" ||
                            pgrep -U "$_uid" -x "$key" >/dev/null 2>&1; }; then
         echo "skip running $name ($key)" >>"$LOG"; continue

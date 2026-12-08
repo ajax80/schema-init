@@ -14,7 +14,7 @@ unshare -r -p -f --mount-proc true 2>/dev/null \
 T=$(mktemp -d)
 trap '[ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
 
-mkdir -p "$T/home/.config/autostart" "$T/home/.local/bin" "$T/run" "$T/bin"
+mkdir -p "$T/home/.config/autostart" "$T/home/.local/bin" "$T/run" "$T/bin" "$T/xdg/autostart"
 chmod 700 "$T/run"
 printf '#!/bin/sh\nexit 0\n' > "$T/home/.local/bin/schema-plasma-watchdog.sh"
 chmod +x "$T/home/.local/bin/schema-plasma-watchdog.sh"
@@ -27,11 +27,14 @@ printf '[Desktop Entry]\nType=Application\nExec=sh -c "env > %s/seen"\n' "$T" \
 # $1: shell snippet run in the background beside the runner
 run() {
     rm -f "$T/seen"
-    unshare -r -p -f --mount-proc env -i PATH="$PATH" HOME="$T/home" XDG_RUNTIME_DIR="$T/run" \
-        SCHEMA_RUNNER_TICK=0.05 T="$T" RUNNER="$RUNNER" SETUP="$1" sh -c '
+    unshare -r -p -f --mount-proc env -i PATH="$PATH" HOME="$T/home" XDG_RUNTIME_DIR="$T/run" XDG_CONFIG_DIRS="$T/xdg" SCHEMA_X11_DIR="$T/x11" \
+        SCHEMA_RUNNER_TICK=0.05 T="$T" RUNNER="$RUNNER" SETUP="$1" WAITFOR="${2:-}" sh -c '
         (eval "$SETUP") &
         "$RUNNER"
         i=0; while [ ! -s "$T/seen" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+        # the namespace dies with this shell, taking launches not yet run with it
+        i=0; while [ -n "$WAITFOR" ] && [ ! -e "$WAITFOR" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+        sleep 0.3
     '
 }
 
@@ -40,13 +43,46 @@ run 'sleep 3; WAYLAND_DISPLAY=wayland-ps exec "$T/bin/plasmashell"'
 grep -qx 'WAYLAND_DISPLAY=wayland-ps' "$T/seen" 2>/dev/null \
     || { echo "FAIL: slow plasmashell: entry did not get its WAYLAND_DISPLAY"; fail=1; }
 
-run 'python3 -c "import socket,time; s=socket.socket(socket.AF_UNIX); s.bind(\"$T/run/wayland-7\"); time.sleep(30)"'
+mkdir -p "$T/x11"
+run 'python3 -c "import socket,time; a=socket.socket(socket.AF_UNIX); a.bind(\"$T/x11/X3\"); s=socket.socket(socket.AF_UNIX); s.bind(\"$T/run/wayland-7\"); time.sleep(30)"'
 grep -qx 'WAYLAND_DISPLAY=wayland-7' "$T/seen" 2>/dev/null \
     || { echo "FAIL: no plasmashell: entry did not get kwin's socket"; fail=1; }
+grep -qx 'DISPLAY=:3' "$T/seen" 2>/dev/null \
+    || { echo "FAIL: no plasmashell: entry did not get kwin's X display"; fail=1; }
 
 LOG="$T/home/.local/state/schema-user/log/autostart-runner.log"
 [ "$(grep -c '^=== runner start' "$LOG" 2>/dev/null)" = 2 ] \
     || { echo "FAIL: log does not keep both logins ($LOG)"; fail=1; }
+
+# System entries (XDG_CONFIG_DIRS) run too, as stock Plasma runs them; a user
+# file of the same name overrides one; X-systemd-skip is ignored (no systemd
+# --user unit starts those here); X-KDE-autostart-condition is honoured.
+# sh -c: entries sharing one program (touch) would trip the runner's skip-running check
+mark() { printf '[Desktop Entry]\nType=Application\nExec=sh -c "touch %s/launched-%s"\n%b' "$T" "$1" "${2:-}"; }
+mark sys 'X-systemd-skip=true\n' > "$T/xdg/autostart/sys.desktop"
+mark over > "$T/xdg/autostart/over.desktop"
+printf '[Desktop Entry]\nHidden=true\n' > "$T/home/.config/autostart/over.desktop"
+mark condoff 'X-KDE-autostart-condition=testrc:G:K:false\n' > "$T/xdg/autostart/condoff.desktop"
+mark condon 'X-KDE-autostart-condition=testrc:G:K:true\n' > "$T/xdg/autostart/condon.desktop"
+mark condshort 'X-KDE-autostart-condition=testrc:G:K\n' > "$T/xdg/autostart/condshort.desktop"
+printf '[Desktop Entry]\nType=Application\nExec=plasmashell\n' > "$T/xdg/autostart/org.kde.plasmashell.desktop"
+if command -v kreadconfig6 >/dev/null; then
+    printf '[G]\nK=true\n' > "$T/home/.config/testrc2"
+    mark condrc 'X-KDE-autostart-condition=testrc2:G:K:false\n' > "$T/xdg/autostart/condrc.desktop"
+fi
+rm -f "$T"/launched-*
+run 'WAYLAND_DISPLAY=wayland-ps exec "$T/bin/plasmashell"' "$T/launched-sys"
+[ -e "$T/launched-sys" ] || { echo "FAIL: system autostart entry (X-systemd-skip) did not launch"; fail=1; }
+[ ! -e "$T/launched-over" ] || { echo "FAIL: user Hidden=true file did not override the system entry"; fail=1; }
+[ ! -e "$T/launched-condoff" ] || { echo "FAIL: entry whose condition defaults false launched"; fail=1; }
+[ -e "$T/launched-condshort" ] || { echo "FAIL: entry with a 3-field condition did not launch"; fail=1; }
+[ -e "$T/launched-condon" ] || { echo "FAIL: entry whose condition defaults true did not launch"; fail=1; }
+if command -v kreadconfig6 >/dev/null; then
+    [ -e "$T/launched-condrc" ] || { echo "FAIL: condition set true in the user's rc file did not launch"; fail=1; }
+fi
+grep -q "skip plasmashell org.kde.plasmashell.desktop" "$LOG" \
+    || { echo "FAIL: runner did not leave plasmashell alone"; fail=1; }
+rm -f "$T/xdg/autostart/"*.desktop "$T/home/.config/autostart/over.desktop"
 
 # "skip running" means running for this user: another uid's copy of the same
 # program (root's, sddm's, a second login's) must not stop it starting here.
@@ -64,7 +100,7 @@ if unshare -r --map-auto -p -f --mount-proc true 2>/dev/null; then
     run_agent() {
         rm -f "$T"/launched.* "$T/seen" "$T/agent-up"
         : > "$LOG"
-        unshare -r --map-auto -p -f --mount-proc env -i PATH="$PATH" HOME="$T/home" XDG_RUNTIME_DIR="$T/run" \
+        unshare -r --map-auto -p -f --mount-proc env -i PATH="$PATH" HOME="$T/home" XDG_RUNTIME_DIR="$T/run" XDG_CONFIG_DIRS="$T/xdg" SCHEMA_X11_DIR="$T/x11" \
             SCHEMA_RUNNER_TICK=0.05 T="$T" RUNNER="$RUNNER" AS="$1" PRE="${2:-$T/bin/agent}" sh -c '
             WAYLAND_DISPLAY=wayland-ps "$T/bin/plasmashell" &
             setpriv --reuid "$AS" --regid "$AS" --clear-groups $PRE &
@@ -93,5 +129,5 @@ else
     echo "SKIP: autostart runner, other user's process (no subordinate uids)"
 fi
 
-[ $fail -eq 0 ] && echo "PASS: autostart runner waits for plasmashell, falls back to kwin socket, skips only its own user's copy of the same program"
+[ $fail -eq 0 ] && echo "PASS: autostart runner waits for plasmashell, falls back to kwin socket, runs system entries, skips only its own user's copy of the same program"
 exit $fail
