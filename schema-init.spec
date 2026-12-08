@@ -82,6 +82,7 @@ make install-wizard DESTDIR=%{buildroot} PREFIX=%{_prefix} SYSCONFDIR=%{_sysconf
 make install-analyze DESTDIR=%{buildroot} PREFIX=%{_prefix}
 install -Dm0755 scripts/schema-bootok %{buildroot}%{_bindir}/schema-bootok
 install -Dm0644 services/schema-verify-baseline.svc %{buildroot}%{_sysconfdir}/schema-init/services/schema-verify-baseline.svc
+install -Dm0644 services/selinux-autorelabel-mark.svc %{buildroot}%{_sysconfdir}/schema-init/services/selinux-autorelabel-mark.svc
 install -Dm0755 scripts/schema-doctor.py %{buildroot}/usr/local/bin/schema-doctor
 install -Dm0755 scripts/schema-logind.py %{buildroot}/usr/local/bin/schema-logind.py
 install -Dm0755 scripts/schema-systemd1.py %{buildroot}/usr/local/bin/schema-systemd1.py
@@ -350,6 +351,8 @@ if [ -f "$r.svc.skipped" ] && [ ! -e "$r.svc" ] &&
    %{_bindir}/schema-import selinux-autorelabel-mark >/dev/null 2>&1 && [ -e "$r.svc" ]; then
     rm -f "$r.svc.skipped"
 fi
+# The core package ships the .svc now; an import that skipped it left a note.
+[ -e "$r.svc" ] && rm -f "$r.svc.skipped"
 
 %transfiletriggerin migrate -- /usr/bin/systemctl
 if [ ! -L /usr/bin/systemctl ] && [ -f /usr/bin/systemctl ]; then
@@ -545,6 +548,7 @@ fi
 %{_bindir}/schema-snapshot
 %{_bindir}/schema-bootok
 %config(noreplace) %{_sysconfdir}/schema-init/services/schema-verify-baseline.svc
+%config(noreplace) %{_sysconfdir}/schema-init/services/selinux-autorelabel-mark.svc
 %{_bindir}/schema-analyze
 /usr/local/bin/schema-doctor
 /usr/local/bin/schema-recorder-earlyoom

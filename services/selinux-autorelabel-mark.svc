@@ -1,0 +1,19 @@
+name=selinux-autorelabel-mark
+# schema-init loads no SELinux policy, so files written while it is PID 1 get
+# no label. This marks the disk so the next systemd boot relabels it (Fedora's
+# selinux-autorelabel-generator) instead of running permissive on unlabeled
+# files: an AVC per second, setroubleshoot spawning, /etc/passwd with no label
+# (Eli 2026-12-07). It shipped only as an import in -migrate, so installs
+# without that package never had it. A no-op where /etc/selinux is absent.
+exec=/bin/touch
+args=/.autorelabel
+oneshot=1
+no_restart=1
+needs_root=1
+critical=0
+no_new_privs=0
+private_tmp=0
+protect_system=0
+protect_home=0
+condition=path_is_dir:/etc/selinux
+condition=path_exists:!/.autorelabel
