@@ -44,7 +44,15 @@ if [ -n "$_ps" ]; then
     done < "/proc/$_ps/environ"
 fi
 [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "$_sock" ] && export WAYLAND_DISPLAY="$_sock"
-unset _ps _kv _sock
+# Without plasmashell's environ there is no DISPLAY either, and every X11 entry
+# (xembedsniproxy, kaccess) died at launch: take kwin's, the newest X socket
+# this user owns.
+if [ -z "${DISPLAY:-}" ]; then
+    _x=$(find "${SCHEMA_X11_DIR:-/tmp/.X11-unix}" -maxdepth 1 -type s -user "$_uid" -name 'X[0-9]*' \
+        -printf '%T@ %f\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2)
+    [ -n "$_x" ] && export DISPLAY=":${_x#X}"
+fi
+unset _ps _kv _sock _x
 
 # No Xwayland cookie step: Plasma 6 kwin starts Xwayland on demand with no
 # -auth and grants SI:localuser, so there is nothing to merge -- waiting for it
@@ -124,11 +132,14 @@ for f in "${_entries[@]}"; do
     cond=$(val X-KDE-autostart-condition)
     if [ -n "$cond" ]; then
         IFS=: read -r _cf _cg _ck _cd <<< "$cond"
+        # Plasma starts an entry whose condition it can't parse; so do we
+        if [ -z "$_cf" ] || [ -z "$_ck" ] || [ -z "$_cd" ]; then
+            :
         # --type bool answers in the exit status and prints nothing
-        if command -v kreadconfig6 >/dev/null 2>&1; then
+        elif command -v kreadconfig6 >/dev/null 2>&1; then
             kreadconfig6 --file "$_cf" --group "$_cg" --key "$_ck" --default "$_cd" --type bool
         else
-            [ "$_cd" = true ]
+            case "${_cd,,}" in true|yes|on|1) ;; *) false ;; esac
         fi || { echo "skip condition $name ($cond)" >>"$LOG"; continue; }
     fi
 
