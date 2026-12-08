@@ -187,4 +187,11 @@ tests/livetest/bench-summary dbox.txt
 - **Target:** passwordless sudo, `grub2-set-default`. `BENCH_STOCK_HOST` gives the address the target answers on under stock, if different.
 - **What is recorded:** boot_id, kernel, cmdline, SELinux state and PID 1 hash. Also process start times (start, not readiness), init-stack and whole-box PSS, the full `/proc/meminfo` breakdown, zram, journal size, and context switches summed over every thread (context switches, not wake-ups). An indented manifest of every process follows each record. It includes command lines, so check it before publishing raw files.
 - **Summary:** `bench-summary` prints median, range and n per metric for each side. It exits non-zero on an unfinished run, a missing required metric, a duplicate boot, a failed PSS read, a side whose kernel/cmdline/SELinux/init changed mid-run, or A and B on different kernels. `--allow-incomplete` prints anyway.
+- **Desktop readiness:** `bench-ready` records three boot-clock times in `$XDG_RUNTIME_DIR/bench-ready`: `ready_wayland` (the compositor accepts a connection), `ready_shell` (plasmashell answers a D-Bus Ping), and `ready_frame` (the compositor reports a test window's first frame as presented). It is started from `~/.config/plasma-workspace/env/`, which both inits source before the compositor, so both sides launch it at the same point. `bench-summary` requires `ready_frame`. It does not measure whether the desktop accepts input, and plasmashell may answer the Ping before its desktop is fully drawn. Install it for a run only:
+  ```
+  make -f tests/livetest/bench-ready.mk            # on a Fedora build host with wayland-devel + wayland-protocols-devel
+  scp tests/livetest/bench-ready target:/tmp/ && ssh target sudo install -m755 /tmp/bench-ready /usr/local/bin/
+  scp tests/livetest/00-bench-ready.sh target:.config/plasma-workspace/env/
+  # afterwards: rm /usr/local/bin/bench-ready ~/.config/plasma-workspace/env/00-bench-ready.sh
+  ```
 - **SELinux:** schema-init loads no policy yet (#644). For a controlled comparison, add a stock entry with `selinux=0` and run it as A, alongside the enforcing stock baseline.

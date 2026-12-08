@@ -138,6 +138,20 @@ print("kwin=%s plasmashell=%s desktop_kioworker=%s" % (
     earliest(ps, r"^(/usr/bin/)?plasmashell( |$)"),
     earliest(ps, r"kioworker.*desktop\.so")))
 
+# bench-ready (tests/livetest/bench-ready.c) leaves its timestamps in the
+# session user's runtime dir. If several users have one, the earliest frame wins.
+ready = []
+for d in sorted(os.listdir("/run/user")) if os.path.isdir("/run/user") else []:
+    try:
+        r = dict(l.split("=", 1) for l in read(f"/run/user/{d}/bench-ready").split())
+    except (OSError, ValueError):
+        continue
+    ready.append(r)
+ready.sort(key=lambda r: float(r.get("ready_frame", "inf")))
+r = ready[0] if ready else {}
+print(" ".join(f"{k}={r.get(k, '-')}" for k in ("ready_wayland", "ready_shell", "ready_frame"))
+      + f" ready_files={len(ready)}")
+
 mem = {}
 fails = 0
 for pid in ps:
