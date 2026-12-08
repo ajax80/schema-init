@@ -7,6 +7,8 @@ name=selinux-autorelabel-mark
 # without that package never had it. A no-op where /etc/selinux is absent.
 exec=/bin/touch
 args=/.autorelabel
+# After fstab: / may only be writable then, and a oneshot is not retried.
+dep=mount-fstab
 oneshot=1
 no_restart=1
 needs_root=1
