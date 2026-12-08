@@ -6,11 +6,11 @@
 #   bench-summary RAW [--allow-incomplete]
 import re, statistics as st, sys
 
-REQUIRED = ["boot_id", "init", "init_sha", "kernel", "selinux", "cmdline", "kwin", "plasmashell",
+REQUIRED = ["ready_frame", "boot_id", "init", "init_sha", "kernel", "selinux", "cmdline", "kwin", "plasmashell",
             "earliest_surviving_pid1_child", "stack_pss_kb", "pid1_pss_kb", "unavail_kib",
             "stack_ctxt_per_s", "system_ctxt_per_s", "pss_read_failures"]
 SAME = ["init", "init_sha", "kernel", "selinux", "cmdline"]
-METRICS = ["earliest_surviving_pid1_child", "kwin", "plasmashell", "desktop_kioworker",
+METRICS = ["ready_wayland", "ready_shell", "ready_frame", "earliest_surviving_pid1_child", "kwin", "plasmashell",
            "stack_procs", "stack_threads", "stack_pss_kb", "pid1_pss_kb", "all_pss_kb",
            "unavail_kib", "slab_kib", "journal_kib", "user_procs", "load1",
            "stack_ctxt_per_s", "system_ctxt_per_s"]
