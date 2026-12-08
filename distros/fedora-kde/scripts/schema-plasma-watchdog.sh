@@ -61,7 +61,11 @@ spin_pid=""; spin_prev=0; spin_hot=0; spin_reported=""
 
 spin_check() {
     local pid=$1 t
-    t=$(awk '{print $14+$15}' "/proc/$pid/task/$pid/stat" 2>/dev/null) || return
+    # read, not awk: this runs every pass, and a fork per pass is idle wakeups.
+    # Fields 14+15 (utime+stime); comm is plasmashell, no spaces to shift them.
+    local st
+    read -r -a st 2>/dev/null < "/proc/$pid/task/$pid/stat" || return
+    t=$(( st[13] + st[14] ))
     if [ "$pid" != "$spin_pid" ]; then
         spin_pid=$pid; spin_prev=$t; spin_hot=0; return
     fi
@@ -97,9 +101,20 @@ spin_check() {
         "Plasma panel is spinning" "plasmashell main thread pinned at 100% for 60s. Evidence saved to $f" &
 }
 
+# Cached pids, rechecked by owner and /proc/PID/comm with the read builtin: two pgreps
+# every 5s were most of this script's idle wakeups. A recycled pid would have
+# another comm; a pgrep only runs when the cached one stops matching.
+# -O: owned by us, as pgrep -U was; a greeter's kwin could reuse the pid.
+is_comm() { local c; [ -O /proc/"$1" ] && read -r c 2>/dev/null < /proc/"$1"/comm && [ "$c" = "$2" ]; }
+kwin=""; psh=""
 while sleep 5; do
-    pgrep -U "$_uid" -x kwin_wayland >/dev/null 2>&1 || { echo "compositor gone, exit $(date)" >>"$WD_LOG"; break; }
-    psh=$(pgrep -U "$_uid" -x plasmashell | head -1)
+    if [ -z "$kwin" ] || ! is_comm "$kwin" kwin_wayland; then
+        kwin=$(pgrep -U "$_uid" -x kwin_wayland | head -1)
+        [ -n "$kwin" ] || { echo "compositor gone, exit $(date)" >>"$WD_LOG"; break; }
+    fi
+    if [ -z "$psh" ] || ! is_comm "$psh" plasmashell; then
+        psh=$(pgrep -U "$_uid" -x plasmashell | head -1)
+    fi
     if [ -n "$psh" ]; then
         spin_check "$psh"
         continue
