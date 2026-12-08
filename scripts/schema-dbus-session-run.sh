@@ -139,45 +139,45 @@ fi
 # the old $XDG_RUNTIME_DIR/bus socket open (found 2026-09-22, SP4 cutover).
 SESSION_PID=$$
 if [ -n "$BROKER_PID" ] || [ -n "$STOCK_PID" ]; then
+    # One background waiter for two jobs, both on $$ (preserved across the exec
+    # below), never $PPID: in this subshell $PPID is root's runuser, so kill -0
+    # reads EPERM as "gone" (the 2026-09-22 SP4 black screen) and a recovery kill
+    # lands nowhere. (Crystal)
+    #  1. If the broker (or the stock fallback) dies while the session lives,
+    #     kill the session so the autologin loop's crash-restart re-forks kwin
+    #     and this script with a fresh broker. Nothing else notices a dead bus:
+    #     kwin stays up and every app holds a dead connection (2026-09-22).
+    #  2. Once the session command is gone, reap the broker/fallback. Otherwise
+    #     every crash-restart orphaned a schema-dbus still holding the old
+    #     $XDG_RUNTIME_DIR/bus socket (2026-09-22, SP4 cutover).
+    # util-linux waitpid blocks on pidfds: no wakeups while idle, where the old
+    # sleep 1 / sleep 2 loops cost 1.5 wakeups/s. The /proc loops stay as the
+    # fallback and as the check: waitpid returning early (old util-linux, or a
+    # pid already gone: -c and -e cannot be combined) just falls into them.
+    # alive: a zombie counts as gone. The broker is a child of the exec'd
+    # session command, which need not reap it, so a dead broker can sit in
+    # /proc as Z forever and a bare [ -d /proc/PID ] never sees it die.
+    # read, not cut: no fork per check. Fields 1-3 are pid (comm) state; no
+    # spaces in the comm of anything watched here.
+    alive() {
+        _st=
+        read -r _ _ _st _ 2>/dev/null < /proc/"$1"/stat && [ "$_st" != Z ]
+    }
     (
-        # $$ is this script's own PID -- preserved across the exec below, so
-        # this fires exactly once the session command itself is gone. NOT
-        # $PPID: in a subshell $PPID is the *parent* (runuser, uid 0), and
-        # `kill -0` on a root pid from this uid-1000 subshell returns EPERM,
-        # which the loop below read as "session gone" -> it killed the broker
-        # ~1s into every boot. That is the 2026-09-22 SP4 black screen: dead
-        # bus, stale socket, every KF6 app aborting on connect. (Crystal)
         session_pid=$SESSION_PID
-        while [ -d /proc/"$session_pid" ]; do
+        watch_pid=${BROKER_PID:-$STOCK_PID}
+        have_waitpid=; command -v waitpid >/dev/null 2>&1 && have_waitpid=1
+        [ -n "$have_waitpid" ] && waitpid -c 1 "$session_pid" "$watch_pid" >/dev/null 2>&1
+        while alive "$session_pid" && alive "$watch_pid"; do
+            sleep 2
+        done
+        alive "$watch_pid" || kill "$session_pid" 2>/dev/null
+        [ -n "$have_waitpid" ] && waitpid -e "$session_pid" >/dev/null 2>&1
+        while alive "$session_pid"; do
             sleep 1
         done
         [ -n "$BROKER_PID" ] && kill "$BROKER_PID" 2>/dev/null
         [ -n "$STOCK_PID" ] && kill "$STOCK_PID" 2>/dev/null
-    ) &
-
-    # Nothing previously monitored the broker's own health once the session
-    # was up -- if it (or the stock fallback) dies mid-session but kwin stays
-    # alive, every session app is left holding a dead bus connection with no
-    # automatic recovery (found the hard way on the first reboot of the SP4
-    # cutover 2026-09-22: schema-dbus died independently mid-boot, kwin never
-    # noticed, and bringing plasmashell back up took hand recovery). Watch
-    # the broker's PID here too; if it disappears while the session is still
-    # up, kill the session so the autologin loop's normal crash-restart path
-    # (re-forks kwin, re-runs this whole script, starts a fresh broker with a
-    # correct env) takes over instead of leaving a half-dead session running.
-    (
-        # Same $$-not-$PPID rule as above, and for a second reason: the
-        # recovery `kill` has to land on a pid this uid can signal. Killing
-        # $PPID (root runuser) was EPERM -> silent no-op -> a broker death
-        # left the session half-alive forever with no respawn. $$ is
-        # ajax80-owned, and killing it exits the session command so the
-        # autologin loop's crash-restart path takes over. (Crystal)
-        session_pid=$SESSION_PID
-        watch_pid=${BROKER_PID:-$STOCK_PID}
-        while [ -d /proc/"$session_pid" ] && [ -d /proc/"$watch_pid" ]; do
-            sleep 2
-        done
-        [ -d /proc/"$watch_pid" ] || kill "$session_pid" 2>/dev/null
     ) &
 fi
 
