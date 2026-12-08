@@ -14,6 +14,7 @@
 # boot); balanced random blocks spread that carryover over both sides. The seed
 # and the whole sequence go in the header so the order can be checked.
 set -u
+(( $# >= 5 )) || { echo "usage: $0 OUT ROUNDS STOCK_ID SCHEMA_ID [ssh-opts...] HOST" >&2; exit 2; }
 out=$1 rounds=$2 stock=$3 schema=$4; shift 4
 (( rounds > 0 && rounds % 2 == 0 )) || { echo "ROUNDS must be even and > 0" >&2; exit 2; }
 ssh_opts=(-o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o BatchMode=yes "${@:1:$#-1}")
@@ -22,9 +23,10 @@ stock_host=${BENCH_STOCK_HOST:-$schema_host}
 host=$schema_host
 here=$(cd "$(dirname "$0")" && pwd)
 settle=${BENCH_SETTLE_SEC:-240}
+idle=${BENCH_IDLE_SEC:-60}
 seed=${BENCH_SEED:-$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')}
 
-r() { timeout 120 ssh "${ssh_opts[@]}" "$host" "$@"; }
+r() { timeout "${tmo:-120}" ssh "${ssh_opts[@]}" "$host" "$@"; }
 
 wait_down() { for _ in $(seq 1 120); do r true 2>/dev/null || return 0; sleep 2; done; return 1; }
 wait_up()   { for _ in $(seq 1 150); do r true 2>/dev/null && return 0; sleep 4; done; return 1; }
@@ -50,7 +52,7 @@ measure() {
     [ "$up" -lt "$settle" ] && sleep $(( settle - up ))
     r "cat > /tmp/bench-metrics && chmod +x /tmp/bench-metrics" < "$here/bench-metrics" || return 1
     # Collector status checked on its own: a pipeline after it would hide a failure.
-    r "sudo -n /tmp/bench-metrics" >> "$out" || return 1
+    tmo=$(( idle + 180 )) r "sudo -n env BENCH_IDLE_SEC=$idle /tmp/bench-metrics" >> "$out" || return 1
     if [ "$(r "cat /proc/1/comm")" = systemd ]; then
         r "systemd-analyze time 2>/dev/null | head -1" >> "$out"
     fi
@@ -66,7 +68,13 @@ warm=AB; (( RANDOM % 2 )) && warm=BA
 r true 2>/dev/null || host=$stock_host
 orig=$(r "sudo -n grub2-editenv list" | sed -n 's/^saved_entry=//p')
 [ -n "$orig" ] || { echo "cannot read saved_entry on the target" >&2; exit 1; }
-trap 'for host in "$schema_host" "$stock_host"; do r "sudo -n grub2-set-default '"'$orig'"'" >/dev/null 2>&1 && break; done' EXIT
+restore() {
+    for host in "$schema_host" "$stock_host"; do
+        r "sudo -n grub2-set-default '$orig'" >/dev/null 2>&1 && return
+    done
+    echo "### could not restore saved_entry: run grub2-set-default '$orig' on the target" | tee -a "$out" >&2
+}
+trap restore EXIT
 echo "# $(date -Is) rounds=$rounds stock=$stock schema=$schema settle=${settle}s target=$schema_host stock_target=$stock_host" >> "$out"
 echo "# seed=$seed warmup=$warm sequence=$seq_ restore=$orig bench_metrics_sha=$(sha256sum < "$here/bench-metrics" | cut -c1-16)" >> "$out"
 na=0 nb=0

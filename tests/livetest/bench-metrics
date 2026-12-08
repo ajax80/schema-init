@@ -142,7 +142,8 @@ mem = {}
 fails = 0
 for pid in ps:
     mem[pid] = pss_rss_kb(pid)
-    fails += mem[pid][0] is None
+    # A process that exited since procs() is churn, not a failed read.
+    fails += mem[pid][0] is None and os.path.exists(f"/proc/{pid}")
 stack = sorted(pid for pid, p in ps.items() if is_stack(pid, p))
 pss = sum(mem[p][0] or 0 for p in stack)
 rss = sum(mem[p][1] or 0 for p in stack)
@@ -172,15 +173,20 @@ print(f"journal_kib={du_kb('/var/log/journal') + du_kb('/run/log/journal')}")
 b_thr = thread_ctxt(stack)
 b_sys = sys_ctxt()
 t0 = time.monotonic()
+t0_ticks = float(read("/proc/uptime").split()[0]) * TCK
 time.sleep(IDLE_SEC)
 a_sys = sys_ctxt()
 elapsed = time.monotonic() - t0
 ps2 = procs()
 stack2 = [pid for pid, p in ps2.items() if is_stack(pid, p)]
 a_thr = thread_ctxt(stack2)
-d = sum(n - b_thr.get(k, 0) for k, n in a_thr.items())
+# A thread missing from the first snapshot counts from zero only if it started
+# inside the window; an older one (a process that exec'd into a stack name)
+# would add its lifetime total.
+new = {k for k in a_thr if k not in b_thr and k[1] >= t0_ticks}
+d = sum(n - b_thr[k] for k, n in a_thr.items() if k in b_thr) + sum(a_thr[k] for k in new)
 gone = sum(1 for k in b_thr if k not in a_thr)
-born = sum(1 for k in a_thr if k not in b_thr)
+born = len(new)
 print(f"stack_ctxt_per_s={d / elapsed:.2f} system_ctxt_per_s={(a_sys - b_sys) / elapsed:.1f} "
       f"idle_elapsed_s={elapsed:.1f} stack_threads_exited={gone} stack_threads_started={born}")
 

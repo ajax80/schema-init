@@ -23,7 +23,9 @@ for line in open(path):
     if line.startswith("###"):
         cur = None
         m = re.match(r"### ([AB])(\d+)\b", line)
-        if m and m.group(2) != "0":
+        if "booted" in line:
+            errors.append(f"run note: {line.strip()}")
+        elif m and m.group(2) != "0":
             side, n = m.group(1), int(m.group(2))
             if n in seen[side]:
                 errors.append(f"{side}{n} recorded twice")
@@ -54,6 +56,8 @@ for side, rs in recs.items():
         if r.get("pss_read_failures", "0") not in ("0", "-"):
             errors.append(f"{r['_tag']}: {r['pss_read_failures']} smaps_rollup reads failed")
         b = r.get("boot_id")
+        if b in (None, "-"):
+            continue
         if b in boot_ids:
             errors.append(f"{r['_tag']}: same boot_id as {boot_ids[b]}")
         boot_ids[b] = r["_tag"]
@@ -64,6 +68,19 @@ for side, rs in recs.items():
 
 def fmt(x):
     return f"{x:.0f}" if abs(x) >= 1000 else f"{x:.2f}".rstrip("0").rstrip(".")
+
+
+# The A/B premise: one kernel, one cmdline apart from the init and SELinux choice.
+def base_cmdline(c):
+    return "|".join(w for w in (c or "").split("|") if not w.startswith(("init=", "selinux=", "enforcing=")))
+
+
+if recs["A"] and recs["B"]:
+    a0, b0 = recs["A"][0], recs["B"][0]
+    if a0.get("kernel") != b0.get("kernel"):
+        errors.append(f"A and B booted different kernels: {a0.get('kernel')} / {b0.get('kernel')}")
+    if base_cmdline(a0.get("cmdline")) != base_cmdline(b0.get("cmdline")):
+        errors.append("A and B cmdlines differ beyond init=/selinux=/enforcing=")
 
 
 for side in "AB":
