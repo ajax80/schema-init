@@ -191,7 +191,7 @@ tests/livetest/bench-summary dbox.txt
   ```
   make -f tests/livetest/bench-ready.mk            # on a Fedora build host with wayland-devel + wayland-protocols-devel
   scp tests/livetest/bench-ready target:/tmp/ && ssh target sudo install -m755 /tmp/bench-ready /usr/local/bin/
-  scp tests/livetest/00-bench-ready.sh target:.config/plasma-workspace/env/
+  ssh target mkdir -p .config/plasma-workspace/env && scp tests/livetest/00-bench-ready.sh target:.config/plasma-workspace/env/
   # afterwards: rm /usr/local/bin/bench-ready ~/.config/plasma-workspace/env/00-bench-ready.sh
   ```
 - **SELinux:** schema-init loads no policy yet (#644). For a controlled comparison, add a stock entry with `selinux=0` and run it as A, alongside the enforcing stock baseline.

@@ -90,9 +90,9 @@ static const struct wp_presentation_listener pres_listener = { clock_id };
 
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t v)
 {
-	(void)d; (void)v;
+	(void)d;
 	if (!strcmp(iface, wl_compositor_interface.name))
-		compositor = wl_registry_bind(r, name, &wl_compositor_interface, 4);
+		compositor = wl_registry_bind(r, name, &wl_compositor_interface, v < 4 ? v : 4);
 	else if (!strcmp(iface, wl_shm_interface.name))
 		shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (!strcmp(iface, xdg_wm_base_interface.name)) {
@@ -157,11 +157,15 @@ static const struct xdg_surface_listener xs_listener = { xs_configure };
 static struct wl_buffer *make_buffer(void)
 {
 	int fd = memfd_create("bench-ready", MFD_CLOEXEC);
-	if (fd < 0 || ftruncate(fd, W * H * 4) < 0)
+	if (fd < 0)
 		return NULL;
-	uint32_t *px = mmap(NULL, W * H * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (px == MAP_FAILED)
+	uint32_t *px = MAP_FAILED;
+	if (ftruncate(fd, W * H * 4) == 0)
+		px = mmap(NULL, W * H * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (px == MAP_FAILED) {
+		close(fd);
 		return NULL;
+	}
 	for (int i = 0; i < W * H; i++)
 		px[i] = 0xff2080ff;
 	munmap(px, W * H * 4);
@@ -178,6 +182,41 @@ static void nap(void)
 	nanosleep(&ts, NULL);
 }
 
+static int has_frame(void)
+{
+	char buf[256] = "";
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return 0;
+	size_t n = fread(buf, 1, sizeof buf - 1, f);
+	buf[n] = 0;
+	fclose(f);
+	return strstr(buf, "ready_frame=") != NULL;
+}
+
+// Connected means a compositor answered a roundtrip: stock's
+// kwin_wayland_wrapper holds wayland-0 before kwin runs, so a bare connect()
+// would succeed earlier on stock than on schema.
+static struct wl_display *connect_live(double deadline)
+{
+	for (;;) {
+		struct wl_display *d = wl_display_connect(NULL);
+		if (d && wl_display_roundtrip(d) >= 0)
+			return d;
+		if (d)
+			wl_display_disconnect(d);
+		if (now(CLOCK_BOOTTIME) > deadline)
+			return NULL;
+		nap();
+	}
+}
+
+static void reset_globals(void)
+{
+	compositor = NULL; shm = NULL; wm_base = NULL; presentation = NULL;
+	surface = NULL; buffer = NULL; configured = 0; done = 0;
+}
+
 int main(void)
 {
 	const char *rt = getenv("XDG_RUNTIME_DIR");
@@ -186,24 +225,35 @@ int main(void)
 		return 2;
 	}
 	snprintf(path, sizeof path, "%s/bench-ready", rt);
-	write_result();   // truncate whatever a previous run left
+	// A later launch in the same boot (plasma restart, relogin) must not
+	// replace the boot's result. /run/user is tmpfs, so a file is this boot's.
+	if (has_frame())
+		return 0;
+	write_result();   // truncate a partial file from a replaced probe
 	const char *lim = getenv("BENCH_READY_LIMIT");
 	double deadline = now(CLOCK_BOOTTIME) + (lim ? atof(lim) : 300);
 
+	// schema-init's first session attempt can die and respawn; a compositor
+	// that goes away sends us back here, and the timestamps restart with the
+	// compositor that survives.
+	struct wl_display *dpy;
+again:
+	reset_globals();
+	t_wayland = t_shell = -1;
 	// Env scripts run before the compositor, so WAYLAND_DISPLAY is usually
 	// unset here; libwayland then tries wayland-0, which is what kwin makes.
-	struct wl_display *dpy;
-	while (!(dpy = wl_display_connect(NULL))) {
-		if (now(CLOCK_BOOTTIME) > deadline)
-			goto out;
-		nap();
-	}
+	if (!(dpy = connect_live(deadline)))
+		goto out;
 	t_wayland = now(CLOCK_BOOTTIME);
 	write_result();
 
 	while (!shell_answers()) {
 		if (now(CLOCK_BOOTTIME) > deadline)
 			goto out;
+		if (wl_display_roundtrip(dpy) < 0) {
+			wl_display_disconnect(dpy);
+			goto again;
+		}
 		nap();
 	}
 	t_shell = now(CLOCK_BOOTTIME);
@@ -211,8 +261,10 @@ int main(void)
 
 	struct wl_registry *reg = wl_display_get_registry(dpy);
 	wl_registry_add_listener(reg, &reg_listener, NULL);
-	wl_display_roundtrip(dpy);
-	wl_display_roundtrip(dpy);   // second pass: presentation clock_id
+	if (wl_display_roundtrip(dpy) < 0 || wl_display_roundtrip(dpy) < 0) {   // 2nd: presentation clock_id
+		wl_display_disconnect(dpy);
+		goto again;
+	}
 	if (!compositor || !shm || !wm_base || !presentation || !(buffer = make_buffer())) {
 		fprintf(stderr, "bench-ready: compositor lacks a required global\n");
 		goto out;
@@ -228,16 +280,25 @@ int main(void)
 	struct pollfd pfd = { wl_display_get_fd(dpy), POLLIN, 0 };
 	while (!done && now(CLOCK_BOOTTIME) <= deadline) {
 		while (wl_display_prepare_read(dpy) != 0)
-			wl_display_dispatch_pending(dpy);
+			if (wl_display_dispatch_pending(dpy) < 0)
+				break;
+		if (wl_display_get_error(dpy)) {
+			wl_display_disconnect(dpy);
+			goto again;
+		}
 		wl_display_flush(dpy);
 		if (poll(&pfd, 1, 100) > 0) {
-			if (wl_display_read_events(dpy) < 0)
-				break;
+			if (wl_display_read_events(dpy) < 0) {
+				wl_display_disconnect(dpy);
+				goto again;
+			}
 		} else {
 			wl_display_cancel_read(dpy);
 		}
-		if (wl_display_dispatch_pending(dpy) < 0)
-			break;
+		if (wl_display_dispatch_pending(dpy) < 0) {
+			wl_display_disconnect(dpy);
+			goto again;
+		}
 	}
 	xdg_toplevel_destroy(top);
 	xdg_surface_destroy(xs);

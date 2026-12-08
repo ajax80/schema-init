@@ -143,13 +143,14 @@ print("kwin=%s plasmashell=%s desktop_kioworker=%s" % (
 ready = []
 for d in sorted(os.listdir("/run/user")) if os.path.isdir("/run/user") else []:
     try:
-        r = dict(l.split("=", 1) for l in read(f"/run/user/{d}/bench-ready").split())
+        r = {k: float(v) for k, v in (l.split("=", 1) for l in read(f"/run/user/{d}/bench-ready").split())}
     except (OSError, ValueError):
         continue
-    ready.append(r)
-ready.sort(key=lambda r: float(r.get("ready_frame", "inf")))
+    if r:   # the probe truncates the file at start: empty means nothing recorded yet
+        ready.append(r)
+ready.sort(key=lambda r: r.get("ready_frame", float("inf")))
 r = ready[0] if ready else {}
-print(" ".join(f"{k}={r.get(k, '-')}" for k in ("ready_wayland", "ready_shell", "ready_frame"))
+print(" ".join(f"{k}={r[k]:.1f}" if k in r else f"{k}=-" for k in ("ready_wayland", "ready_shell", "ready_frame"))
       + f" ready_files={len(ready)}")
 
 mem = {}
