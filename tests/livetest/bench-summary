@@ -1,0 +1,108 @@
+#!/usr/bin/python3
+# Summarize a bench-ab.sh raw file: per-side median and range, with n per
+# metric. Strict by default: an unfinished run, a duplicate or missing boot, a
+# missing required metric, or a side whose kernel/cmdline/SELinux/init binary
+# changed mid-run is an error, not a quietly smaller sample.
+#   bench-summary RAW [--allow-incomplete]
+import re, statistics as st, sys
+
+REQUIRED = ["boot_id", "init", "init_sha", "kernel", "selinux", "cmdline", "kwin", "plasmashell",
+            "earliest_surviving_pid1_child", "stack_pss_kb", "pid1_pss_kb", "unavail_kib",
+            "stack_ctxt_per_s", "system_ctxt_per_s", "pss_read_failures"]
+SAME = ["init", "init_sha", "kernel", "selinux", "cmdline"]
+METRICS = ["earliest_surviving_pid1_child", "kwin", "plasmashell", "desktop_kioworker",
+           "stack_procs", "stack_threads", "stack_pss_kb", "pid1_pss_kb", "all_pss_kb",
+           "unavail_kib", "slab_kib", "journal_kib", "user_procs", "load1",
+           "stack_ctxt_per_s", "system_ctxt_per_s"]
+
+path = sys.argv[1]
+strict = "--allow-incomplete" not in sys.argv
+errors, recs, done, cur = [], {"A": [], "B": []}, False, None
+seen = {"A": set(), "B": set()}
+for line in open(path):
+    if line.startswith("###"):
+        cur = None
+        m = re.match(r"### ([AB])(\d+)\b", line)
+        if "booted" in line:
+            errors.append(f"run note: {line.strip()}")
+        elif m and m.group(2) != "0":
+            side, n = m.group(1), int(m.group(2))
+            if n in seen[side]:
+                errors.append(f"{side}{n} recorded twice")
+            seen[side].add(n)
+            cur = {"_tag": f"{side}{n}"}
+            recs[side].append(cur)
+        elif line.startswith("### DONE"):
+            done = True
+        elif not m:
+            errors.append(f"run note: {line.strip()}")
+        continue
+    if cur is None or line.startswith((" ", "#")):
+        continue   # manifest lines, header, systemd-analyze go unparsed
+    for k, v in re.findall(r"(\w+)=(\S+)", line):
+        cur[k] = v
+
+if not done:
+    errors.append("no '### DONE' marker: run did not finish")
+boot_ids = {}
+for side, rs in recs.items():
+    want = len(rs)
+    if sorted(seen[side]) != list(range(1, want + 1)):
+        errors.append(f"side {side}: boot numbers {sorted(seen[side])} are not 1..{want}")
+    for r in rs:
+        missing = [k for k in REQUIRED if r.get(k, "-") in ("-", "None")]
+        if missing:
+            errors.append(f"{r['_tag']}: missing {', '.join(missing)}")
+        if r.get("pss_read_failures", "0") not in ("0", "-"):
+            errors.append(f"{r['_tag']}: {r['pss_read_failures']} smaps_rollup reads failed")
+        b = r.get("boot_id")
+        if b in (None, "-"):
+            continue
+        if b in boot_ids:
+            errors.append(f"{r['_tag']}: same boot_id as {boot_ids[b]}")
+        boot_ids[b] = r["_tag"]
+    for k in SAME:
+        vals = {r.get(k) for r in rs}
+        if len(vals) > 1:
+            errors.append(f"side {side}: {k} differs between boots: {sorted(map(str, vals))}")
+
+def fmt(x):
+    return f"{x:.0f}" if abs(x) >= 1000 else f"{x:.2f}".rstrip("0").rstrip(".")
+
+
+# The A/B premise: one kernel, one cmdline apart from the init and SELinux choice.
+def base_cmdline(c):
+    return "|".join(w for w in (c or "").split("|") if not w.startswith(("init=", "selinux=", "enforcing=")))
+
+
+if recs["A"] and recs["B"]:
+    a0, b0 = recs["A"][0], recs["B"][0]
+    if a0.get("kernel") != b0.get("kernel"):
+        errors.append(f"A and B booted different kernels: {a0.get('kernel')} / {b0.get('kernel')}")
+    if base_cmdline(a0.get("cmdline")) != base_cmdline(b0.get("cmdline")):
+        errors.append("A and B cmdlines differ beyond init=/selinux=/enforcing=")
+
+
+for side in "AB":
+    rs = recs[side]
+    if rs:
+        print(f"# {side}: init={rs[0].get('init')} sha={rs[0].get('init_sha')} kernel={rs[0].get('kernel')} "
+              f"selinux={rs[0].get('selinux')}")
+print(f"{'metric':32}{'nA':>4}{'A med':>10}{'A min-max':>18}{'nB':>4}{'B med':>10}{'B min-max':>18}{'B-A':>8}")
+for k in METRICS:
+    a = [float(r[k]) for r in recs["A"] if r.get(k, "-") not in ("-", "None")]
+    b = [float(r[k]) for r in recs["B"] if r.get(k, "-") not in ("-", "None")]
+    if not a and not b:
+        continue
+    ma = st.median(a) if a else None
+    mb = st.median(b) if b else None
+    pct = f"{(mb - ma) / ma * 100:+.0f}%" if a and b and ma else "-"
+    fa = fmt(ma) if a else "-"
+    fb = fmt(mb) if b else "-"
+    ra = f"{fmt(min(a))}-{fmt(max(a))}" if a else "-"
+    rb = f"{fmt(min(b))}-{fmt(max(b))}" if b else "-"
+    print(f"{k:32}{len(a):>4}{fa:>10}{ra:>18}{len(b):>4}{fb:>10}{rb:>18}{pct:>8}")
+
+for e in errors:
+    print(f"ERROR: {e}", file=sys.stderr)
+sys.exit(1 if errors and strict else 0)

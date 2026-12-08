@@ -1,0 +1,204 @@
+#!/usr/bin/python3
+# Boot + idle metrics for the schema-init vs systemd bench (docs/benchmarks.md).
+# Run as root (smaps_rollup of root processes) after the box has idled.
+# Prints key=value lines for bench-summary, then an indented manifest of every
+# process (bench-summary ignores indented lines) so a number can be traced to
+# the processes behind it.
+import hashlib, os, re, time
+
+TCK = os.sysconf("SC_CLK_TCK")
+IDLE_SEC = int(os.environ.get("BENCH_IDLE_SEC", "60"))
+
+# The init stack is everything the init system brings with it, not PID 1 alone:
+# PID 1, its journal/udev/logind/dbus and per-user pieces, and their wrappers.
+# Matched on argv so script daemons (schema-logind.py, the autologin and plasma
+# watchdog wrappers) count as theirs, not as python3/bash. A name heuristic:
+# the manifest below is what shows which processes it actually picked.
+STACK = re.compile(
+    r"(^|/)(systemd[^ /]*|\(sd-pam\)|dbus-broker[^ /]*|dbus-daemon|"
+    r"schema-[^ /]*|schema_[^ /]*)( |$)")
+
+
+def read(path, mode="r"):
+    with open(path, mode) as f:
+        return f.read()
+
+
+def stat_fields(path):
+    st = read(path)
+    return st[st.index("(") + 1:st.rindex(")")], st[st.rindex(")") + 2:].split()
+
+
+def procs():
+    out = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            argv = read(f"/proc/{d}/cmdline", "rb").split(b"\0")
+            comm, rest = stat_fields(f"/proc/{d}/stat")
+        except OSError:
+            continue
+        if not argv[0]:
+            continue   # kernel thread
+        args = b" ".join(a for a in argv if a).decode(errors="replace")
+        out[int(d)] = dict(comm=comm, args=args, ppid=int(rest[1]), start=int(rest[19]),
+                           cpu=int(rest[11]) + int(rest[12]), threads=int(rest[17]))
+    return out
+
+
+def is_stack(pid, p):
+    if "at-spi" in p["args"]:
+        return False   # the accessibility bus is an app's, under either init
+    return pid == 1 or bool(STACK.search(p["args"])) or bool(STACK.search(p["comm"]))
+
+
+def pss_rss_kb(pid):
+    pss = rss = None
+    try:
+        for line in read(f"/proc/{pid}/smaps_rollup").splitlines():
+            if line.startswith("Pss:"):
+                pss = int(line.split()[1])
+            elif line.startswith("Rss:"):
+                rss = int(line.split()[1])
+    except OSError:
+        pass
+    return pss, rss
+
+
+# /proc/PID/status counts only the thread-group leader; every thread has its
+# own counters under task/. Keyed by (tid, start) so a reused TID is not
+# subtracted from a different thread.
+def thread_ctxt(pids):
+    out = {}
+    for pid in pids:
+        try:
+            tids = os.listdir(f"/proc/{pid}/task")
+        except OSError:
+            continue
+        for tid in tids:
+            try:
+                start = int(stat_fields(f"/proc/{pid}/task/{tid}/stat")[1][19])
+                n = 0
+                for line in read(f"/proc/{pid}/task/{tid}/status").splitlines():
+                    if line.startswith(("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches")):
+                        n += int(line.split()[1])
+            except OSError:
+                continue
+            out[(int(tid), start)] = n
+    return out
+
+
+def earliest(ps, pattern):
+    rx = re.compile(pattern)
+    t = min((p["start"] / TCK for p in ps.values() if rx.search(p["args"])), default=None)
+    return "-" if t is None else f"{t:.1f}"
+
+
+def sys_ctxt():
+    return next(int(l.split()[1]) for l in read("/proc/stat").splitlines() if l.startswith("ctxt"))
+
+
+def selinux():
+    try:
+        return "enforcing" if read("/sys/fs/selinux/enforce").strip() == "1" else "permissive"
+    except OSError:
+        return "off"
+
+
+def du_kb(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_blocks // 2
+            except OSError:
+                pass
+    return total
+
+
+init = read("/proc/1/comm").strip()
+init_sha = hashlib.sha256(read("/proc/1/exe", "rb")).hexdigest()[:16]
+up = float(read("/proc/uptime").split()[0])
+print(f"init={init} init_sha={init_sha} kernel={os.uname().release} uptime={up:.0f} "
+      f"boot_id={read('/proc/sys/kernel/random/boot_id').strip()} selinux={selinux()}")
+print(f"cmdline={read('/proc/cmdline').strip().replace(' ', '|')}")
+
+ps = procs()
+
+# Not the initrd->init handoff: processes may have exited or been reparented
+# to PID 1 since. Measured the same way under both inits.
+first = min((p["start"] / TCK for pid, p in ps.items() if p["ppid"] == 1 and pid != 1), default=None)
+print("earliest_surviving_pid1_child=" + ("-" if first is None else f"{first:.1f}"))
+
+# Process start times, not readiness. desktop_kioworker is an on-demand worker
+# that may have exited by now, so it is often absent: not a readiness signal.
+print("kwin=%s plasmashell=%s desktop_kioworker=%s" % (
+    earliest(ps, r"^(/usr/bin/)?kwin_wayland( |$)"),
+    earliest(ps, r"^(/usr/bin/)?plasmashell( |$)"),
+    earliest(ps, r"kioworker.*desktop\.so")))
+
+mem = {}
+fails = 0
+for pid in ps:
+    mem[pid] = pss_rss_kb(pid)
+    # A process that exited since procs() is churn, not a failed read.
+    fails += mem[pid][0] is None and os.path.exists(f"/proc/{pid}")
+stack = sorted(pid for pid, p in ps.items() if is_stack(pid, p))
+pss = sum(mem[p][0] or 0 for p in stack)
+rss = sum(mem[p][1] or 0 for p in stack)
+print(f"stack_procs={len(stack)} stack_threads={sum(ps[p]['threads'] for p in stack)} "
+      f"stack_pss_kb={pss} stack_rss_kb={rss} pid1_pss_kb={mem[1][0]} pid1_rss_kb={mem[1][1]} "
+      f"pss_read_failures={fails}")
+print(f"all_pss_kb={sum(m[0] or 0 for m in mem.values())} user_procs={len(ps)} "
+      f"load1={read('/proc/loadavg').split()[0]}")
+
+m = {k: int(v.split()[0]) for k, v in (l.split(":") for l in read("/proc/meminfo").splitlines())}
+print("unavail_kib=%d " % (m["MemTotal"] - m["MemAvailable"]) +
+      " ".join(f"{k.lower()}_kib={m[k]}" for k in
+               ("MemTotal", "MemFree", "MemAvailable", "Buffers", "Cached", "Shmem", "Slab",
+                "SReclaimable", "SUnreclaim", "KernelStack", "PageTables", "SwapTotal", "SwapFree")))
+try:
+    zram = read("/sys/block/zram0/mm_stat").split()
+    print(f"zram_orig_kib={int(zram[0]) // 1024} zram_used_kib={int(zram[2]) // 1024}")
+except OSError:
+    print("zram_orig_kib=0 zram_used_kib=0")
+# Stock's journald maps its journal files, which grow across repeated reboots.
+print(f"journal_kib={du_kb('/var/log/journal') + du_kb('/run/log/journal')}")
+
+# Idle: context switches (not wake-ups) of every stack thread, and of the
+# whole box, over IDLE_SEC with nothing driven. Stack membership is re-read at
+# the end so a helper that starts mid-interval counts from zero; threads that
+# exit mid-interval are lost and counted.
+b_thr = thread_ctxt(stack)
+b_sys = sys_ctxt()
+t0 = time.monotonic()
+t0_ticks = float(read("/proc/uptime").split()[0]) * TCK
+time.sleep(IDLE_SEC)
+a_sys = sys_ctxt()
+elapsed = time.monotonic() - t0
+ps2 = procs()
+stack2 = [pid for pid, p in ps2.items() if is_stack(pid, p)]
+a_thr = thread_ctxt(stack2)
+# A thread missing from the first snapshot counts from zero only if it started
+# inside the window; an older one (a process that exec'd into a stack name)
+# would add its lifetime total.
+new = {k for k in a_thr if k not in b_thr and k[1] >= t0_ticks}
+d = sum(n - b_thr[k] for k, n in a_thr.items() if k in b_thr) + sum(a_thr[k] for k in new)
+gone = sum(1 for k in b_thr if k not in a_thr)
+born = len(new)
+print(f"stack_ctxt_per_s={d / elapsed:.2f} system_ctxt_per_s={(a_sys - b_sys) / elapsed:.1f} "
+      f"idle_elapsed_s={elapsed:.1f} stack_threads_exited={gone} stack_threads_started={born}")
+
+# Manifest: every process, PSS and idle CPU ticks, so a jump in a sum or a
+# busy stock box can be traced. Indented: bench-summary skips these lines.
+for pid in sorted(ps, key=lambda p: -(mem[p][0] or 0)):
+    p = ps[pid]
+    cpu = ps2[pid]["cpu"] - p["cpu"] if pid in ps2 and ps2[pid]["start"] == p["start"] else "-"
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        exe = "-"
+    print(f"  proc pid={pid} stack={int(pid in stack)} pss_kb={mem[pid][0]} rss_kb={mem[pid][1]} "
+          f"threads={p['threads']} idle_cpu_ticks={cpu} start_s={p['start'] / TCK:.1f} "
+          f"exe={exe} args={p['args'][:160]}")

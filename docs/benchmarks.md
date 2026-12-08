@@ -172,3 +172,19 @@ GFX%rc6: 99.67%        ← integrated GPU in deepest sleep state
 ```
 
 C10 is the deepest sleep state on Haswell silicon. Reaching it requires the CPU to sit undisturbed long enough to flush caches and power-gate internal voltage rails — typically blocked by the constant timer wakeups from systemd's watchdog, journal flush, and D-Bus polling infrastructure. At 92–99% C10 residency with a full desktop running, schema-init is generating near-zero ambient noise. The 1.25W package figure is read directly from Intel RAPL hardware energy counters, not estimated. Services with `ready_path` set promote the instant the path exists — no blind timer. `stable_secs` (default 10s) is the fallback. The remaining ~10s cluster is network/getty/sshd with no readiness path.
+
+## Running the A/B boot bench
+
+`tests/livetest/bench-ab.sh` compares the stock systemd entry (A) and the schema-init entry (B) on one machine with the same kernel. It runs from another machine and reboots the target once per measured boot.
+
+```
+BENCH_SEED=1234 tests/livetest/bench-ab.sh dbox.txt 10 <stock-entry-id> <schema-entry-id> dbox
+tests/livetest/bench-summary dbox.txt
+```
+
+- **Order:** one discarded warm-up per side, then blocks of two rounds, each ABBA or BAAB at random. ROUNDS is per side and must be even. The seed and the full sequence are written to the file header.
+- **Each boot:** the runner checks that boot_id changed and that PID 1 is the init it asked for. It waits until uptime ≥ `BENCH_SETTLE_SEC` (240), then runs `tests/livetest/bench-metrics` as root, which measures for `BENCH_IDLE_SEC` (60). The original GRUB default is restored at exit.
+- **Target:** passwordless sudo, `grub2-set-default`. `BENCH_STOCK_HOST` gives the address the target answers on under stock, if different.
+- **What is recorded:** boot_id, kernel, cmdline, SELinux state and PID 1 hash. Also process start times (start, not readiness), init-stack and whole-box PSS, the full `/proc/meminfo` breakdown, zram, journal size, and context switches summed over every thread (context switches, not wake-ups). An indented manifest of every process follows each record. It includes command lines, so check it before publishing raw files.
+- **Summary:** `bench-summary` prints median, range and n per metric for each side. It exits non-zero on an unfinished run, a missing required metric, a duplicate boot, a failed PSS read, a side whose kernel/cmdline/SELinux/init changed mid-run, or A and B on different kernels. `--allow-incomplete` prints anyway.
+- **SELinux:** schema-init loads no policy yet (#644). For a controlled comparison, add a stock entry with `selinux=0` and run it as A, alongside the enforcing stock baseline.
