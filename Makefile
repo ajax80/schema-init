@@ -150,6 +150,11 @@ install: all fonts/schema-10x20.psfu.gz
 	install -m 0644 schema-init.logrotate $(DESTDIR)$(SYSCONFDIR)/logrotate.d/schema-init
 	[ -n "$(DESTDIR)" ] || [ -e $(SYSCONFDIR)/schema-init/services/logrotate.svc ] || \
 		install -m 0644 services/logrotate.svc $(SYSCONFDIR)/schema-init/services/logrotate.svc
+	# Live on a direct install too, not only via the RPM: without it a systemd
+	# boot runs on the unlabeled files schema-init left (Eli, 2026-12-07).
+	# Its own condition skips it where /etc/selinux is absent.
+	[ -n "$(DESTDIR)" ] || [ -e $(SYSCONFDIR)/schema-init/services/selinux-autorelabel-mark.svc ] || \
+		install -m 0644 services/selinux-autorelabel-mark.svc $(SYSCONFDIR)/schema-init/services/selinux-autorelabel-mark.svc
 	install -m 0755 scripts/schema-snapshot $(DESTDIR)$(BINDIR)/schema-snapshot
 	install -D -m 0755 scripts/schema-recorder-earlyoom $(DESTDIR)/usr/local/bin/schema-recorder-earlyoom
 	install -D -m 0755 scripts/schema-bus-activate $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-bus-activate
