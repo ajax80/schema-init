@@ -112,6 +112,25 @@ while [ $i -lt 60 ]; do
 done
 export WAYLAND_DISPLAY=wayland-0
 
+# kwin --xwayland owns an X socket from the start and runs Xwayland on the first
+# connection; stock's kwin_wayland_wrapper exports DISPLAY to the whole session.
+# Without it every X11 client (kaccess, xembedsniproxy, xwaylandvideobridge, an
+# X-only app from the menu) exited at once (2026-12-08 DBox). Newest socket this
+# user owns: a stale X0 left by a dead attempt pushes kwin on to X1. Exported
+# only now, after kwin started: see the 06 env hook note on nested X11.
+_schema_xdisplay() {
+    _s=$(find "${1:-/tmp/.X11-unix}" -maxdepth 1 -type s -user "$_uid" -name 'X[0-9]*' \
+        -printf '%T@ %f\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2)
+    [ -n "$_s" ] && echo ":${_s#X}"
+}
+i=0
+while [ $i -lt 20 ]; do
+    _x=$(_schema_xdisplay) && { export DISPLAY="$_x"; break; }
+    sleep 0.25
+    i=$((i+1))
+done
+unset _x
+
 # PipeWire stack. Normally systemd --user units; with schema-init as PID 1
 # nothing provides the pipewire-0 socket -> no audio and kpipewire spins. Start
 # in-session (seat access -> real ALSA sinks). Guarded: skip if already running.
