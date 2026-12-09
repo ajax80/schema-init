@@ -93,9 +93,6 @@ done
 # Every boot's first session attempt exits rc=1 and the respawn succeeds; the
 # truncating redirect below erased attempt 1's reason. Keep the prior log.
 [ -f "$HOME/kwin-debug.log" ] && mv -f "$HOME/kwin-debug.log" "$HOME/kwin-debug.log.prev"
-# marks kwin's start: only an X socket newer than this is kwin's (see DISPLAY below)
-_kwin_mark="${XDG_RUNTIME_DIR:-/tmp}/schema-kwin-start"
-: > "$_kwin_mark"
 /usr/bin/kwin_wayland --drm --xwayland >"$HOME/kwin-debug.log" 2>&1 &
 KWIN=$!
 # schema-dbus-session-run.sh's broker-health watchdog kills this script's PID
@@ -118,18 +115,39 @@ export WAYLAND_DISPLAY=wayland-0
 # kwin --xwayland owns an X socket from the start and runs Xwayland on the first
 # connection; stock's kwin_wayland_wrapper exports DISPLAY to the whole session.
 # Without it every X11 client (kaccess, xembedsniproxy, xwaylandvideobridge, an
-# X-only app from the menu) exited at once (2026-12-08 DBox). Only a socket made
-# after kwin started ($2): a dead attempt's X1 or the user's own Xvnc is older
-# and would be the only one there on the first poll. Exported only now, after
-# kwin started: see the 06 env hook note on nested X11.
-_schema_xdisplay() {
-    _s=$(find "${1:-/tmp/.X11-unix}" -maxdepth 1 -type s -user "$_uid" -name 'X[0-9]*' \
-        ${2:+-newer "$2"} -printf '%T@ %f\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2)
-    [ -n "$_s" ] && echo ":${_s#X}"
+# X-only app from the menu) exited at once (2026-12-08 DBox). Exported only now,
+# after kwin started: see the 06 env hook note on nested X11.
+# The X display kwin ($1) serves, from processes, never from socket names or
+# ages: a stale socket from a dead attempt or the user's own X server can be
+# newer than kwin's (r3 review R3-07). Once kwin has started Xwayland, its
+# child's command line names the display. Before that (Xwayland starts on the
+# first X client) kwin holds the listening socket itself, but Fedora's kwin
+# has cap_sys_nice, so its fds are root's to read. Then: a socket still
+# listening has a live holder, one held by any process we can read is not
+# kwin's, and what remains, owned by this user, is. Two left: no guess.
+# $2 /proc, $3 the X socket dir, for tests.
+_schema_kwin_xdisplay() {
+    _p=${2:-/proc} _d=${3:-/tmp/.X11-unix}
+    for _c in "$_p"/[0-9]*; do
+        read -r _ _cm _ _pp _ 2>/dev/null < "$_c/stat" || continue
+        [ "$_cm" = "(Xwayland)" ] && [ "$_pp" = "$1" ] || continue
+        _x=$(tr '\0' '\n' < "$_c/cmdline" 2>/dev/null | grep -m1 '^:[0-9][0-9]*$') && { echo "$_x"; return 0; }
+    done
+    _found=
+    for _l in $(awk -v d="$_d/X" 'FNR > 1 && $4 == "00010000" && index($8, d) == 1 {
+            n = substr($8, length(d) + 1); if (n ~ /^[0-9]+$/) print $7 ":" n }' "$_p/net/unix" 2>/dev/null); do
+        _n=${_l#*:}
+        [ -n "$(find "$_d" -maxdepth 1 -name "X$_n" -type s -user "${_uid:-$(id -u)}" 2>/dev/null)" ] || continue
+        _h=$(find "$_p"/[0-9]*/fd -lname "socket:\[${_l%%:*}\]" 2>/dev/null | sed "s|^$_p/||; s|/.*||" | sort -u)
+        [ -z "$_h" ] || [ "$_h" = "$1" ] || continue
+        [ -z "$_found" ] || return 1
+        _found=":$_n"
+    done
+    [ -n "$_found" ] && echo "$_found"
 }
 i=0
 while [ $i -lt 60 ]; do
-    _x=$(_schema_xdisplay "" "$_kwin_mark") && { export DISPLAY="$_x"; break; }
+    _x=$(_schema_kwin_xdisplay "$KWIN") && { export DISPLAY="$_x"; break; }
     sleep 0.5
     i=$((i+1))
 done

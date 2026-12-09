@@ -28,7 +28,7 @@ printf '[Desktop Entry]\nType=Application\nExec=sh -c "env > %s/seen"\n' "$T" \
 run() {
     rm -f "$T/seen"
     unshare -r -p -f --mount-proc env -i PATH="$PATH" HOME="$T/home" XDG_RUNTIME_DIR="$T/run" XDG_CONFIG_DIRS="$T/xdg" SCHEMA_X11_DIR="$T/x11" \
-        SCHEMA_RUNNER_TICK=0.05 T="$T" RUNNER="$RUNNER" SETUP="$1" WAITFOR="${2:-}" sh -c '
+        SCHEMA_RUNNER_TICK=0.05 T="$T" LISTEN="${LISTEN:-}" SCHEMA_SYSTEMD_USER_DIRS="${SDIRS:-$T/sd}" RUNNER="$RUNNER" SETUP="$1" WAITFOR="${2:-}" sh -c '
         (eval "$SETUP") &
         "$RUNNER"
         i=0; while [ ! -s "$T/seen" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
@@ -44,7 +44,14 @@ grep -qx 'WAYLAND_DISPLAY=wayland-ps' "$T/seen" 2>/dev/null \
     || { echo "FAIL: slow plasmashell: entry did not get its WAYLAND_DISPLAY"; fail=1; }
 
 mkdir -p "$T/x11"
-run 'python3 -c "import socket,time; a=socket.socket(socket.AF_UNIX); a.bind(\"$T/x11/X3\"); s=socket.socket(socket.AF_UNIX); s.bind(\"$T/run/wayland-7\"); time.sleep(30)"'
+# kwin listens on X3; a newer X8 that another X server holds (a dead attempt's,
+# the user's Xvnc) must not be taken for kwin's.
+ln -s "$(command -v python3)" "$T/bin/kwin_wayland"
+LISTEN='import socket,sys,time
+for p in sys.argv[1:]:
+    s=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1); globals().setdefault("k",[]).append(s)
+time.sleep(30)'
+run '"$T/bin/kwin_wayland" -c "$LISTEN" "$T/x11/X3" "$T/run/wayland-7" & sleep 0.5; python3 -c "$LISTEN" "$T/x11/X8" & wait' 
 grep -qx 'WAYLAND_DISPLAY=wayland-7' "$T/seen" 2>/dev/null \
     || { echo "FAIL: no plasmashell: entry did not get kwin's socket"; fail=1; }
 grep -qx 'DISPLAY=:3' "$T/seen" 2>/dev/null \
@@ -59,7 +66,16 @@ LOG="$T/home/.local/state/schema-user/log/autostart-runner.log"
 # --user unit starts those here); X-KDE-autostart-condition is honoured.
 # sh -c: entries sharing one program (touch) would trip the runner's skip-running check
 mark() { printf '[Desktop Entry]\nType=Application\nExec=sh -c "touch %s/launched-%s"\n%b' "$T" "$1" "${2:-}"; }
-mark sys 'X-systemd-skip=true\n' > "$T/xdg/autostart/sys.desktop"
+# X-systemd-skip entries run only if a stock session unit runs their program:
+# sysprog is wanted (through a nested target), lsprog has a unit nothing wants.
+for p in sysprog lsprog; do printf '#!/bin/sh\ntouch "%s/launched-%s"\n' "$T" "$p" > "$T/bin/$p"; chmod +x "$T/bin/$p"; done
+mkdir -p "$T/sd/plasma-core.target.wants"
+printf '[Unit]\nRequires=plasma-core.target\n' > "$T/sd/plasma-workspace-wayland.target"
+printf '[Service]\nExecStart=/usr/bin/sysprog --x\n' > "$T/sd/plasma-sysprog.service"
+ln -s ../plasma-sysprog.service "$T/sd/plasma-core.target.wants/plasma-sysprog.service"
+printf '[Service]\nExecStart=-/usr/libexec/lsprog\n' > "$T/sd/lsprog.service"
+printf '[Desktop Entry]\nType=Application\nExec=%s\nX-systemd-skip=true\n' "$T/bin/sysprog" > "$T/xdg/autostart/sys.desktop"
+printf '[Desktop Entry]\nType=Application\nExec=%s\nX-systemd-skip=true\n' "$T/bin/lsprog" > "$T/xdg/autostart/ls.desktop"
 mark over > "$T/xdg/autostart/over.desktop"
 printf '[Desktop Entry]\nHidden=true\n' > "$T/home/.config/autostart/over.desktop"
 mark condoff 'X-KDE-autostart-condition=testrc:G:K:false\n' > "$T/xdg/autostart/condoff.desktop"
@@ -71,8 +87,14 @@ if command -v kreadconfig6 >/dev/null; then
     mark condrc 'X-KDE-autostart-condition=testrc2:G:K:false\n' > "$T/xdg/autostart/condrc.desktop"
 fi
 rm -f "$T"/launched-*
-run 'WAYLAND_DISPLAY=wayland-ps exec "$T/bin/plasmashell"' "$T/launched-sys"
-[ -e "$T/launched-sys" ] || { echo "FAIL: system autostart entry (X-systemd-skip) did not launch"; fail=1; }
+run 'WAYLAND_DISPLAY=wayland-ps exec "$T/bin/plasmashell"' "$T/launched-sysprog"
+[ -e "$T/launched-sysprog" ] || { echo "FAIL: X-systemd-skip entry a stock session unit runs did not launch"; fail=1; }
+[ ! -e "$T/launched-lsprog" ] || { echo "FAIL: X-systemd-skip entry no stock session unit runs was launched"; fail=1; }
+grep -q "skip systemd-skip ls.desktop" "$LOG" || { echo "FAIL: skipped systemd-skip entry not logged"; fail=1; }
+# No systemd user units at all: nothing else would start these entries.
+rm -f "$T"/launched-*
+SDIRS="$T/none" run 'WAYLAND_DISPLAY=wayland-ps exec "$T/bin/plasmashell"' "$T/launched-lsprog"
+[ -e "$T/launched-lsprog" ] || { echo "FAIL: with no systemd user units, an X-systemd-skip entry did not launch"; fail=1; }
 [ ! -e "$T/launched-over" ] || { echo "FAIL: user Hidden=true file did not override the system entry"; fail=1; }
 [ ! -e "$T/launched-condoff" ] || { echo "FAIL: entry whose condition defaults false launched"; fail=1; }
 [ -e "$T/launched-condshort" ] || { echo "FAIL: entry with a 3-field condition did not launch"; fail=1; }
