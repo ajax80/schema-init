@@ -5,11 +5,21 @@
 // Records CLOCK_BOOTTIME seconds to $XDG_RUNTIME_DIR/bench-ready:
 //   ready_wayland  first successful Wayland connection
 //   ready_shell    first reply to Peer.Ping from org.kde.plasmashell
-//   ready_frame    compositor presentation feedback for our first frame
-// A presented frame does not prove the desktop takes input.
+//   ready_frame    compositor presentation feedback for our first frame,
+//                  which is only submitted once the shell has answered: a
+//                  composite milestone, not the compositor's earliest frame
+// plus who and what it measured: uid, session, boot_id, and reconnects (a
+// compositor that went away and was replaced). A presented frame does not
+// prove the desktop takes input.
+//
+// `bench-ready --sample` instead appends one line a second of memory, swap,
+// pressure and disk counters to $XDG_RUNTIME_DIR/bench-samples until uptime
+// reaches BENCH_SAMPLE_UNTIL (230 s), for transient startup pressure that a
+// snapshot at the settle point cannot see.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +35,8 @@
 #define H 64
 
 static double t_wayland = -1, t_shell = -1, t_frame = -1;
-static char path[4096];
+static int reconnects = -1;
+static char path[4096], boot_id[64] = "-";
 
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
@@ -53,17 +64,31 @@ static void write_result(void)
 	if (t_wayland >= 0) fprintf(f, "ready_wayland=%.1f\n", t_wayland);
 	if (t_shell >= 0) fprintf(f, "ready_shell=%.1f\n", t_shell);
 	if (t_frame >= 0) fprintf(f, "ready_frame=%.1f\n", t_frame);
+	const char *sess = getenv("XDG_SESSION_ID");
+	fprintf(f, "uid=%u\nsession=%s\nboot_id=%s\nreconnects=%d\n", (unsigned)getuid(),
+		sess && *sess ? sess : "-", boot_id, reconnects < 0 ? 0 : reconnects);
 	fclose(f);
 	rename(tmp, path);
 }
 
+// Ping the name's current owner, never the well-known name: a call to an
+// activatable name would start plasmashell, and the probe must only watch.
 static int shell_answers(void)
 {
+	FILE *p = popen("gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus "
+			"--method org.freedesktop.DBus.GetNameOwner org.kde.plasmashell --timeout 1 2>/dev/null", "r");
+	if (!p)
+		return 0;
+	char out[256] = "", owner[128] = "";
+	size_t n = fread(out, 1, sizeof out - 1, p);
+	out[n] = 0;
+	if (pclose(p) != 0 || sscanf(out, "('%127[^']'", owner) != 1 || owner[0] != ':')
+		return 0;
 	pid_t pid = fork();
 	if (pid == 0) {
 		freopen("/dev/null", "w", stdout);
 		freopen("/dev/null", "w", stderr);
-		execlp("gdbus", "gdbus", "call", "--session", "--dest", "org.kde.plasmashell",
+		execlp("gdbus", "gdbus", "call", "--session", "--dest", owner,
 		       "--object-path", "/", "--method", "org.freedesktop.DBus.Peer.Ping",
 		       "--timeout", "1", (char *)NULL);
 		_exit(127);
@@ -217,27 +242,124 @@ static void reset_globals(void)
 	surface = NULL; buffer = NULL; configured = 0; done = 0;
 }
 
-int main(void)
+// Value after "key" in a /proc file, as /proc/meminfo, vmstat and pressure
+// files write it; -1 if absent.
+static long long proc_val(const char *file, const char *key, const char *after)
+{
+	char line[512];
+	long long v = -1;
+	size_t kl = strlen(key);
+	FILE *f = fopen(file, "r");
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof line, f)) {
+		if (strncmp(line, key, kl) || (line[kl] != ' ' && line[kl] != ':'))
+			continue;
+		char *q = after ? strstr(line, after) : line + kl + 1;
+		if (q)
+			v = atoll(q + (after ? strlen(after) : 0));
+		break;
+	}
+	fclose(f);
+	return v;
+}
+
+// KiB read and written by whole disks since boot. Partitions, device-mapper
+// and md would count the same I/O twice; loop, ram and zram are not the disk.
+static void disk_kib(long long *rd, long long *wr)
+{
+	char line[512], name[64], sys[128];
+	unsigned long long f[11];
+	*rd = *wr = 0;
+	FILE *fp = fopen("/proc/diskstats", "r");
+	if (!fp)
+		return;
+	while (fgets(line, sizeof line, fp)) {
+		if (sscanf(line, "%*u %*u %63s %llu %llu %llu %llu %llu %llu %llu", name, &f[0], &f[1], &f[2],
+			   &f[3], &f[4], &f[5], &f[6]) != 8)
+			continue;
+		if (!strncmp(name, "loop", 4) || !strncmp(name, "ram", 3) || !strncmp(name, "zram", 4) ||
+		    !strncmp(name, "dm-", 3) || !strncmp(name, "md", 2))
+			continue;
+		snprintf(sys, sizeof sys, "/sys/block/%s", name);
+		if (access(sys, F_OK))
+			continue;
+		*rd += f[2] / 2;
+		*wr += f[6] / 2;
+	}
+	fclose(fp);
+}
+
+static int sample(const char *rt)
+{
+	char out[4096];
+	snprintf(out, sizeof out, "%s/bench-samples", rt);
+	const char *u = getenv("BENCH_SAMPLE_UNTIL");
+	double until = u ? atof(u) : 230;
+	FILE *f = fopen(out, "a");
+	if (!f)
+		return 2;
+	setvbuf(f, NULL, _IOLBF, 0);
+	static const char *mem[] = { "MemFree", "MemAvailable", "Cached", "AnonPages", "Active(file)",
+				     "Inactive(file)", "SwapFree", "SwapTotal" };
+	static const char *mkey[] = { "memfree_kib", "memavailable_kib", "cached_kib", "anon_kib",
+				      "active_file_kib", "inactive_file_kib", "swapfree_kib", "swaptotal_kib" };
+	for (double t; (t = now(CLOCK_BOOTTIME)) < until;) {
+		long long rd, wr;
+		disk_kib(&rd, &wr);
+		fprintf(f, "t=%.1f", t);
+		for (size_t i = 0; i < sizeof mem / sizeof *mem; i++)
+			fprintf(f, " %s=%lld", mkey[i], proc_val("/proc/meminfo", mem[i], NULL));
+		fprintf(f, " psi_mem_some_us=%lld psi_mem_full_us=%lld psi_io_some_us=%lld psi_io_full_us=%lld",
+			proc_val("/proc/pressure/memory", "some", "total="),
+			proc_val("/proc/pressure/memory", "full", "total="),
+			proc_val("/proc/pressure/io", "some", "total="),
+			proc_val("/proc/pressure/io", "full", "total="));
+		fprintf(f, " pswpout=%lld pgmajfault=%lld disk_read_kib=%lld disk_write_kib=%lld\n",
+			proc_val("/proc/vmstat", "pswpout", NULL), proc_val("/proc/vmstat", "pgmajfault", NULL),
+			rd, wr);
+		struct timespec ts = { 1, 0 };
+		nanosleep(&ts, NULL);
+	}
+	fclose(f);
+	return 0;
+}
+
+int main(int argc, char **argv)
 {
 	const char *rt = getenv("XDG_RUNTIME_DIR");
 	if (!rt) {
 		fprintf(stderr, "bench-ready: XDG_RUNTIME_DIR unset\n");
 		return 2;
 	}
+	if (argc > 1 && !strcmp(argv[1], "--sample"))
+		return sample(rt);
 	snprintf(path, sizeof path, "%s/bench-ready", rt);
+	FILE *b = fopen("/proc/sys/kernel/random/boot_id", "r");
+	if (b) {
+		if (fscanf(b, "%63s", boot_id) != 1)
+			strcpy(boot_id, "-");
+		fclose(b);
+	}
 	// A later launch in the same boot (plasma restart, relogin) must not
 	// replace the boot's result. /run/user is tmpfs, so a file is this boot's.
 	if (has_frame())
 		return 0;
 	write_result();   // truncate a partial file from a replaced probe
 	const char *lim = getenv("BENCH_READY_LIMIT");
-	double deadline = now(CLOCK_BOOTTIME) + (lim ? atof(lim) : 300);
+	double limit = lim ? atof(lim) : 300;
+	double deadline = now(CLOCK_BOOTTIME) + limit;
+	// The deadline checks sit between calls, and wl_display_roundtrip blocks:
+	// a compositor that accepts and never answers would hold the probe past
+	// it. The alarm is the hard stop; the file keeps what was recorded.
+	alarm((unsigned)limit + 10);
 
 	// schema-init's first session attempt can die and respawn; a compositor
 	// that goes away sends us back here, and the timestamps restart with the
 	// compositor that survives.
 	struct wl_display *dpy;
 again:
+	reconnects++;
 	reset_globals();
 	t_wayland = t_shell = -1;
 	// Env scripts run before the compositor, so WAYLAND_DISPLAY is usually
