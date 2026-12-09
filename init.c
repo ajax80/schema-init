@@ -580,6 +580,24 @@ static double read_system_mem_pressure(void) {
     return avg10;
 }
 
+static void read_meminfo_kb(long *avail, long *total) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[128];
+    *avail = *total = 0;
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "MemTotal:", 9)) sscanf(line + 9, "%ld", total);
+        else if (!strncmp(line, "MemAvailable:", 13)) { sscanf(line + 13, "%ld", avail); break; }
+    }
+    fclose(f);
+}
+
+static int system_mem_short(void) {
+    long avail, total;
+    read_meminfo_kb(&avail, &total);
+    return mem_short(avail, total);
+}
+
 static int critical_cpu_pressure(void) {
     int i;
     for (i = 0; i < svc_count; i++) {
@@ -1206,7 +1224,7 @@ static void remount_all_ro(void) {
  * THAW_DELAY_MS without one. With a psi trigger armed, memory stall is
  * the trigger alone; avg10's ~14 s decay would hold the thaw. */
 static void pid1_loop_pressure(int psi_fired) {
-    int mem = psi_fired || (psi_fd < 0 && read_system_mem_pressure() > 10.0);
+    int mem = (psi_fired || (psi_fd < 0 && read_system_mem_pressure() > 10.0)) && system_mem_short();
     uint64_t now = monotonic_ms();
     /* avg10 only moves every 2 s; reading it faster returns the same value. */
     if ((int64_t)now >= cpu_check_due) {
