@@ -13,7 +13,11 @@ SAME = ["init", "init_sha", "kernel", "selinux", "cmdline"]
 METRICS = ["ready_wayland", "ready_shell", "ready_frame", "earliest_surviving_pid1_child", "kwin", "plasmashell",
            "stack_procs", "stack_threads", "stack_pss_kb", "pid1_pss_kb", "all_pss_kb",
            "unavail_kib", "slab_kib", "journal_kib", "user_procs", "load1",
-           "stack_ctxt_per_s", "system_ctxt_per_s"]
+           "stack_ctxt_per_s", "system_ctxt_per_s",
+           "memfree_kib", "cached_kib", "anonpages_kib", "active_file_kib", "inactive_file_kib", "unevictable_kib",
+           "peak_swap_used_kib", "min_memavailable_kib", "zram_orig_kib", "pswpout", "pgmajfault",
+           "psi_mem_some_us", "psi_mem_full_us", "psi_io_some_us", "psi_io_full_us",
+           "disk_read_kib_at_frame", "disk_read_kib", "disk_write_kib"]
 
 path = sys.argv[1]
 strict = "--allow-incomplete" not in sys.argv

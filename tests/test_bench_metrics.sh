@@ -66,5 +66,19 @@ if dict(w.split("=") for w in bm.sample_summary(ss, None).split())["disk_read_ki
     fail("a run with no frame reported disk reads at the frame")
 if bm.sample_summary([], 47.5) != "samples=0":
     fail("empty series not reported as samples=0")
+# The collector can read the series while the sampler is writing a line.
+put(f"{T}/{me}/bench-samples", "t=40.0 memavailable_kib=900 swaptotal_kib=10 swapfree_kib=10 disk_read_kib=1\nt=41.0 memfree_kib=1\nt=4")
+ss = bm.samples(T, me)
+if len(ss) != 1:
+    fail(f"partial sample lines kept: {ss}")
+bm.sample_summary(ss, 47.0)
+ps2 = {
+    7: dict(comm="bench-ready", args="/usr/local/bin/bench-ready --sample", ppid=1, uid=me),
+    8: dict(comm="bench-ready", args="/usr/local/bin/bench-ready", ppid=1, uid=me),
+    9: dict(comm="bench-ready", args="/usr/local/bin/bench-ready --sample", ppid=1, uid=me + 1),
+    10: dict(comm="sh", args="sh -c bench-ready --sample", ppid=1, uid=me),
+}
+if bm.samplers(ps2, me) != [7]:
+    fail(f"wrong sampler processes picked to stop: {bm.samplers(ps2, me)}")
 EOF
 echo "PASS: bench_metrics"

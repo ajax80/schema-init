@@ -51,6 +51,8 @@ for side, warm in order:
         L.append("all_pss_kb=1537336 user_procs=111 load1=0.39")
         L.append("unavail_kib=1949870 slab_kib=143886")
         L.append("journal_kib=476880")
+        L.append("samples=190 peak_swap_used_kib=98000 min_memavailable_kib=700000 disk_read_kib_at_frame=812000")
+        L.append("psi_mem_some_us=1200 psi_io_some_us=90000 pswpout=24500 disk_read_kib=990000 active_file_kib=1 inactive_file_kib=2 anonpages_kib=3")
         L.append("stack_ctxt_per_s=6.13 system_ctxt_per_s=262.8 idle_elapsed_s=60.0")
         L.append("  proc pid=1 stack=1 pss_kb=3893")
 if o["done"] == "1":
@@ -66,6 +68,9 @@ bad() { want=$1; shift; gen "$T/r" "$@"; python3 "$S" "$T/r" >/dev/null 2>"$T/er
 
 ok
 grep -q '^ready_frame  *4 ' "$T/out" || fail "valid run did not summarize 4 boots per side"
+for k in peak_swap_used_kib min_memavailable_kib disk_read_kib_at_frame disk_read_kib psi_io_some_us pswpout inactive_file_kib; do
+    grep -q "^$k  *4 " "$T/out" || fail "summary lacks the startup/memory metric $k"
+done
 bad "declares 4 rounds" drop=A3,A4,B3,B4
 bad "declares 4 rounds" drop=A4
 bad "no B boots" b_init=schema-init seq=AAAA rounds=4

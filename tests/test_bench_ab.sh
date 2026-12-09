@@ -64,6 +64,12 @@ python3 tests/livetest/bench-summary "$T/multi" >"$T/sum" 2>"$T/err" || fail "su
 grep -q '^## settle=120s' "$T/sum" && grep -q '^## settle=240s' "$T/sum" || fail "summary not split by settle point"
 
 run "$T/bad" BENCH_SETTLE_SEC=1,x && fail "accepted a settle list with a non-number"
+# Each point measures for BENCH_IDLE_SEC and more: points out of order, repeated
+# or too close would be labelled earlier than they were measured.
+for l in 240,120 240,240 120,150; do
+    run "$T/bad" BENCH_SETTLE_SEC=$l && fail "accepted settle list $l"
+    grep -q "BENCH_SETTLE_SEC" "$T/err" || fail "settle list $l rejected without saying why: $(cat "$T/err")"
+done
 
 run "$T/cut" BENCH_SETTLE_SEC=240 FAKE_FAIL_AT=4 && fail "a failed collector run did not stop the run"
 printf '### DONE 00:00:00\n' >> "$T/cut"   # a run cut short, DONE added by hand

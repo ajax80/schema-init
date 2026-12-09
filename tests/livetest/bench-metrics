@@ -5,7 +5,7 @@
 # Prints key=value lines for bench-summary, then an indented manifest of every
 # process (bench-summary ignores indented lines) so a number can be traced to
 # the processes behind it.
-import hashlib, os, re, time
+import hashlib, os, re, signal, sys, time
 
 TCK = os.sysconf("SC_CLK_TCK")
 IDLE_SEC = int(os.environ.get("BENCH_IDLE_SEC", "60"))
@@ -43,8 +43,12 @@ def procs():
         if not argv[0]:
             continue   # kernel thread
         args = b" ".join(a for a in argv if a).decode(errors="replace")
+        try:
+            uid = os.stat(f"/proc/{d}").st_uid
+        except OSError:
+            continue
         out[int(d)] = dict(comm=comm, args=args, ppid=int(rest[1]), start=int(rest[19]),
-                           cpu=int(rest[11]) + int(rest[12]), threads=int(rest[17]))
+                           cpu=int(rest[11]) + int(rest[12]), threads=int(rest[17]), uid=uid)
     return out
 
 
@@ -195,12 +199,24 @@ def samples(run_user, uid):
         text = read(f"{run_user}/{uid}/bench-samples")
     except OSError:
         return out
-    for line in text.splitlines():
+    # The sampler may be mid-line: the part after the last newline is not a
+    # sample yet, and a line without the keys every sample carries is torn.
+    for line in text.split("\n")[:-1]:
         try:
-            out.append({k: float(v) for k, v in (w.split("=", 1) for w in line.split())})
+            x = {k: float(v) for k, v in (w.split("=", 1) for w in line.split())}
         except ValueError:
             continue
+        if {"t", "memavailable_kib", "swaptotal_kib", "swapfree_kib", "disk_read_kib"} <= x.keys():
+            out.append(x)
     return out
+
+
+# The sampler stops itself at BENCH_SAMPLE_UNTIL; at an earlier settle point it
+# would still be waking every second through the idle window, so it is stopped
+# here and the series ends at the first measurement.
+def samplers(ps, uid):
+    return sorted(pid for pid, p in ps.items() if p["uid"] == uid
+                  and p["args"].split()[1:] == ["--sample"] and p["args"].split()[0].rsplit("/", 1)[-1] == "bench-ready")
 
 
 def sample_summary(ss, frame):
@@ -218,6 +234,8 @@ def sample_summary(ss, frame):
 
 
 def main():
+    if not os.environ.get("BENCH_UID", "").isdigit():
+        sys.exit("bench-metrics: set BENCH_UID to the session user's uid (bench-ab.sh does)")
     uid = int(os.environ["BENCH_UID"])
     run_user = os.environ.get("BENCH_RUN_USER", "/run/user")
     boot = read("/proc/sys/kernel/random/boot_id").strip()
@@ -229,8 +247,15 @@ def main():
           + f" ready_uid={r.get('uid', '-')} ready_session={r.get('session', '-')} "
           f"ready_reconnects={r.get('reconnects', '-')} ready_launches={r.get('launches', '-')} "
           f"ready_other_uids={','.join(others) or '-'}")
+    stopped = 0
+    for pid in samplers(ps, uid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped += 1
+        except OSError:
+            pass
     ss = samples(run_user, uid)
-    print(sample_summary(ss, float(r["ready_frame"]) if "ready_frame" in r else None))
+    print(sample_summary(ss, float(r["ready_frame"]) if "ready_frame" in r else None) + f" samplers_stopped={stopped}")
     body(ps)
     for x in ss:
         print("  sample " + " ".join(f"{k}={v:.1f}" if k == "t" else f"{k}={v:.0f}" for k, v in x.items()))

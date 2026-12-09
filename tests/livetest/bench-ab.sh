@@ -27,7 +27,15 @@ host=$schema_host
 here=$(cd "$(dirname "$0")" && pwd)
 settle=${BENCH_SETTLE_SEC:-240}
 IFS=, read -ra settles <<< "$settle"
-for s in "${settles[@]}"; do [[ $s =~ ^[0-9]+$ ]] || { echo "BENCH_SETTLE_SEC: '$settle' is not a list of seconds" >&2; exit 2; }; done
+# Each point measures for BENCH_IDLE_SEC plus collection time: later points must
+# be far enough apart, or a record would carry a settle time it was not taken at.
+prev=
+for s in "${settles[@]}"; do
+    [[ $s =~ ^[0-9]+$ ]] || { echo "BENCH_SETTLE_SEC: '$settle' is not a list of seconds" >&2; exit 2; }
+    [ -z "$prev" ] || (( s >= prev + ${BENCH_IDLE_SEC:-60} + 30 )) \
+        || { echo "BENCH_SETTLE_SEC: $s comes less than idle + 30 s after $prev" >&2; exit 2; }
+    prev=$s
+done
 idle=${BENCH_IDLE_SEC:-60}
 seed=${BENCH_SEED:-$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')}
 
