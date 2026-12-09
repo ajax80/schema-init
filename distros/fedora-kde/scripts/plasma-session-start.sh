@@ -93,8 +93,13 @@ done
 # Every boot's first session attempt exits rc=1 and the respawn succeeds; the
 # truncating redirect below erased attempt 1's reason. Keep the prior log.
 [ -f "$HOME/kwin-debug.log" ] && mv -f "$HOME/kwin-debug.log" "$HOME/kwin-debug.log.prev"
+# Touched before kwin starts: only an X socket newer than this can be kwin's.
+# The pid file tells the autostart runner which kwin is this session's.
+_kwin_mark="${XDG_RUNTIME_DIR:-/tmp}/schema-kwin-start"
+: > "$_kwin_mark"
 /usr/bin/kwin_wayland --drm --xwayland >"$HOME/kwin-debug.log" 2>&1 &
 KWIN=$!
+echo "$KWIN" > "${XDG_RUNTIME_DIR:-/tmp}/schema-kwin.pid"
 # schema-dbus-session-run.sh's broker-health watchdog kills this script's PID
 # with a plain TERM when the session bus dies mid-session -- but a bare
 # `kill` on a shell process doesn't propagate to backgrounded children, so
@@ -124,7 +129,9 @@ export WAYLAND_DISPLAY=wayland-0
 # first X client) kwin holds the listening socket itself, but Fedora's kwin
 # has cap_sys_nice, so its fds are root's to read. Then: a socket still
 # listening has a live holder, one held by any process we can read is not
-# kwin's, and what remains, owned by this user, is. Two left: no guess.
+# kwin's, and what remains, owned by this user and made after this kwin
+# started ($4, a file touched just before it), is: a previous attempt's kwin,
+# still shutting down, is as unreadable as this one. Two left: no guess.
 # $2 /proc, $3 the X socket dir, for tests.
 _schema_kwin_xdisplay() {
     _p=${2:-/proc} _d=${3:-/tmp/.X11-unix}
@@ -137,7 +144,7 @@ _schema_kwin_xdisplay() {
     for _l in $(awk -v d="$_d/X" 'FNR > 1 && $4 == "00010000" && index($8, d) == 1 {
             n = substr($8, length(d) + 1); if (n ~ /^[0-9]+$/) print $7 ":" n }' "$_p/net/unix" 2>/dev/null); do
         _n=${_l#*:}
-        [ -n "$(find "$_d" -maxdepth 1 -name "X$_n" -type s -user "${_uid:-$(id -u)}" 2>/dev/null)" ] || continue
+        [ -n "$(find "$_d" -maxdepth 1 -name "X$_n" -type s -user "${_uid:-$(id -u)}" ${4:+-newer "$4"} 2>/dev/null)" ] || continue
         _h=$(find "$_p"/[0-9]*/fd -lname "socket:\[${_l%%:*}\]" 2>/dev/null | sed "s|^$_p/||; s|/.*||" | sort -u)
         [ -z "$_h" ] || [ "$_h" = "$1" ] || continue
         [ -z "$_found" ] || return 1
@@ -147,7 +154,7 @@ _schema_kwin_xdisplay() {
 }
 i=0
 while [ $i -lt 60 ]; do
-    _x=$(_schema_kwin_xdisplay "$KWIN") && { export DISPLAY="$_x"; break; }
+    _x=$(_schema_kwin_xdisplay "$KWIN" "" "" "$_kwin_mark") && { export DISPLAY="$_x"; break; }
     sleep 0.5
     i=$((i+1))
 done

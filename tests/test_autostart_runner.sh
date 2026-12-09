@@ -51,7 +51,9 @@ LISTEN='import socket,sys,time
 for p in sys.argv[1:]:
     s=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1); globals().setdefault("k",[]).append(s)
 time.sleep(30)'
-run '"$T/bin/kwin_wayland" -c "$LISTEN" "$T/x11/X3" "$T/run/wayland-7" & sleep 0.5; python3 -c "$LISTEN" "$T/x11/X8" & wait' 
+# A second, newer kwin (a nested test compositor) serves X9: the runner follows
+# the session's kwin, which plasma-session-start.sh records.
+run '"$T/bin/kwin_wayland" -c "$LISTEN" "$T/x11/X3" "$T/run/wayland-7" & echo $! > "$T/run/schema-kwin.pid"; sleep 0.5; python3 -c "$LISTEN" "$T/x11/X8" & "$T/bin/kwin_wayland" -c "$LISTEN" "$T/x11/X9" & wait' 
 grep -qx 'WAYLAND_DISPLAY=wayland-7' "$T/seen" 2>/dev/null \
     || { echo "FAIL: no plasmashell: entry did not get kwin's socket"; fail=1; }
 grep -qx 'DISPLAY=:3' "$T/seen" 2>/dev/null \
@@ -68,12 +70,23 @@ LOG="$T/home/.local/state/schema-user/log/autostart-runner.log"
 mark() { printf '[Desktop Entry]\nType=Application\nExec=sh -c "touch %s/launched-%s"\n%b' "$T" "$1" "${2:-}"; }
 # X-systemd-skip entries run only if a stock session unit runs their program:
 # sysprog is wanted (through a nested target), lsprog has a unit nothing wants.
-for p in sysprog lsprog; do printf '#!/bin/sh\ntouch "%s/launched-%s"\n' "$T" "$p" > "$T/bin/$p"; chmod +x "$T/bin/$p"; done
+for p in sysprog lsprog dropprog tmplprog envprog; do printf '#!/bin/sh\ntouch "%s/launched-%s"\n' "$T" "$p" > "$T/bin/$p"; chmod +x "$T/bin/$p"; done
 mkdir -p "$T/sd/plasma-core.target.wants"
 printf '[Unit]\nRequires=plasma-core.target\n' > "$T/sd/plasma-workspace-wayland.target"
 printf '[Service]\nExecStart=/usr/bin/sysprog --x\n' > "$T/sd/plasma-sysprog.service"
 ln -s ../plasma-sysprog.service "$T/sd/plasma-core.target.wants/plasma-sysprog.service"
 printf '[Service]\nExecStart=-/usr/libexec/lsprog\n' > "$T/sd/lsprog.service"
+# Also pulled in by stock: a drop-in Wants=, a template instance, and an entry
+# whose Exec starts with env and a variable.
+mkdir -p "$T/sd/plasma-workspace-wayland.target.d"
+printf '[Unit]\nWants=dropprog.service\n' > "$T/sd/plasma-workspace-wayland.target.d/x.conf"
+printf '[Service]\nExecStart=/usr/bin/dropprog\n' > "$T/sd/dropprog.service"
+printf '[Service]\nExecStart=/usr/bin/tmplprog %%i\n' > "$T/sd/tmpl@.service"
+ln -s ../tmpl@.service "$T/sd/plasma-core.target.wants/tmpl@inst.service"
+printf '[Service]\nExecStart=/usr/bin/envprog\n' > "$T/sd/envprog.service"
+ln -s ../envprog.service "$T/sd/plasma-core.target.wants/envprog.service"
+for p in dropprog tmplprog; do printf '[Desktop Entry]\nType=Application\nExec=%s\nX-systemd-skip=true\n' "$T/bin/$p" > "$T/xdg/autostart/$p.desktop"; done
+printf '[Desktop Entry]\nType=Application\nExec=env FOO=1 "%s"\nX-systemd-skip=true\n' "$T/bin/envprog" > "$T/xdg/autostart/envprog.desktop"
 printf '[Desktop Entry]\nType=Application\nExec=%s\nX-systemd-skip=true\n' "$T/bin/sysprog" > "$T/xdg/autostart/sys.desktop"
 printf '[Desktop Entry]\nType=Application\nExec=%s\nX-systemd-skip=true\n' "$T/bin/lsprog" > "$T/xdg/autostart/ls.desktop"
 mark over > "$T/xdg/autostart/over.desktop"
@@ -90,9 +103,14 @@ rm -f "$T"/launched-*
 run 'WAYLAND_DISPLAY=wayland-ps exec "$T/bin/plasmashell"' "$T/launched-sysprog"
 [ -e "$T/launched-sysprog" ] || { echo "FAIL: X-systemd-skip entry a stock session unit runs did not launch"; fail=1; }
 [ ! -e "$T/launched-lsprog" ] || { echo "FAIL: X-systemd-skip entry no stock session unit runs was launched"; fail=1; }
+for p in dropprog tmplprog envprog; do
+    [ -e "$T/launched-$p" ] || { echo "FAIL: X-systemd-skip entry $p, which stock runs, did not launch"; fail=1; }
+done
 grep -q "skip systemd-skip ls.desktop" "$LOG" || { echo "FAIL: skipped systemd-skip entry not logged"; fail=1; }
-# No systemd user units at all: nothing else would start these entries.
+# No Plasma session target among the units (the dir exists, as
+# /etc/systemd/user always does): nothing else would start these entries.
 rm -f "$T"/launched-*
+mkdir -p "$T/none"
 SDIRS="$T/none" run 'WAYLAND_DISPLAY=wayland-ps exec "$T/bin/plasmashell"' "$T/launched-lsprog"
 [ -e "$T/launched-lsprog" ] || { echo "FAIL: with no systemd user units, an X-systemd-skip entry did not launch"; fail=1; }
 [ ! -e "$T/launched-over" ] || { echo "FAIL: user Hidden=true file did not override the system entry"; fail=1; }

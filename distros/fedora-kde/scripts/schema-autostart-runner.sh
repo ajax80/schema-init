@@ -53,7 +53,9 @@ fi
 # first X client) kwin holds the listening socket itself, but Fedora's kwin
 # has cap_sys_nice, so its fds are root's to read. Then: a socket still
 # listening has a live holder, one held by any process we can read is not
-# kwin's, and what remains, owned by this user, is. Two left: no guess.
+# kwin's, and what remains, owned by this user and made after this kwin
+# started ($4, a file touched just before it), is: a previous attempt's kwin,
+# still shutting down, is as unreadable as this one. Two left: no guess.
 # $2 /proc, $3 the X socket dir, for tests.
 _schema_kwin_xdisplay() {
     _p=${2:-/proc} _d=${3:-/tmp/.X11-unix}
@@ -66,7 +68,7 @@ _schema_kwin_xdisplay() {
     for _l in $(awk -v d="$_d/X" 'FNR > 1 && $4 == "00010000" && index($8, d) == 1 {
             n = substr($8, length(d) + 1); if (n ~ /^[0-9]+$/) print $7 ":" n }' "$_p/net/unix" 2>/dev/null); do
         _n=${_l#*:}
-        [ -n "$(find "$_d" -maxdepth 1 -name "X$_n" -type s -user "${_uid:-$(id -u)}" 2>/dev/null)" ] || continue
+        [ -n "$(find "$_d" -maxdepth 1 -name "X$_n" -type s -user "${_uid:-$(id -u)}" ${4:+-newer "$4"} 2>/dev/null)" ] || continue
         _h=$(find "$_p"/[0-9]*/fd -lname "socket:\[${_l%%:*}\]" 2>/dev/null | sed "s|^$_p/||; s|/.*||" | sort -u)
         [ -z "$_h" ] || [ "$_h" = "$1" ] || continue
         [ -z "$_found" ] || return 1
@@ -75,10 +77,15 @@ _schema_kwin_xdisplay() {
     [ -n "$_found" ] && echo "$_found"
 }
 if [ -z "${DISPLAY:-}" ]; then
-    _k=$(pgrep -n -u "$_uid" -x kwin_wayland)
-    [ -n "$_k" ] && _x=$(_schema_kwin_xdisplay "$_k" "" "${SCHEMA_X11_DIR:-}") && export DISPLAY="$_x"
+    # plasma-session-start.sh records the session's kwin: the newest kwin_wayland
+    # could be a nested test compositor or an orphan from an earlier attempt.
+    _rt=${XDG_RUNTIME_DIR:-/run/user/$_uid}
+    _k=$(cat "$_rt/schema-kwin.pid" 2>/dev/null)
+    [ "$(cat "/proc/$_k/comm" 2>/dev/null)" = kwin_wayland ] || _k=$(pgrep -n -u "$_uid" -x kwin_wayland)
+    _m=; [ -e "$_rt/schema-kwin-start" ] && _m=$_rt/schema-kwin-start
+    [ -n "$_k" ] && _x=$(_schema_kwin_xdisplay "$_k" "" "${SCHEMA_X11_DIR:-}" "$_m") && export DISPLAY="$_x"
 fi
-unset _ps _kv _sock _x _k _p _d _c _cm _pp _l _n _h _found
+unset _ps _kv _sock _x _k _p _d _c _cm _pp _l _n _h _found _rt _m
 
 # No Xwayland cookie step: Plasma 6 kwin starts Xwayland on demand with no
 # -auth and grants SI:localuser, so there is nothing to merge -- waiting for it
@@ -133,7 +140,8 @@ _argmatch() {
 shopt -s nullglob
 # Programs stock Plasma starts from systemd --user units: what its session
 # targets pull in (Wants=/Requires= and .wants/ dirs, through nested targets),
-# by ExecStart basename. An X-systemd-skip entry is one of those units' job on
+# by ExecStart basename; drop-ins and template instances count, as for systemd.
+# Not followed: BindsTo=/Upholds= and socket, timer or path activation. An X-systemd-skip entry is one of those units' job on
 # stock, so it runs here only if stock would run it: kaccess, baloo and the
 # tray proxies do; localsearch-3 has a unit nothing wants and never ran on
 # stock (r3 bench, 2026-12-09); at-spi's bus is D-Bus activated on demand, as
@@ -148,7 +156,8 @@ _stock_programs() {
         [ -n "${seen[$u]:-}" ] && continue
         seen[$u]=1
         for p in $_sdirs; do
-            [ -f "$p/$u" ] && for x in $(sed -n 's/^\(Wants\|Requires\)=//p' "$p/$u"); do
+            [ "$u" = plasma-workspace-wayland.target ] && [ -f "$p/$u" ] && _root_found=1
+            for x in $(sed -n 's/^\(Wants\|Requires\)=//p' "$p/$u" "$p/$u.d"/*.conf 2>/dev/null); do
                 case $x in *.target) q+=("$x") ;; *.service) svc[$x]=1 ;; esac
             done
             for d in "$p/$u.wants" "$p/$u.requires"; do
@@ -160,19 +169,24 @@ _stock_programs() {
         done
     done
     for u in "${!svc[@]}"; do
+        case $u in *@?*.service) u=${u%%@*}@.service ;; esac
         for p in $_sdirs; do
             [ -f "$p/$u" ] || continue
-            e=$(sed -n 's/^ExecStart=[-@:+!]*//p' "$p/$u" | head -1)
+            e=$(sed -n 's/^ExecStart=[-@:+!]*//p' "$p/$u" "$p/$u.d"/*.conf 2>/dev/null | grep . | tail -1)
             e=${e%% *}; e=${e##*/}
             case $e in ''|sh|bash|env|dash) ;; *) _stockprog[$e]=1 ;; esac
             break
         done
     done
 }
-_sdirs=${SCHEMA_SYSTEMD_USER_DIRS:-/etc/systemd/user /usr/lib/systemd/user}
+_sdirs=${SCHEMA_SYSTEMD_USER_DIRS:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user /etc/systemd/user /usr/local/lib/systemd/user /usr/lib/systemd/user}
+# Only a walk that found stock's session target, and programs under it, can say
+# what stock runs; without one (plasma units missing or renamed) every entry
+# runs, as before: skipping the polkit agent or powerdevil is worse.
+_root_found=
+_stock_programs
 _have_units=
-for p in $_sdirs; do [ -d "$p" ] && _have_units=1; done
-[ -n "$_have_units" ] && _stock_programs
+[ -n "$_root_found" ] && [ ${#_stockprog[@]} -gt 0 ] && _have_units=1
 
 # The user's dir, then every system config dir (/etc/xdg): stock Plasma runs
 # both, and without the system ones kaccess, DiscoverNotifier, kalendarac,
@@ -197,7 +211,13 @@ for f in "${_entries[@]}"; do
     [ -n "$notin" ] && [[ ";$notin;" == *";KDE;"* ]] && { echo "skip notshowin $name" >>"$LOG"; continue; }
 
     if [ "$(val X-systemd-skip)" = true ] && [ -n "$_have_units" ]; then
-        _e=$(val Exec); _e=${_e%% *}; _e=${_e##*/}
+        # The program, past env, VAR=value and quotes: Exec=env FOO=1 "/usr/bin/x"
+        _e=
+        for _w in $(val Exec); do
+            _w=${_w//\"/}
+            case $_w in env|*=*) continue ;; esac
+            _e=${_w##*/}; break
+        done
         [ -n "${_stockprog[$_e]:-}" ] || { echo "skip systemd-skip $name (no stock session unit runs $_e)" >>"$LOG"; continue; }
     fi
     cond=$(val X-KDE-autostart-condition)

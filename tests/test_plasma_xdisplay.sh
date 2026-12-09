@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 S=distros/fedora-kde/scripts/plasma-session-start.sh
 R=distros/fedora-kde/scripts/schema-autostart-runner.sh
 T=$(mktemp -d)
-trap 'rm -rf "$T"' EXIT
+trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 fail() { echo "FAIL plasma_xdisplay: $*"; exit 1; }
 fn() { sed -n '/^_schema_kwin_xdisplay() {$/,/^}$/p' "$1"; }
 fn "$S" > "$T/fn.sh"
@@ -19,7 +19,7 @@ fn "$R" | cmp -s - "$T/fn.sh" || fail "$R and $S carry different _schema_kwin_xd
 command -v python3 >/dev/null || { echo "SKIP: plasma_xdisplay (no python3 to make sockets)"; exit 0; }
 P=$T/proc X=$T/x
 mkdir -p "$P/net" "$P/100/fd" "$X"
-xd() { sh -c ". '$T/fn.sh'; _schema_kwin_xdisplay 100 '$P' '$X'"; }
+xd() { sh -c ". '$T/fn.sh'; _schema_kwin_xdisplay 100 '$P' '$X' '${M:-}'"; }
 proc() {   # pid ppid comm argv...
     pid=$1 pp=$2 comm=$3; shift 3
     mkdir -p "$P/$pid/fd"
@@ -44,6 +44,17 @@ chmod 000 "$P/100/fd"   # Fedora's kwin has cap_sys_nice: its fds are root's
 [ "$(xd)" = ":2" ] || fail "kwin's listening X2 not found with its fds unreadable (X7 is Xvnc's), got '$(xd)'"
 chmod 755 "$P/100/fd"; ln -s 'socket:[555]' "$P/100/fd/3"
 [ "$(xd)" = ":2" ] || fail "kwin's X2 not found from its own fds, got '$(xd)'"
+# A previous attempt's kwin, still shutting down, holds X1 unreadably too: a
+# socket made before this kwin started ($M) is never this kwin's.
+sock X1; touch -d '-1 min' "$X/X1"; touch -d '-30 sec' "$T/mark"
+listening 111 "$X/X1" > "$P/net/unix"
+chmod 000 "$P/100/fd"
+xd >/dev/null || fail "unmarked: the lone unclaimed X1 should be taken"
+M=$T/mark; export M
+xd >/dev/null && fail "took X1, older than this kwin, for its display: $(xd)"
+listening 111 "$X/X1" 555 "$X/X2" > "$P/net/unix"
+[ "$(xd)" = ":2" ] || fail "with the old kwin's X1 still up, kwin's X2 not chosen, got '$(xd)'"
+chmod 755 "$P/100/fd"; unset M
 sock X4; listening 555 "$X/X2" 777 "$X/X7" 444 "$X/X4" > "$P/net/unix"; rm "$P/100/fd/3"
 xd >/dev/null && fail "guessed between two unclaimed X sockets: $(xd)"
 listening 555 "$X/X2" > "$P/net/unix"
