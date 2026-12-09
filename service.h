@@ -62,16 +62,21 @@ static inline long reclaim_target(long long current, long cap) {
 
 enum { PRESSURE_NONE = 0, PRESSURE_ENTER = 1, PRESSURE_EXIT = -1 };
 
-/* A memory stall counts only when memory is actually short. Boot I/O trips
- * the psi trigger with most of RAM free (DBox: 3.1 of 3.8 GB available,
- * kswapd idle), and freezing or reclaiming services then only pushes the
- * session stack into swap. Unknown total (0) keeps psi alone deciding.
- * Pure — unit-tested in tests/test_pressure_step.c. */
+/* A memory stall counts only when memory is actually short or the kernel is
+ * reclaiming. Boot I/O trips the psi trigger with most of RAM free (DBox: 3.1
+ * of 3.8 GB available, pgscan 0), and freezing or reclaiming services then
+ * only pushes the session stack into swap. Page-cache thrash can leave
+ * MemAvailable high, but it shows up as pgscan advancing. Once in survival a
+ * stall alone holds it, or a reclaim that lifts MemAvailable over the line
+ * would thaw and re-enter every few seconds (init.c pid1_loop_pressure
+ * applies both). Unknown meminfo (< 0, or total 0)
+ * keeps psi alone deciding. Pure — unit-tested in tests/test_pressure_step.c. */
 #define MEM_SHORT_PCT          20
 static inline int mem_short(long avail_kb, long total_kb) {
-    if (total_kb <= 0) return 1;
-    return avail_kb * 100 < total_kb * MEM_SHORT_PCT;
+    if (avail_kb < 0 || total_kb <= 0) return 1;
+    return (long long)avail_kb * 100 < (long long)total_kb * MEM_SHORT_PCT;
 }
+
 
 /* Survival-posture hysteresis on CLOCK_MONOTONIC ms: enter on the first
  * stalled pass, leave after THAW_DELAY_MS with no stall, however far apart

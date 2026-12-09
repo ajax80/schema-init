@@ -44,6 +44,9 @@ int main(void) {
     assert(mem_short(1000000 * MEM_SHORT_PCT / 100 - 1, 1000000));
     /* unreadable meminfo keeps the old behaviour: psi alone decides */
     assert(mem_short(0, 0));
+    assert(mem_short(-1, 3825072));
+    /* 22 GB available would overflow a 32-bit long times 100 */
+    assert(!mem_short(22000000, 24000000));
 
     printf("all pressure_step tests passed\n");
     return 0;

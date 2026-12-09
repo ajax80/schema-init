@@ -583,7 +583,8 @@ static double read_system_mem_pressure(void) {
 static void read_meminfo_kb(long *avail, long *total) {
     FILE *f = fopen("/proc/meminfo", "r");
     char line[128];
-    *avail = *total = 0;
+    *avail = -1;
+    *total = 0;
     if (!f) return;
     while (fgets(line, sizeof(line), f)) {
         if (!strncmp(line, "MemTotal:", 9)) sscanf(line + 9, "%ld", total);
@@ -596,6 +597,27 @@ static int system_mem_short(void) {
     long avail, total;
     read_meminfo_kb(&avail, &total);
     return mem_short(avail, total);
+}
+
+/* pgscan advanced since the previous stall pass: the kernel is reclaiming.
+ * A baseline older than THAW_DELAY_MS is stale (scanning hours ago says
+ * nothing about this stall), so the first pass of an episode reports 0 and the
+ * next trigger window, about 1 s later, decides. */
+static int kernel_scanning(uint64_t now_ms) {
+    static unsigned long long prev;
+    static uint64_t prev_ms;
+    unsigned long long v, sum = 0;
+    char key[64];
+    int scanning;
+    FILE *f = fopen("/proc/vmstat", "r");
+    if (!f) return 0;
+    while (fscanf(f, "%63s %llu", key, &v) == 2)
+        if (!strcmp(key, "pgscan_kswapd") || !strcmp(key, "pgscan_direct")) sum += v;
+    fclose(f);
+    scanning = prev_ms && now_ms - prev_ms <= THAW_DELAY_MS && sum > prev;
+    prev = sum;
+    prev_ms = now_ms;
+    return scanning;
 }
 
 static int critical_cpu_pressure(void) {
@@ -1220,12 +1242,14 @@ static void remount_all_ro(void) {
     }
 }
 
-/* Survival posture: enter on the first stalled pass, thaw after
- * THAW_DELAY_MS without one. With a psi trigger armed, memory stall is
- * the trigger alone; avg10's ~14 s decay would hold the thaw. */
+/* Survival posture: enter on the first stalled pass that counts (see
+ * mem_short), thaw after THAW_DELAY_MS without one. With a psi trigger armed
+ * the stall is the trigger, not avg10, whose ~14 s decay would hold the thaw. */
 static void pid1_loop_pressure(int psi_fired) {
-    int mem = (psi_fired || (psi_fd < 0 && read_system_mem_pressure() > 10.0)) && system_mem_short();
     uint64_t now = monotonic_ms();
+    int stall = psi_fired || (psi_fd < 0 && read_system_mem_pressure() > 10.0);
+    /* short-circuit: meminfo and vmstat are read only on a stalled pass */
+    int mem = stall && (system_under_pressure || system_mem_short() || kernel_scanning(now));
     /* avg10 only moves every 2 s; reading it faster returns the same value. */
     if ((int64_t)now >= cpu_check_due) {
         cpu_check_due = (int64_t)now + CPU_CHECK_MS;
