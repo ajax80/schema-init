@@ -12,5 +12,13 @@ if [ -x "$_br" ] && command -v gdbus >/dev/null && [ -n "$XDG_RUNTIME_DIR" ]; th
         unset _p
     fi
     setsid -f sh -c 'echo $$ > "$1/bench-ready.pid"; exec "$2"' sh "$XDG_RUNTIME_DIR" "$_br" >/dev/null 2>&1 </dev/null
+    # One line per session attempt, so retries show in the record instead of
+    # only the attempt that survived.
+    echo >> "$XDG_RUNTIME_DIR/bench-ready.launches"
+    # One sampler per boot: a later attempt must not restart its series.
+    [ -e "$XDG_RUNTIME_DIR/bench-samples" ] || {
+        : > "$XDG_RUNTIME_DIR/bench-samples"
+        setsid -f "$_br" --sample >/dev/null 2>&1 </dev/null
+    }
 fi
 unset _br

@@ -4,7 +4,10 @@
 #   bench-ab.sh OUT ROUNDS STOCK_ID SCHEMA_ID [ssh-opts...] HOST
 # ROUNDS is per side and must be even. BENCH_STOCK_HOST: where the target
 # answers when booted stock, if not HOST (Eli gets another DHCP address and no
-# tailscale under stock systemd). BENCH_SEED fixes the boot order.
+# tailscale under stock systemd). BENCH_SEED fixes the boot order. BENCH_UID:
+# the session user whose readiness is measured (default: the ssh user's uid on
+# the target). BENCH_SETTLE_SEC may list several settle points (120,240,480),
+# each measured in the same boot and recorded as "### A1 @120".
 # The target needs passwordless sudo and grub2-set-default; tests/livetest/bench-metrics
 # is copied to /tmp/bench-metrics each boot (/tmp is cleared). One A and one B
 # warm-up boot come first and are marked discarded.
@@ -23,6 +26,16 @@ stock_host=${BENCH_STOCK_HOST:-$schema_host}
 host=$schema_host
 here=$(cd "$(dirname "$0")" && pwd)
 settle=${BENCH_SETTLE_SEC:-240}
+IFS=, read -ra settles <<< "$settle"
+# Each point measures for BENCH_IDLE_SEC plus collection time: later points must
+# be far enough apart, or a record would carry a settle time it was not taken at.
+prev=
+for s in "${settles[@]}"; do
+    [[ $s =~ ^[0-9]+$ ]] || { echo "BENCH_SETTLE_SEC: '$settle' is not a list of seconds" >&2; exit 2; }
+    [ -z "$prev" ] || (( s >= prev + ${BENCH_IDLE_SEC:-60} + 30 )) \
+        || { echo "BENCH_SETTLE_SEC: $s comes less than idle + 30 s after $prev" >&2; exit 2; }
+    prev=$s
+done
 idle=${BENCH_IDLE_SEC:-60}
 seed=${BENCH_SEED:-$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')}
 
@@ -46,16 +59,21 @@ boot_into() {
     [ "$before" != "$after" ] || { echo "### boot_id unchanged: did not reboot" >> "$out"; return 1; }
 }
 
+# $1 the record tag. One record per settle point, all in this boot.
 measure() {
-    local up
-    up=$(r "cut -d. -f1 /proc/uptime") || return 1
-    [ "$up" -lt "$settle" ] && sleep $(( settle - up ))
+    local up s suffix
     r "cat > /tmp/bench-metrics && chmod +x /tmp/bench-metrics" < "$here/bench-metrics" || return 1
-    # Collector status checked on its own: a pipeline after it would hide a failure.
-    tmo=$(( idle + 180 )) r "sudo -n env BENCH_IDLE_SEC=$idle /tmp/bench-metrics" >> "$out" || return 1
-    if [ "$(r "cat /proc/1/comm")" = systemd ]; then
-        r "systemd-analyze time 2>/dev/null | head -1" >> "$out"
-    fi
+    for s in "${settles[@]}"; do
+        up=$(r "cut -d. -f1 /proc/uptime") || return 1
+        [ "$up" -lt "$s" ] && sleep $(( s - up ))
+        suffix=; (( ${#settles[@]} > 1 )) && suffix=" @$s"
+        echo "### $1$suffix $(date +%T)" >> "$out"
+        # Collector status checked on its own: a pipeline after it would hide a failure.
+        tmo=$(( idle + 180 )) r "sudo -n env BENCH_UID=$uid BENCH_IDLE_SEC=$idle /tmp/bench-metrics" >> "$out" || return 1
+        if [ "$(r "cat /proc/1/comm")" = systemd ]; then
+            r "systemd-analyze time 2>/dev/null | head -1" >> "$out"
+        fi
+    done
 }
 
 RANDOM=$seed
@@ -68,6 +86,8 @@ warm=AB; (( RANDOM % 2 )) && warm=BA
 r true 2>/dev/null || host=$stock_host
 orig=$(r "sudo -n grub2-editenv list" | sed -n 's/^saved_entry=//p')
 [ -n "$orig" ] || { echo "cannot read saved_entry on the target" >&2; exit 1; }
+uid=${BENCH_UID:-$(r "id -u")}
+[[ $uid =~ ^[0-9]+$ ]] || { echo "cannot read the session uid on the target" >&2; exit 1; }
 restore() {
     for host in "$schema_host" "$stock_host"; do
         r "sudo -n grub2-set-default '$orig'" >/dev/null 2>&1 && return
@@ -76,7 +96,7 @@ restore() {
 }
 trap restore EXIT
 echo "# $(date -Is) rounds=$rounds stock=$stock schema=$schema settle=${settle}s target=$schema_host stock_target=$stock_host" >> "$out"
-echo "# seed=$seed warmup=$warm sequence=$seq_ restore=$orig bench_metrics_sha=$(sha256sum < "$here/bench-metrics" | cut -c1-16)" >> "$out"
+echo "# seed=$seed warmup=$warm sequence=$seq_ restore=$orig bench_metrics_sha=$(sha256sum < "$here/bench-metrics" | cut -c1-16) bench_uid=$uid" >> "$out"
 na=0 nb=0
 for (( i = 0; i < ${#warm} + ${#seq_}; i++ )); do
     if (( i < ${#warm} )); then side=${warm:i:1}; else side=${seq_:i-${#warm}:1}; fi
@@ -91,7 +111,6 @@ for (( i = 0; i < ${#warm} + ${#seq_}; i++ )); do
     boot_into "$id" "$h" || exit 1
     got=$(r "cat /proc/1/comm")
     [ "$got" = "$want" ] || { echo "### ${tag%% *} booted $got, wanted $want" >> "$out"; exit 1; }
-    echo "### $tag $(date +%T)" >> "$out"
-    measure || { echo "### measure failed" >> "$out"; exit 1; }
+    measure "$tag" || { echo "### measure failed" >> "$out"; exit 1; }
 done
 echo "### DONE $(date +%T)" >> "$out"
