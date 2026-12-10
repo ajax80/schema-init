@@ -10,6 +10,7 @@
 #include <sys/reboot.h>
 #include <termios.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <errno.h>
 
@@ -874,6 +875,24 @@ static void read_small(const char *path, char *buf, size_t sz) {
     buf[n > 0 ? n : 0] = '\0';
 }
 
+/* The kernel warps the clock only on the first settimeofday() carrying a
+ * timezone, and systemd's initrd leaves that call to the real root. Skip it
+ * with an RTC in local time (dual-boot with Windows, or a box stock systemd
+ * set up that way) and the clock runs hours off until NTP steps it; that
+ * step crosses calendar timers' trigger times and fires them mid-boot. The
+ * call also makes the kernel's 11-minute sync write the RTC in local time.
+ * With a UTC RTC a zero offset seals the warp so nothing later can do it. */
+static void rtc_timewarp(void) {
+    char buf[256];
+    struct timezone tz = { 0, 0 };
+    read_small("/etc/adjtime", buf, sizeof buf);
+    if (adjtime_is_local(buf)) {
+        tzset();
+        tz.tz_minuteswest = rtc_minuteswest(time(NULL));
+    }
+    settimeofday(NULL, &tz);
+}
+
 /* the box's configured console font: vconsole.conf FONT=, Debian FONTFACE= */
 static void rail_vconsole_font(char *out, size_t sz) {
     static const struct { const char *path, *key; } src[] = {
@@ -1512,6 +1531,8 @@ int main(int argc, char **argv) {
             ioctl(fd, TIOCNOTTY);
             close(fd);
         }
+        /* first, so every timestamp and timer this boot sees the right time */
+        rtc_timewarp();
         mount_pseudo();
         /* before modules-load.d, so a module it loads finds its node there */
         static_nodes_boot();
