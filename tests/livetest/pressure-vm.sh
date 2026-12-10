@@ -46,7 +46,7 @@ timeout "$TIMEOUT" qemu-system-x86_64 -enable-kvm -m 512 -smp 2 -no-reboot -nogr
   -kernel "$KERNEL" -initrd "$WORK/initramfs.cpio.gz" \
   -append "console=ttyS0 rdinit=/sbin/schema-init panic=1 loglevel=4" < /dev/null > "$SERIAL" 2>&1 || true
 cp "$SERIAL" "$HERE/last-pressure-serial.log"
-grep -E 'ZRAM-UP|HOG |HOG-AFTER|PRESSURE-END|periph .*(freeze|thaw|reclaim)|hog .*(reclaim)|memory pressure' "$SERIAL"
+grep -E 'swapon=|HOG |HOG-AFTER|PRESSURE-END|periph .*(freeze|thaw|reclaim)|hog .*(reclaim)|memory pressure' "$SERIAL"
 pass=1
 grep -q 'PRESSURE-END' "$SERIAL" || { echo "MISS: run did not finish"; pass=0; }
 # nothing may freeze before the hog starts allocating
@@ -56,6 +56,9 @@ t=$(grep -nE 'periph .*thaw' "$SERIAL" | tail -1 | cut -d: -f1)
 r=$(grep -nE 'HOG t=[0-9]+ released' "$SERIAL" | head -1 | cut -d: -f1)
 [ -n "$f" ] || { echo "MISS: survival never froze the peripheral under real pressure"; pass=0; }
 [ -n "$f" ] && [ -n "$q" ] && [ "$f" -lt "$q" ] && { echo "FAIL: froze before pressure"; pass=0; }
-grep -qE 'reclaim' "$SERIAL" || { echo "MISS: no reclaim under pressure"; pass=0; }
-[ -n "$t" ] && [ -n "$r" ] && [ "$t" -gt "$f" ] || { echo "MISS: never thawed"; pass=0; }
+grep -qE '(periph|hog) +reclaim' "$SERIAL" || { echo "MISS: no reclaim under pressure"; pass=0; }
+[ -n "$t" ] && [ -n "$r" ] && [ "$t" -gt "$f" ] && [ "$t" -gt "$r" ] || { echo "MISS: no thaw after the hog released"; pass=0; }
+# one episode: the posture must not flap during sustained pressure
+n=$(grep -cE 'periph +freeze' "$SERIAL")
+[ "$n" = 1 ] || { echo "FAIL: $n freezes (flapping)"; pass=0; }
 [ $pass = 1 ] && echo ">> RESULT: PASS" || echo ">> RESULT: FAIL (serial: $HERE/last-pressure-serial.log)"

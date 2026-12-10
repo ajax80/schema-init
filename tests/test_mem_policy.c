@@ -5,84 +5,106 @@
 #define T 3825072L                       /* DBox MemTotal, kB */
 #define PCT(p) (T * (p) / 100)
 
+static int pol(mem_latch_t *l, uint64_t now, int stall, long avail, long total, int scan, int recheck) {
+    return mem_policy(l, now, stall, avail, total, scan, recheck);
+}
+
 int main(void) {
-    int u = 0;
+    mem_latch_t l = {0, 0};
+    uint64_t t = 100000;
 
     /* boot-I/O stall, 80% available, kernel not reclaiming: never counts */
-    assert(mem_policy(&u, 1, PCT(80), T, 0, 0) == MEM_NO && !u);
+    assert(pol(&l, t, 1, PCT(80), T, 0, 0) == MEM_NO && !l.under);
     /* genuinely short */
-    assert(mem_policy(&u, 1, PCT(10), T, 0, 0) == MEM_YES && u);
-    u = 0;
+    assert(pol(&l, t, 1, PCT(10), T, 0, 0) == MEM_YES && l.under && l.since_ms == t);
+    l = (mem_latch_t){0, 0};
     /* page-cache thrash: plenty "available" but the kernel is scanning */
-    assert(mem_policy(&u, 1, PCT(40), T, 1, 0) == MEM_YES && u);
-    u = 0;
+    assert(pol(&l, t, 1, PCT(40), T, 1, 0) == MEM_YES && l.under);
+    l = (mem_latch_t){0, 0};
     /* first stall with no (or a stale) pgscan baseline: decide on a re-check */
-    assert(mem_policy(&u, 1, PCT(40), T, -1, 0) == MEM_RECHECK && !u);
+    assert(pol(&l, t, 1, PCT(40), T, -1, 0) == MEM_RECHECK && !l.under);
     /* the re-check itself never defers again */
-    assert(mem_policy(&u, 1, PCT(40), T, 1, 1) == MEM_YES && u);
-    u = 0;
-    assert(mem_policy(&u, 1, PCT(40), T, 0, 1) == MEM_NO && !u);
-    assert(mem_policy(&u, 1, PCT(40), T, -1, 1) == MEM_NO && !u);
+    assert(pol(&l, t + 1000, 1, PCT(40), T, 1, 1) == MEM_YES && l.under);
+    l = (mem_latch_t){0, 0};
+    assert(pol(&l, t + 1000, 1, PCT(40), T, 0, 1) == MEM_NO && !l.under);
+    assert(pol(&l, t + 1000, 1, PCT(40), T, -1, 1) == MEM_NO && !l.under);
     /* short memory needs no re-check */
-    assert(mem_policy(&u, 1, PCT(10), T, -1, 0) == MEM_YES && u);
+    assert(pol(&l, t, 1, PCT(10), T, -1, 0) == MEM_YES && l.under);
 
-    /* hysteresis: once in, stalls hold it below 25%... */
-    assert(mem_policy(&u, 1, PCT(22), T, 0, 0) == MEM_YES && u);
-    /* ...but not above it: a stall alone never holds the latch */
-    assert(mem_policy(&u, 1, PCT(30), T, 0, 0) == MEM_NO && !u);
+    /* minimum hold: for MEM_MIN_HOLD_MS any stall holds, even at 60% after our
+     * own reclaim lifted MemAvailable, so the posture cannot flap */
+    l = (mem_latch_t){0, 0};
+    assert(pol(&l, t, 1, PCT(18), T, 0, 0) == MEM_YES);
+    assert(pol(&l, t + MEM_MIN_HOLD_MS - 1, 1, PCT(60), T, 0, 0) == MEM_YES && l.under);
+    /* hysteresis after the minimum: hold below 25%... */
+    assert(pol(&l, t + MEM_MIN_HOLD_MS, 1, PCT(22), T, 0, 0) == MEM_YES && l.under);
+    /* ...or while the kernel reclaims */
+    assert(pol(&l, t + MEM_MIN_HOLD_MS + 1000, 1, PCT(40), T, 1, 0) == MEM_YES && l.under);
+    /* a stall alone never holds it past the minimum */
+    assert(pol(&l, t + MEM_MIN_HOLD_MS + 2000, 1, PCT(30), T, 0, 0) == MEM_NO && !l.under);
     /* out again, 22% is not enough to re-enter */
-    assert(mem_policy(&u, 1, PCT(22), T, 0, 0) == MEM_NO && !u);
+    assert(pol(&l, t + MEM_MIN_HOLD_MS + 3000, 1, PCT(22), T, 0, 0) == MEM_NO && !l.under);
 
-    /* no stall: never counts, latch left to the thaw */
-    u = 1;
-    assert(mem_policy(&u, 0, PCT(5), T, 1, 0) == MEM_NO && u);
+    /* no stall: holds within the minimum, else never counts (latch left to
+     * the thaw) */
+    l = (mem_latch_t){1, t};
+    assert(pol(&l, t + 1, 0, PCT(60), T, 0, 0) == MEM_YES && l.under);
+    assert(pol(&l, t + MEM_MIN_HOLD_MS, 0, PCT(5), T, 1, 0) == MEM_NO && l.under);
+    l = (mem_latch_t){0, 0};
+    assert(pol(&l, t, 0, PCT(5), T, 1, 0) == MEM_NO && !l.under);
 
     /* unknown telemetry: availability is ignored, reclaim alone decides */
-    u = 0;
-    assert(mem_policy(&u, 1, -1, T, 0, 0) == MEM_NO && !u);
-    assert(mem_policy(&u, 1, -1, 0, 0, 0) == MEM_NO && !u);
-    assert(mem_policy(&u, 1, -1, T, -1, 0) == MEM_RECHECK && !u);
-    assert(mem_policy(&u, 1, -1, T, 1, 0) == MEM_YES && u);
-    assert(mem_policy(&u, 1, -1, T, 0, 0) == MEM_NO && !u);
+    l = (mem_latch_t){0, 0};
+    assert(pol(&l, t, 1, -1, T, 0, 0) == MEM_NO && !l.under);
+    assert(pol(&l, t, 1, -1, 0, 0, 0) == MEM_NO && !l.under);
+    assert(pol(&l, t, 1, -1, T, -1, 0) == MEM_RECHECK && !l.under);
+    assert(pol(&l, t, 1, -1, T, 1, 0) == MEM_YES && l.under);
+    assert(pol(&l, t + MEM_MIN_HOLD_MS, 1, -1, T, 0, 0) == MEM_NO && !l.under);
 
     /* 32-bit: 22 GB available must not overflow into "short" */
-    u = 0;
-    assert(mem_policy(&u, 1, 22000000, 24000000, 0, 0) == MEM_NO);
+    l = (mem_latch_t){0, 0};
+    assert(pol(&l, t, 1, 22000000, 24000000, 0, 0) == MEM_NO);
     assert(mem_below(1000000 * MEM_ENTER_PCT / 100, 1000000, MEM_ENTER_PCT) == 0);
     assert(mem_below(1000000 * MEM_ENTER_PCT / 100 - 1, 1000000, MEM_ENTER_PCT) == 1);
 
     /* pgscan signal */
-    assert(scan_signal(0, 0, 5000, 100, 0) == -1);                       /* no baseline */
+    assert(scan_signal(0, 0, 5000, 100, 0) == -1);                          /* no baseline */
     assert(scan_signal(1000, 100, 1000 + THAW_DELAY_MS + 1, 200, 0) == -1); /* stale */
     assert(scan_signal(1000, 100, 2000, 200, 0) == 1);
     assert(scan_signal(1000, 100, 2000, 100, 0) == 0);
-    /* our own memory.reclaim counted as direct scanning (kernels without
-     * pgscan_proactive): untrusted, so it cannot hold survival by itself */
-    assert(scan_signal(1000, 100, 2000, 200, 1) == 0);
+    /* our own memory.reclaim counted as direct scanning (no pgscan_proactive):
+     * a delta overlapping the write's window may be ours */
+    assert(scan_signal(1000, 100, 2000, 200, 1500) == 0);
+    assert(scan_signal(4000, 100, 5000, 200, 1500) == 0);                   /* inside 3 s */
+    /* the window ends well before a thaw could: later deltas count again */
+    assert(scan_signal(5000, 100, 6000, 200, 1500) == 1);
+    assert(1500 + OWN_RECLAIM_MS < 1500 + THAW_DELAY_MS);
+    /* a write after this delta does not taint it */
+    assert(scan_signal(1000, 100, 2000, 200, 2500) == 1);
 
     /* CPU-entered survival does not make a benign memory stall count: the
      * memory latch is separate from system_under_pressure */
     int under = 0; uint64_t last = 0;
-    u = 0;
-    assert(pressure_step(&under, 1000, &last, 1) == PRESSURE_ENTER);   /* cpu */
-    int mem = mem_policy(&u, 1, PCT(80), T, 0, 0) == MEM_YES;
-    assert(!mem && !u);
+    l = (mem_latch_t){0, 0};
+    assert(pressure_step(&under, 1000, &last, 1) == PRESSURE_ENTER);        /* cpu */
+    int mem = pol(&l, 1000, 1, PCT(80), T, 0, 0) == MEM_YES;
+    assert(!mem && !l.under);
     assert(pressure_step(&under, 1000 + THAW_DELAY_MS, &last, mem) == PRESSURE_EXIT);
 
     /* sustained memory pressure resolves: thaw THAW_DELAY_MS after the last
-     * counting stall, even though stalls keep firing */
-    under = 0; last = 0; u = 0;
-    uint64_t t = 10000;
-    assert(pressure_step(&under, t, &last, mem_policy(&u, 1, PCT(10), T, 0, 0) == MEM_YES) == PRESSURE_ENTER);
-    for (int i = 1; i <= 5; i++)
-        assert(pressure_step(&under, t + i * 1000, &last, mem_policy(&u, 1, PCT(15), T, 0, 0) == MEM_YES) == PRESSURE_NONE);
-    uint64_t recovered = t + 6000;
-    int act = PRESSURE_NONE;
-    for (uint64_t now = recovered; act != PRESSURE_EXIT; now += 1000) {
-        act = pressure_step(&under, now, &last, mem_policy(&u, 1, PCT(40), T, 0, 0) == MEM_YES);
-        assert(now - (t + 5000) <= THAW_DELAY_MS);
+     * counting stall, though stalls keep firing; at most one entry per episode */
+    under = 0; last = 0; l = (mem_latch_t){0, 0};
+    int entries = 0, act;
+    uint64_t now = 10000, last_count = 0;
+    for (; now < 10000 + MEM_MIN_HOLD_MS + 20000; now += 1000) {
+        long avail = now < 10000 + 40000 ? PCT(15) : PCT(40);   /* pressure ends at +40 s */
+        int c = pol(&l, now, 1, avail, T, 0, 0) == MEM_YES;
+        if (c) last_count = now;
+        act = pressure_step(&under, now, &last, c);
+        if (act == PRESSURE_ENTER) entries++;
+        if (act == PRESSURE_EXIT) break;
     }
-    assert(!under && !u);
+    assert(entries == 1 && act == PRESSURE_EXIT && now - last_count == THAW_DELAY_MS && !l.under);
 
     printf("all mem_policy tests passed\n");
     return 0;
