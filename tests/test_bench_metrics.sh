@@ -60,9 +60,10 @@ mk = lambda t, swap, avail, rd: dict(t=t, swaptotal_kib=1000.0, swapfree_kib=100
                                      disk_read_kib=rd, psi_io_some_us=t * 10, psi_mem_some_us=t)
 ss = [mk(40.0, 0, 900, 100), mk(41.0, 300, 500, 200), mk(47.0, 100, 700, 300), mk(48.0, 0, 800, 400)]
 s = dict(w.split("=") for w in bm.sample_summary(ss, 47.5).split())
-if (s["samples"], s["peak_swap_used_kib"], s["min_memavailable_kib"], s["disk_read_kib_at_frame"]) != ("4", "300", "500", "300"):
+if (s["samples"], s["sample_window"], s["peak_swap_used_kib"], s["min_memavailable_kib"],
+    s["disk_read_kib_last_sample_before_frame"]) != ("4", "session", "300", "500", "300"):
     fail(f"sample summary wrong: {s}")
-if dict(w.split("=") for w in bm.sample_summary(ss, None).split())["disk_read_kib_at_frame"] != "-":
+if dict(w.split("=") for w in bm.sample_summary(ss, None).split())["disk_read_kib_last_sample_before_frame"] != "-":
     fail("a run with no frame reported disk reads at the frame")
 if bm.sample_summary([], 47.5) != "samples=0":
     fail("empty series not reported as samples=0")
@@ -80,5 +81,28 @@ ps2 = {
 }
 if bm.samplers(ps2, me) != [7]:
     fail(f"wrong sampler processes picked to stop: {bm.samplers(ps2, me)}")
+
+# Survival counts: this boot's freeze and reclaim seconds from the rail log;
+# an earlier boot's lines, thaws and other events do not count.
+import time
+since = time.mktime(time.strptime("2026-12-09 12:00:00", "%Y-%m-%d %H:%M:%S"))
+put(f"{T}/rail.log", "\n".join([
+    "[2026-12-09 11:50:00] chronyd               freeze        state=FUNDAMENTAL   wt=8  pid=1",
+    "[2026-12-09 12:01:00] chronyd               freeze        state=FUNDAMENTAL   wt=8  pid=1",
+    "[2026-12-09 12:01:00] avahi                 freeze        state=FUNDAMENTAL   wt=8  pid=2",
+    "[2026-12-09 12:01:01] dbus                  reclaim       state=FUNDAMENTAL   wt=8  pid=3",
+    "[2026-12-09 12:01:11] dbus                  reclaim       state=FUNDAMENTAL   wt=8  pid=3",
+    "[2026-12-09 12:01:11] polkitd               reclaim       state=FUNDAMENTAL   wt=8  pid=4",
+    "[2026-12-09 12:02:00] chronyd               thaw          state=FUNDAMENTAL   wt=8  pid=1",
+    "[2026-12-09 12:03:00] chronyd               spawn         state=FUNDAMENTAL   wt=8  pid=1"]) + "\n")
+if bm.survival_counts(since, f"{T}/rail.log") != "survival_freezes=1 reclaim_passes=2":
+    fail(f"survival counts wrong: {bm.survival_counts(since, T + '/rail.log')}")
+if bm.survival_counts(since, f"{T}/none") != "survival_freezes=- reclaim_passes=-":
+    fail("an unreadable rail log was not reported as unknown")
+os.makedirs(f"{T}/j/sys")
+put(f"{T}/j/sys/system.journal", "x" * 65536)
+open(f"{T}/j/sys/system.journal").read()
+if not isinstance(bm.journal_resident_kib((f"{T}/j",)), int) or bm.journal_resident_kib((f"{T}/empty",)) != 0:
+    fail("journal residency not read")
 EOF
 echo "PASS: bench_metrics"

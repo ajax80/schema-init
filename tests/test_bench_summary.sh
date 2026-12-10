@@ -18,10 +18,12 @@ gen() {
 import sys
 o = dict(rounds="4", seq="ABBABAAB", warm="AB", settle="240", uid="1000", done="1",
          drop="", a_init="systemd", a_sel="off", a_cmd="selinux=0", b_init="schema-init",
-         frame="", ruid="", extra_done="0", shell="")
+         frame="", ruid="", extra_done="0", shell="", v="1", b_swappiness="60", drift="",
+         wempty="", wnoframe="", wdup="", drop_key="")
 o.update(a.split("=", 1) for a in sys.argv[2:])
 L = [f"# 2026-12-09T08:00:00-06:00 rounds={o['rounds']} stock=a schema=b settle={o['settle']}s target=x stock_target=x",
-     f"# seed=1 warmup={o['warm']} sequence={o['seq']} restore=b bench_metrics_sha=0 bench_uid={o['uid']}"]
+     f"# seed=1 warmup={o['warm']} sequence={o['seq']} restore=b bench_metrics_sha=0"
+     + (f" bench_uid={o['uid']}" if o['uid'] else "")]
 settles = o["settle"].split(",")
 n = {"A": 0, "B": 0}
 boot = 0
@@ -39,14 +41,30 @@ for side, warm in order:
         init = o["a_init"] if side == "A" else o["b_init"]
         sel = o["a_sel"] if side == "A" else "off"
         cmd = "BOOT_IMAGE=k|ro|" + (o["a_cmd"] if side == "A" else "init=/sbin/schema-init|enforcing=0")
-        L.append(f"init={init} init_sha={side}sha kernel=6.19 uptime={st} boot_id=id-{boot}-{st} selinux={sel}")
+        bid = "id-1-" + st if o["wdup"] and tag == "B1" else f"id-{boot}-{st}"
+        if warm and o["wempty"] == side:
+            continue
+        ver = f"record_version={o['v']} " if o["v"] != "1" else ""
+        L.append(f"{ver}init={init} init_sha={side}sha kernel=6.19 uptime={st} boot_id={bid} selinux={sel}")
         L.append(f"cmdline={cmd}")
         L.append("earliest_surviving_pid1_child=6.5")
         L.append("kwin=28.8 plasmashell=42.9 desktop_kioworker=-")
         frame = o["frame"] if o["frame"] and tag == "B1" else "46.9"
         shell = o["shell"] if o["shell"] and tag == "B1" else "46.7"
         ruid = o["ruid"] if o["ruid"] and tag == "A1" else o["uid"]
-        L.append(f"ready_wayland=40.1 ready_shell={shell} ready_frame={frame} ready_files=1 ready_uid={ruid}")
+        rf = "-" if warm and o["wnoframe"] == side else frame
+        L.append(f"ready_wayland=40.1 ready_shell={shell} ready_frame={rf} ready_files=1 ready_uid={ruid}")
+        if o["v"] == "2":
+            sw = o["b_swappiness"] if side == "B" else "60"
+            if o["drift"] and tag == o["drift"]:
+                sw = "100"
+            cfg = (f"vm_swappiness={sw} vm_watermark_scale_factor=10 vm_watermark_boost_factor=15000 vm_page_cluster=3 "
+                   "vm_vfs_cache_pressure=100 vm_min_free_kbytes=67584 vm_dirty_ratio=20 vm_dirty_background_ratio=10 "
+                   "mnt_root=btrfs:rw,compress=zstd:1 mnt_home=btrfs:rw,compress=zstd:1 mnt_tmp=tmpfs:rw mnt_stacked=0 "
+                   "zram_algo=lzo-rle zram_disksize=3916431360 swaps=zram0:100 zswap=N")
+            L.append(cfg)
+            L.append("disk_read_kib_at_frame=811000 disk_write_kib_at_frame=9000 survival_freezes=0 reclaim_passes=0")
+            L.append("disk_write_kib=41000 journal_resident_kib=52000")
         L.append("stack_procs=14 stack_threads=15 stack_pss_kb=54146 stack_rss_kb=1 pid1_pss_kb=3893 pid1_rss_kb=1 pss_read_failures=0")
         L.append("all_pss_kb=1537336 user_procs=111 load1=0.39")
         L.append("unavail_kib=1949870 slab_kib=143886")
@@ -59,6 +77,8 @@ if o["done"] == "1":
     L.append("### DONE 09:00:00")
 if o["extra_done"] == "1":
     L.append("### DONE 09:00:01")
+if o["drop_key"]:
+    L = [" ".join(w for w in l.split(" ") if not w.startswith(o["drop_key"] + "=")) for l in L]
 open(sys.argv[1], "w").write("\n".join(L) + "\n")
 EOF
 }
@@ -102,4 +122,20 @@ open(sys.argv[1], "w").write("".join(blocks))
 EOF
 python3 "$S" "$T/r" >/dev/null 2>"$T/err" && fail "accepted boots out of the recorded sequence"
 grep -q "sequence" "$T/err" || fail "out-of-order error lacks 'sequence': $(cat "$T/err")"
+
+# Record version 2 (r4 review R4-08): headline metrics and the booted
+# configuration are required; bench_uid is mandatory; warm-ups are checked.
+ok v=2
+grep -q '^journal_resident_kib  *4 ' "$T/out" || fail "v2 summary lacks journal_resident_kib"
+grep -q 'configuration: identical on both sides' "$T/out" || fail "v2 summary does not state configuration parity"
+ok v=2 b_swappiness=180
+grep -q 'vm_swappiness: A=60 B=180' "$T/out" || fail "v2 summary does not report a configuration difference between sides"
+bad "missing.*mnt_root" v=2 drop_key=mnt_root
+bad "missing.*journal_resident_kib" v=2 drop_key=journal_resident_kib
+bad "vm_swappiness differs between boots" v=2 drift=B2
+bad "bench_uid" v=2 uid=
+bad "warm-up record is empty" wempty=A
+bad "warm-up.*never drew" v=2 wnoframe=B
+bad "same boot_id as a warm-up" wdup=1
+bad "record_version=7" v=7
 echo "PASS: bench_summary"
