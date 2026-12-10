@@ -131,7 +131,12 @@ export WAYLAND_DISPLAY=wayland-0
 # listening has a live holder, one held by any process we can read is not
 # kwin's, and what remains, owned by this user and made after this kwin
 # started ($4, a file touched just before it), is: a previous attempt's kwin,
-# still shutting down, is as unreadable as this one. Two left: no guess.
+# still shutting down, is as unreadable as this one. Two left: with $4,
+# both are this kwin's, since kwin 6.8 also makes an Xwayland init display
+# (-initfd, only for its own startup client) right after the real one; the
+# first made (lower socket inode, not lower number: a freed lower number can
+# go to the second) is the real one. Taking the init display hung every X
+# client (2026-12-10 blakbox). Without $4, or three left: no guess.
 # $2 /proc, $3 the X socket dir, for tests.
 _schema_kwin_xdisplay() {
     _p=${2:-/proc} _d=${3:-/tmp/.X11-unix}
@@ -140,15 +145,17 @@ _schema_kwin_xdisplay() {
         [ "$_cm" = "(Xwayland)" ] && [ "$_pp" = "$1" ] || continue
         _x=$(tr '\0' '\n' < "$_c/cmdline" 2>/dev/null | grep -m1 '^:[0-9][0-9]*$') && { echo "$_x"; return 0; }
     done
-    _found=
+    _found='' _fi='' _cnt=0
     for _l in $(awk -v d="$_d/X" 'FNR > 1 && $4 == "00010000" && index($8, d) == 1 {
             n = substr($8, length(d) + 1); if (n ~ /^[0-9]+$/) print $7 ":" n }' "$_p/net/unix" 2>/dev/null); do
         _n=${_l#*:}
         [ -n "$(find "$_d" -maxdepth 1 -name "X$_n" -type s -user "${_uid:-$(id -u)}" ${4:+-newer "$4"} 2>/dev/null)" ] || continue
         _h=$(find "$_p"/[0-9]*/fd -lname "socket:\[${_l%%:*}\]" 2>/dev/null | sed "s|^$_p/||; s|/.*||" | sort -u)
         [ -z "$_h" ] || [ "$_h" = "$1" ] || continue
-        [ -z "$_found" ] || return 1
-        _found=":$_n"
+        _cnt=$((_cnt + 1))
+        [ "$_cnt" -eq 1 ] || { [ -n "${4:-}" ] && [ "$_cnt" -eq 2 ]; } || return 1
+        [ -z "$_fi" ] || [ "${_l%%:*}" -lt "$_fi" ] || continue
+        _found=":$_n" _fi=${_l%%:*}
     done
     [ -n "$_found" ] && echo "$_found"
 }
