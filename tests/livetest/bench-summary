@@ -9,7 +9,20 @@ import math, re, statistics as st, sys
 REQUIRED = ["ready_frame", "boot_id", "init", "init_sha", "kernel", "selinux", "cmdline", "kwin", "plasmashell",
             "earliest_surviving_pid1_child", "stack_pss_kb", "pid1_pss_kb", "unavail_kib",
             "stack_ctxt_per_s", "system_ctxt_per_s", "pss_read_failures"]
+# Record version 2 (bench-metrics RECORD_VERSION) adds the headline metrics,
+# the booted configuration and the frame-time disk reads; a v1 record (no
+# record_version) is checked against the v1 list, so older datasets still read.
+CONFIG = ["vm_swappiness", "vm_watermark_scale_factor", "vm_watermark_boost_factor", "vm_page_cluster",
+          "vm_vfs_cache_pressure", "vm_min_free_kbytes", "vm_dirty_ratio", "vm_dirty_background_ratio",
+          "mnt_root", "mnt_home", "mnt_tmp", "mnt_run", "mnt_dev_shm", "mnt_stacked", "zram_algo", "zram_disksize", "swaps", "zswap"]
+REQUIRED_V = {
+    "1": REQUIRED,
+    "2": REQUIRED + ["record_version", "ready_wayland", "ready_shell", "all_pss_kb", "peak_swap_used_kib",
+                     "disk_read_kib_at_frame", "disk_read_kib", "disk_write_kib", "journal_resident_kib",
+                     "survival_episodes", "reclaim_passes"] + CONFIG,
+}
 SAME = ["init", "init_sha", "kernel", "selinux", "cmdline"]
+SAME_V2 = CONFIG
 METRICS = ["ready_wayland", "ready_shell", "ready_frame", "earliest_surviving_pid1_child", "kwin", "plasmashell",
            "stack_procs", "stack_threads", "stack_pss_kb", "pid1_pss_kb", "all_pss_kb",
            "unavail_kib", "slab_kib", "journal_kib", "user_procs", "load1",
@@ -17,12 +30,14 @@ METRICS = ["ready_wayland", "ready_shell", "ready_frame", "earliest_surviving_pi
            "memfree_kib", "cached_kib", "anonpages_kib", "active_file_kib", "inactive_file_kib", "unevictable_kib",
            "peak_swap_used_kib", "min_memavailable_kib", "zram_orig_kib", "pswpout", "pgmajfault",
            "psi_mem_some_us", "psi_mem_full_us", "psi_io_some_us", "psi_io_full_us",
-           "disk_read_kib_at_frame", "disk_read_kib", "disk_write_kib"]
+           "disk_read_kib_at_frame", "disk_write_kib_at_frame", "disk_read_kib_last_sample_before_frame",
+           "disk_read_kib", "disk_write_kib", "journal_resident_kib", "survival_episodes", "reclaim_passes"]
 
 path = sys.argv[1]
 strict = "--allow-incomplete" not in sys.argv
 errors, done, cur, hdr = [], 0, None, {}
 recs = {}      # settle point -> {"A": [...], "B": [...]}
+warmups = []   # warm-up records: checked, never summarized
 order = []     # (tag, settle) as recorded, warm-ups included
 after_done = False
 for line in open(path):
@@ -40,6 +55,8 @@ for line in open(path):
             side, n, settle = m.group(1), int(m.group(2)), m.group(3) or ""
             order.append((f"{side}{n}", settle))
             if n == 0:
+                cur = {"_tag": f"{side}0", "_settle": settle, "_side": side}
+                warmups.append(cur)
                 continue
             rs = recs.setdefault(settle, {"A": [], "B": []})[side]
             if any(r["_tag"] == f"{side}{n}" for r in rs):
@@ -90,6 +107,26 @@ else:
 
 EXPECT_INIT = {"A": "systemd", "B": "schema-init"}
 uid = hdr.get("bench_uid")
+versions = {r.get("record_version", "1") for by_side in recs.values() for rs in by_side.values() for r in rs}
+for v in sorted(versions - REQUIRED_V.keys()):
+    errors.append(f"record_version={v} is not one this bench-summary knows")
+if len(versions) > 1:
+    errors.append(f"records mix versions {sorted(versions)}")
+v2 = "2" in versions
+if v2 and uid is None:
+    errors.append("header lacks bench_uid=: a v2 run must say whose session it measured")
+
+# A warm-up boot is not summarized, but in v2 it must have happened as
+# declared: the right init, a boot of its own, a probe result. v1 never
+# checked warm-ups, and its datasets keep reading as they did.
+for w in (warmups if v2 else []):
+    tag = w["_tag"] + (" @" + w["_settle"] if w["_settle"] else "")
+    if w.get("boot_id", "-") in ("-", "None") or w.get("init", "-") in ("-", "None"):
+        errors.append(f"{tag} (warm-up): no boot_id/init: the warm-up record is empty")
+    elif w["init"] != EXPECT_INIT[w["_side"]]:
+        errors.append(f"{tag} (warm-up): side {w['_side']} init is {w['init']}, not {EXPECT_INIT[w['_side']]}")
+    if v2 and w.get("ready_frame", "-") in ("-", "None"):
+        errors.append(f"{tag} (warm-up): no ready_frame: the session never drew")
 
 
 def num(r, k):
@@ -118,7 +155,7 @@ for settle, by_side in recs.items():
             errors.append(f"no {side} boots{' @' + settle if settle else ''}")
         for r in rs:
             tag = r["_tag"] + (" @" + settle if settle else "")
-            missing = [k for k in REQUIRED if r.get(k, "-") in ("-", "None")]
+            missing = [k for k in REQUIRED_V.get(r.get("record_version", "1"), REQUIRED) if r.get(k, "-") in ("-", "None")]
             if missing:
                 errors.append(f"{tag}: missing {', '.join(missing)}")
             if r.get("pss_read_failures", "0") not in ("0", "-"):
@@ -138,6 +175,8 @@ for settle, by_side in recs.items():
             rw, rsh, rf = num(r, "ready_wayland"), num(r, "ready_shell"), num(r, "ready_frame")
             if None not in (rw, rsh, rf) and not rw <= rsh <= rf:
                 errors.append(f"{tag}: ready_wayland/ready_shell/ready_frame out of order: {rw} {rsh} {rf}")
+            if v2 and r.get("boot_id", "-") not in ("-", "None") and any(w.get("boot_id") == r["boot_id"] for w in warmups):
+                errors.append(f"{tag}: same boot_id as a warm-up")
             b = r.get("boot_id")
             if b in (None, "-"):
                 continue
@@ -145,7 +184,7 @@ for settle, by_side in recs.items():
             if key in boot_ids:
                 errors.append(f"{tag}: same boot_id as {boot_ids[key]}")
             boot_ids[key] = tag
-        for k in SAME:
+        for k in SAME + (SAME_V2 if v2 else []):
             vals = {r.get(k) for r in rs}
             if len(vals) > 1:
                 errors.append(f"side {side}: {k} differs between boots: {sorted(map(str, vals))}")
@@ -167,6 +206,19 @@ for settle, by_side in recs.items():
         if base_cmdline(a0.get("cmdline")) != base_cmdline(b0.get("cmdline")):
             errors.append("A and B cmdlines differ beyond init=/selinux=/enforcing=")
 errors = list(dict.fromkeys(errors))
+
+# Configuration parity: the A/B compares inits, so a policy difference
+# between the sides is reported beside the numbers it may explain. Not an
+# error: a run measuring a known difference is still a valid run.
+config_notes = []
+if v2:
+    for settle, by_side in recs.items():
+        if by_side["A"] and by_side["B"]:
+            a0, b0 = by_side["A"][0], by_side["B"][0]
+            for k in CONFIG:
+                if a0.get(k) != b0.get(k):
+                    config_notes.append(f"{k}: A={a0.get(k)} B={b0.get(k)}")
+    config_notes = list(dict.fromkeys(config_notes))
 
 for settle, by_side in recs.items():
     if settle:
@@ -191,6 +243,12 @@ for settle, by_side in recs.items():
         rb = f"{fmt(min(b))}-{fmt(max(b))}" if b else "-"
         print(f"{k:32}{len(a):>4}{fa:>10}{ra:>18}{len(b):>4}{fb:>10}{rb:>18}{pct:>8}")
 
+if config_notes:
+    print("# configuration differs between sides (not an init difference):")
+    for n in config_notes:
+        print(f"#   {n}")
+elif v2:
+    print("# configuration: identical on both sides")
 for e in errors:
     print(f"ERROR: {e}", file=sys.stderr)
 sys.exit(1 if errors and strict else 0)

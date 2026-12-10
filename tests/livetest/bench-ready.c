@@ -35,6 +35,10 @@
 #define H 64
 
 static double t_wayland = -1, t_shell = -1, t_frame = -1;
+// Whole-disk KiB read when the frame was presented (R4-07): read at the
+// event, not from the nearest 1 s sample before it.
+static long long frame_rd = -1, frame_wr = -1;
+static void disk_kib(long long *rd, long long *wr);
 static int reconnects = -1;
 static char path[4096], boot_id[64] = "-";
 
@@ -64,6 +68,7 @@ static void write_result(void)
 	if (t_wayland >= 0) fprintf(f, "ready_wayland=%.1f\n", t_wayland);
 	if (t_shell >= 0) fprintf(f, "ready_shell=%.1f\n", t_shell);
 	if (t_frame >= 0) fprintf(f, "ready_frame=%.1f\n", t_frame);
+	if (frame_rd >= 0) fprintf(f, "frame_disk_read_kib=%lld\nframe_disk_write_kib=%lld\n", frame_rd, frame_wr);
 	const char *sess = getenv("XDG_SESSION_ID");
 	fprintf(f, "uid=%u\nsession=%s\nboot_id=%s\nreconnects=%d\n", (unsigned)getuid(),
 		sess && *sess ? sess : "-", boot_id, reconnects < 0 ? 0 : reconnects);
@@ -147,6 +152,7 @@ static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t s
 	// CLOCK_BOOTTIME by the offset between the two clocks right now.
 	double ts = (((uint64_t)sec_hi << 32) | sec_lo) + nsec / 1e9;
 	t_frame = now(CLOCK_BOOTTIME) - (now(pres_clock) - ts);
+	disk_kib(&frame_rd, &frame_wr);
 	wp_presentation_feedback_destroy(f);
 	done = 1;
 }
@@ -270,10 +276,11 @@ static void disk_kib(long long *rd, long long *wr)
 {
 	char line[512], name[64], sys[128];
 	unsigned long long f[11];
-	*rd = *wr = 0;
+	*rd = *wr = -1;   // unknown, never a measured zero
 	FILE *fp = fopen("/proc/diskstats", "r");
 	if (!fp)
 		return;
+	*rd = *wr = 0;
 	while (fgets(line, sizeof line, fp)) {
 		if (sscanf(line, "%*u %*u %63s %llu %llu %llu %llu %llu %llu %llu", name, &f[0], &f[1], &f[2],
 			   &f[3], &f[4], &f[5], &f[6]) != 8)
