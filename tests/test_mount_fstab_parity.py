@@ -45,7 +45,7 @@ def check(name, ok, detail=''):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  — {detail}" if detail and not ok else ''))
 
 
-def run(fstab, mounted='', fail='', units=None):
+def run(fstab, mounted='', fail='', units=None, args=(), parallel=1, hold=''):
     t = tempfile.mkdtemp(prefix='schema-parity-')
     try:
         b = os.path.join(t, 'bin')
@@ -72,8 +72,11 @@ def run(fstab, mounted='', fail='', units=None):
                    SCHEMA_FSTAB=os.path.join(t, 'fstab'), SCHEMA_CONSOLE=os.path.join(t, 'console'),
                    SCHEMA_CMDLINE=os.path.join(t, 'cmdline'), SCHEMA_RUN=t,
                    SCHEMA_UNIT_DIRS=' '.join(ud) or os.path.join(t, 'none'),
-                   FAKE_MOUNTED=mounted, FAKE_MOUNT_FAIL=fail)
-        r = subprocess.run(['sh', SCRIPT], env=env, capture_output=True, text=True, timeout=30)
+                   FAKE_MOUNTED=mounted, FAKE_MOUNT_FAIL=fail, SCHEMA_TMP_LOCK_HOLD=hold)
+        ps = [subprocess.Popen(['sh', SCRIPT, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              for _ in range(parallel)]
+        outs = [p.communicate(timeout=30)[0] for p in ps]
+        r = subprocess.CompletedProcess(ps[0].args, max(p.returncode for p in ps), ''.join(outs), '')
         calls = open(os.path.join(t, 'calls')).read().splitlines() if os.path.exists(os.path.join(t, 'calls')) else []
         return r.returncode, calls, r.stdout + r.stderr
     finally:
@@ -140,6 +143,19 @@ check('nofail fstab /tmp that failed: no tmpfs in its place',
 rc, calls, out = run('UUID=d /data ext4 defaults 0 0\n', units=WANTED)
 check('tmp.mount applied before the disk mounts', calls[:1] and calls[0].endswith('tmpfs /tmp')
       and any('/data' in c for c in calls[1:]), calls)
+print('--tmp (sysprep, before it lays out /tmp)')
+rc, calls, out = run('UUID=d /data ext4 defaults 0 0\n', units=WANTED, args=['--tmp'])
+check('--tmp: tmp.mount only, no disk mounts', len(calls) == 1 and calls[0].endswith('tmpfs /tmp') and rc == 0, calls)
+rc, calls, out = run('tmpfs /tmp tmpfs size=2G 0 0\nUUID=d /data ext4 defaults 0 0\n', units=WANTED, args=['--tmp'])
+check('--tmp: an fstab tmpfs /tmp is mounted, tmp.mount is not', calls == ['mount -t tmpfs -o size=2G tmpfs /tmp'], calls)
+rc, calls, out = run('UUID=x /tmp ext4 defaults 0 2\n', units=WANTED, args=['--tmp'])
+check('--tmp: a disk /tmp waits for the full pass', calls == [], calls)
+rc, calls, out = run('', units=WANTED, args=['--tmp'], parallel=2, hold='0.5')
+check('--tmp and the full pass racing: one tmpfs on /tmp, not two',
+      sum(c.endswith('tmpfs /tmp') for c in calls) == 1, calls)
+rc, calls, out = run('tmpfs /tmp tmpfs size=2G 0 0\n')
+check('full pass: an fstab tmpfs /tmp mounted once, not mounted then remounted',
+      calls == ['mount -t tmpfs -o size=2G tmpfs /tmp'], calls)
 rc, calls, out = run('', units=WANTED, mounted='/tmp')
 check('/tmp already mounted: left alone', calls == [], calls)
 

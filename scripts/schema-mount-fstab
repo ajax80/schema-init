@@ -246,7 +246,44 @@ tmp_unit() {
     fi
 }
 
+# /tmp alone: an fstab tmpfs /tmp (no device to wait for), else tmp.mount. A
+# disk /tmp in fstab waits for the full pass. sysprep.svc runs this (--tmp)
+# before it lays out /tmp/.X11-unix and runs systemd-tmpfiles, and the full
+# pass runs it first too; they race at boot, so it holds a lock and a second
+# caller finds /tmp mounted instead of stacking another tmpfs on it.
+tmp_done=0
+setup_tmp() {
+    # a failed exec redirection would end the script: check the dir first
+    if command -v flock >/dev/null 2>&1 && [ -d "${SCHEMA_RUN:-/run}" ] && [ -w "${SCHEMA_RUN:-/run}" ]; then
+        exec 9> "${SCHEMA_RUN:-/run}/schema-mount-tmp.lock"
+        flock 9
+    fi
+    if ! mounted /tmp; then
+        line=$(awk '/^[[:space:]]*#/ { next } $2 == "/tmp" { print $1 "\t" $3 "\t" (NF >= 4 ? $4 : "defaults"); exit }' "$FSTAB")
+        if [ -z "$line" ]; then
+            tmp_unit
+        else
+            _t=$(printf '\t')
+            spec=${line%%"$_t"*} rest=${line#*"$_t"}
+            fs=${rest%%"$_t"*} opts=${rest#*"$_t"}
+            if [ "$fs" = tmpfs ] && ! has_opt "$opts" noauto; then
+                if mount -t tmpfs -o "$(clean_opts "$opts")" "$spec" /tmp 2>&1; then
+                    log "/tmp mounted ($spec)"; tmp_done=1
+                else
+                    log "/tmp mount FAILED ($spec)"; failed=1
+                fi
+            fi
+        fi
+    fi
+    [ -z "${SCHEMA_TMP_LOCK_HOLD:-}" ] || sleep "$SCHEMA_TMP_LOCK_HOLD"   # tests: widen the race
+    exec 9>&-
+}
+
 failed=0
+if [ "${1:-}" = --tmp ]; then
+    setup_tmp
+    exit 0
+fi
 
 do_entry() {
     spec=$1 tgt=$2 fs=$3 opts=$4 fpass=$5
@@ -363,9 +400,10 @@ fi
 # First, before the disk mounts and fsck: under systemd tmp.mount is ordered
 # before almost everything, so nothing should get to write into the on-disk
 # /tmp that the tmpfs then hides.
-tmp_unit
+setup_tmp
 while IFS=$tab read -r pass depth spec tgt fs opts fpass; do
     [ -n "$spec" ] || continue
+    [ "$tgt" = /tmp ] && [ $tmp_done = 1 ] && continue
     if [ "$pass" = skip ]; then log "$tgt skipped (_netdev: no network ordering here)"; continue; fi
     if [ "$pass" = root ]; then remount / "$opts"; continue; fi
     if [ "$pass" = p ]; then do_pseudo "$spec" "$tgt" "$fs" "$opts"; continue; fi
