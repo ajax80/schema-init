@@ -2091,6 +2091,9 @@ class SessionRegistry:
         stale = self._seat_uaccess_stale.get(seat_id, set())
         revoke = (stale | {old}) - {None, active_uid}
         if old == active_uid and prev == fp and not revoke:
+            # Nothing left to do (the failed node may be gone from the DB):
+            # a kept retry would hold a past deadline and a 4 Hz timer forever.
+            self._seat_uaccess_retry.pop(seat_id, None)
             return
         if old != active_uid or revoke:
             targets = list(fp)                    # login / switch / logout / stale: all
@@ -2363,8 +2366,9 @@ class EventDriver:
             return self.mode
         try:
             self._ino = InotifyWatch()
-            for d in self.dirs:
-                self._watch(d, 'essential')
+            # A dir that does not exist yet (udev not up) is picked up by the
+            # reconcile; once watched, losing it is handled at once.
+            self._watch_missing()
             parent = os.path.dirname(self.linger)
             wd = self._ino.add(parent, InotifyWatch.IN_CREATE | InotifyWatch.IN_MOVED_TO
                                | InotifyWatch.IN_ONLYDIR)
@@ -2395,6 +2399,12 @@ class EventDriver:
         if wd is None:
             raise OSError(errno.ENOENT, 'cannot watch %s' % path)
         self._wd[wd] = (role, path)
+
+    def _watch_missing(self):
+        have = {p for r, p in self._wd.values() if r == 'essential'}
+        for d in self.dirs:
+            if d not in have and os.path.isdir(d):
+                self._watch(d, 'essential')
 
     def _watch_linger(self):
         if self._ino is None or any(r == 'linger' for r, _ in self._wd.values()):
@@ -2470,8 +2480,18 @@ class EventDriver:
 
     def _on_reconcile(self):
         self._count('reconcile')
+        try:
+            self._watch_missing()
+        except OSError as e:
+            self.enter_legacy('cannot watch: %s' % e)
+            return False
         self._watch_linger()
-        self.sync_now()
+        # The safety net is the only leader-death reaper: an exception escaping
+        # here would make GLib drop this timer for good.
+        try:
+            self.sync_now()
+        except Exception as e:
+            print('login1-stub: reconcile failed: %r' % e, file=sys.stderr)
         if self.mode == 'event' and time.monotonic() - self._reported >= REPORT_S:
             self._reported = time.monotonic()
             print('login1-stub: event counters %s' % self._report())
@@ -2504,14 +2524,19 @@ class EventDriver:
         now = self._last_sync = time.monotonic()
         self.counters['syncs'] += 1
         self.counters['poll_ms'] += (now - t) * 1000
-        if self.registry.fingerprint() == before:
+        changed = self.registry.fingerprint() != before
+        if not changed:
             self.counters['noop_syncs'] += 1
         if self.mode != 'event':
             return
         if now - self._agg[0] >= 1.0:
             self._agg[2] = self._agg[2] + 1 if self._agg[1] > AGG_LIMIT else 0
             self._agg[0], self._agg[1] = now, 0
-        self._agg[1] += 1
+        # Only syncs that changed state count: a feedback loop keeps changing
+        # it, a udev storm (coldplug, udevadm trigger) does not and is already
+        # rate-capped.
+        if changed:
+            self._agg[1] += 1
         if self._agg[2] >= AGG_SECS:
             self.enter_legacy('sync not converging')
             return
@@ -3946,6 +3971,20 @@ def _exec_self():
               file=sys.stderr)
 
 
+# Always True: a callback that raises or returns False loses the SIGHUP source,
+# and the next HUP would then kill logind instead of re-exec'ing it.
+def _reexec_via(registry):
+    holder = next((o for o in registry.sessions.values()
+                   if o.vt_fd is not None), None) or registry.primary()
+    if holder is None:
+        print("login1-stub: no session to re-exec through — exec'ing bare",
+              file=sys.stderr)
+        _exec_self()
+        return True
+    holder.reexec()
+    return True
+
+
 def main():
     # PID 1 redirects our stdout to a logfile, which makes it block-buffered:
     # diagnostics sit in an 8K buffer and are invisible until the process exits.
@@ -4047,14 +4086,7 @@ def main():
         # those are what the handoff exists to preserve. Re-exec through that
         # session so its release-in-flight check is the one that runs; with no
         # mediation anywhere, any session will do and there is nothing to lose.
-        holder = next((o for o in registry.sessions.values()
-                       if o.vt_fd is not None), None) or registry.primary()
-        if holder is None:
-            print("login1-stub: no session to re-exec through — exec'ing bare",
-                  file=sys.stderr)
-            _exec_self()
-        holder.reexec()
-        return True
+        return _reexec_via(registry)
 
     unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, hup_handler)
 

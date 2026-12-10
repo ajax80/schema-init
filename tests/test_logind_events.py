@@ -601,6 +601,167 @@ def test_failed_exec_keeps_watches():
         stop(d); clear_sessions()
 
 
+# -- final review fixes --------------------------------------------------------
+
+def test_stale_uaccess_retry_cleared():
+    reg = L.SessionRegistry.__new__(L.SessionRegistry)
+    reg._seat_active_uid = {'seat0': UID}
+    reg._seat_uaccess_fp = {'seat0': {}}
+    reg._seat_uaccess_nodes = {'seat0': []}
+    reg._seat_udev_mtime = {'seat0': os.stat(L.UDEV_DATA_DIR).st_mtime_ns}
+    reg._seat_uaccess_stale = {}
+    reg._seat_uaccess_retry = {'seat0': (UID, time.monotonic() - 1)}
+    reg._supervisor_deadline = None
+    reg._reconcile_uaccess('seat0', UID)
+    check('review: a retry with no work left is dropped', reg.next_deadline() is None,
+          repr(reg._seat_uaccess_retry))
+
+
+def test_udev_dir_late():
+    if not needs_vt('review: late udev dir'):
+        return
+    late = os.path.join(TMP, 'udev-late')
+    reg = FakeReg()
+    d = L.EventDriver(reg, vt_path=SYSVT, dirs=(os.path.join(RUNDIR, 'sessions'), late),
+                      linger=LINGER)
+    try:
+        mode = d.start()
+        check('review: missing udev dir at start stays event-driven', mode == 'event', str(mode))
+        os.mkdir(late)
+        d._on_reconcile()
+        spin(0.1); reg.polls = 0
+        open(os.path.join(late, 'c1:1'), 'w').close()
+        spin(0.3)
+        check('review: late udev dir is picked up by the reconcile', reg.polls >= 1,
+              str(reg.polls))
+    finally:
+        stop(d)
+
+
+def test_udev_storm_not_legacy():
+    if not needs_vt('review: long udev storm stays event'):
+        return
+    reg, d = driver()
+    reg.fingerprint = lambda: 0      # a storm: syncs that change nothing
+    i = [0]
+    def churn():
+        i[0] += 1
+        open(os.path.join(UDEV, 'st%d' % (i[0] % 50)), 'w').close()
+    reg.on_poll = churn
+    d.start()
+    try:
+        spin(L.AGG_SECS + 1.5)
+        check('review: a long storm of no-change syncs is not "not converging"',
+              d.mode == 'event', '%s syncs=%d' % (d.mode, reg.polls))
+    finally:
+        reg.on_poll = None; stop(d)
+        for n in os.listdir(UDEV):
+            os.unlink(os.path.join(UDEV, n))
+
+
+def test_failed_bare_hup_survives():
+    class NoSessions:
+        sessions = {}
+        def primary(self):
+            return None
+    real = os.execv
+    def boom(*a):
+        raise OSError(2, 'no such interpreter')
+    os.execv = boom
+    try:
+        ok = L._reexec_via(NoSessions())
+        check('review: failed bare re-exec keeps the HUP source', ok is True, repr(ok))
+    finally:
+        os.execv = real
+
+
+def test_sigchld_under_loop_run():
+    if not needs_vt('review: SIGCHLD under loop.run'):
+        return
+    reg, d = driver()
+    d.start(); spin(0.1); reg.polls = 0
+    loop = GLib.MainLoop()
+    pid = [None]
+    def kick():
+        pid[0] = os.fork()
+        if pid[0] == 0:
+            os._exit(0)
+        return False
+    GLib.timeout_add(50, kick)
+    GLib.timeout_add(400, loop.quit)
+    loop.run()
+    os.waitpid(pid[0], 0)
+    check('review: SIGCHLD wakes a sync inside loop.run()', reg.polls >= 1, str(reg.polls))
+    stop(d)
+
+
+def test_fd_count_flat_over_churn():
+    if not needs_vt('pin: fd count flat over 100 sessions'):
+        return
+    clear_sessions()
+    reg = L.SessionRegistry(private_bus())
+    _, d = driver(reg)
+    # ~16 real session changes/s is past what the convergence guard allows by
+    # design; this test is about descriptors, not that guard
+    agg, L.AGG_LIMIT = L.AGG_LIMIT, 10 ** 6
+    d.start(); spin(0.2)
+    base = len(os.listdir('/proc/self/fd'))
+    try:
+        for i in range(100):
+            leader = subprocess.Popen(['sleep', '30'])
+            write_session(100 + i, leader.pid, ACTIVE=0, STATE='online')
+            spin(0.03)
+            leader.kill(); leader.wait()
+            reg.find(str(100 + i))
+            spin(0.03)
+        now = len(os.listdir('/proc/self/fd'))
+        check('pin: fd count flat over 100 session create/reap cycles',
+              now == base and d.mode == 'event'
+              and all(o.record.synthesised for o in reg.sessions.values()),
+              'base=%d now=%d left=%s mode=%s' % (base, now, sorted(reg.sessions), d.mode))
+    finally:
+        L.AGG_LIMIT = agg
+        stop(d)
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
+def test_inotify_overflow_syncs():
+    if not needs_vt('pin: inotify overflow syncs'):
+        return
+    reg, d = driver()
+    d.start(); spin(0.1); reg.polls = 0
+    try:
+        for i in range(17000):          # past the default 16384 queue
+            open(os.path.join(UDEV, 'o%d' % i), 'w').close()
+        spin(0.5)
+        check('pin: an overflowed inotify queue still syncs, stays event',
+              reg.polls >= 1 and d.mode == 'event', '%d %s' % (reg.polls, d.mode))
+    finally:
+        stop(d)
+        for n in os.listdir(UDEV):
+            os.unlink(os.path.join(UDEV, n))
+
+
+def test_reconcile_survives_poll_error():
+    if not needs_vt('review: reconcile survives a poll error'):
+        return
+    reg, d = driver()
+    d.start(); spin(0.1)
+    def boom():
+        raise RuntimeError('derive failed')
+    reg.on_poll = boom
+    try:
+        try:
+            keep = d._on_reconcile()
+        except RuntimeError:
+            keep = None
+        check('review: a poll error does not drop the safety net', keep is True, repr(keep))
+    finally:
+        reg.on_poll = None; stop(d)
+
+
 TESTS = [
     test_reconcile_grace_deadline,
     test_reconcile_backoff_deadline,
@@ -629,6 +790,14 @@ TESTS = [
     test_main_uses_driver,
     test_exec_fds_cloexec,
     test_failed_exec_keeps_watches,
+    test_stale_uaccess_retry_cleared,
+    test_udev_dir_late,
+    test_udev_storm_not_legacy,
+    test_failed_bare_hup_survives,
+    test_sigchld_under_loop_run,
+    test_fd_count_flat_over_churn,
+    test_inotify_overflow_syncs,
+    test_reconcile_survives_poll_error,
 ]
 
 
