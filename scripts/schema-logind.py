@@ -1300,6 +1300,9 @@ class Login1Session(dbus.service.Object):
                 continue
             body.append(line)
         body += ['%s=%s' % (k, v) for k, v in want.items() if v is not None]
+        # logind watches this directory: a no-op rewrite would wake our own sync
+        if '\n'.join(body) + '\n' == text:
+            return
         tmp = path + '.tmp'
         try:
             with open(tmp, 'w') as f:
@@ -1775,11 +1778,18 @@ class SessionRegistry:
         self._seat_uaccess_retry = {}  # seat_id -> (uid, monotonic) earliest retry after a failure
         self._seat_uaccess_stale = {}  # seat_id -> uids that may still hold ACLs after a failed step
         self.supervisors = None      # UserSupervisors, attached by main()
+        self._supervisor_deadline = None   # monotonic, from the last reconcile
 
     # -- lookup --------------------------------------------------------------
 
     def get(self, sid):
         return self.sessions.get(str(sid))
+
+    def next_deadline(self):
+        due = [t for _, t in self._seat_uaccess_retry.values()]
+        if self._supervisor_deadline is not None:
+            due.append(self._supervisor_deadline)
+        return min(due) if due else None
 
     # A lookup that misses re-reads the directory before answering when it
     # holds an entry the registry doesn't: a compositor asks for its session a
@@ -1790,6 +1800,12 @@ class SessionRegistry:
     # starts the desktop -- see schema-plasma-autologin.sh.
     def _resolve(self, lookup, key):
         obj = lookup(key)
+        # Leader death has no event (no per-session fd, see above) and the
+        # safety-net sync is seconds away: never hand a dead session to an
+        # authorizer in that window.
+        if obj is not None and not obj.record.leader_alive():
+            self.sync()
+            obj = lookup(key)
         if obj is None:
             try:
                 names = os.listdir(SESSIONS_DIR)
@@ -1967,7 +1983,8 @@ class SessionRegistry:
         if self.supervisors:
             # A bug here must never stop the session projection above.
             try:
-                self.supervisors.reconcile(self.session_uids())
+                self._supervisor_deadline = self.supervisors.reconcile(
+                    self.session_uids())
             except Exception as e:
                 print(f"login1-stub: schema-user reconcile failed: {e}",
                       file=sys.stderr)
@@ -2346,6 +2363,21 @@ class UserSupervisors:
                 elif now - st['absent_since'] >= USER_GRACE_S:
                     self._signal(st, signal.SIGTERM)
                     st['stopping'], st['term_at'] = True, now
+        return self._next_deadline(now)
+
+    # What the event loop arms its one timer for; None means nothing is
+    # waiting on the clock and only an event or the safety net wakes us.
+    def _next_deadline(self, now):
+        due = []
+        for st in self.state.values():
+            if st['stopping']:
+                if not st['killed']:
+                    due.append(st['term_at'] + USER_STOP_TIMEOUT_S)
+            elif st['absent_since'] is not None:
+                due.append(st['absent_since'] + USER_GRACE_S)
+            if st['pid'] is None and not st['gave_up'] and st['next_start'] > now:
+                due.append(st['next_start'])
+        return min(due) if due else None
 
 
 class Login1User(dbus.service.Object):

@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Event-driven schema-logind (#644): watchers, EventDriver, and the reconciler
+changes they rely on.
+
+Own private bus and temp rundir; never touches the live logind.
+
+  ./tests/test_logind_events.py        exit 0 all pass, 1 any fail
+"""
+import os
+import pwd
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+TMP = tempfile.mkdtemp(prefix='schema-logind-events-')
+RUNDIR = os.path.join(TMP, 'run-systemd')
+CG = os.path.join(TMP, 'cgroup')
+LINGER = os.path.join(TMP, 'lib', 'linger')
+UDEV = os.path.join(TMP, 'udev-data')
+VTFILE = os.path.join(TMP, 'activevt')
+for _d in (RUNDIR + '/sessions', RUNDIR + '/seats', RUNDIR + '/users', CG,
+           os.path.dirname(LINGER), UDEV):
+    os.makedirs(_d, exist_ok=True)
+with open(VTFILE, 'w') as f:
+    f.write('tty2\n')
+
+os.environ.update({
+    'SCHEMA_LOGIND_RUN_DIR': RUNDIR,
+    'SCHEMA_CGROUP_ROOT': CG,
+    'SCHEMA_LINGER_DIR': LINGER,
+    'SCHEMA_LOGIND_UDEV_DATA': UDEV,
+    'SCHEMA_LOGIND_DEV_DIR': TMP,
+    'SCHEMA_LOGIND_ACTIVE_VT': VTFILE,
+    'SCHEMA_LOGIND_RECONCILE_S': '10',
+})
+
+sys.path.insert(0, os.path.join(REPO, 'scripts'))
+import importlib.util
+spec = importlib.util.spec_from_file_location(
+    'schema_logind', os.path.join(REPO, 'scripts', 'schema-logind.py'))
+L = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(L)
+
+import dbus
+import dbus.bus
+from dbus.mainloop.glib import DBusGMainLoop
+DBusGMainLoop(set_as_default=True)
+
+UID = os.getuid()
+ME = pwd.getpwuid(UID).pw_name
+results = []
+_busd = None
+
+
+def check(name, ok, detail=''):
+    results.append((name, ok, detail))
+    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  — {detail}" if detail else ''))
+    return ok
+
+
+def private_bus():
+    global _busd
+    if _busd is None:
+        _busd = subprocess.Popen(['dbus-daemon', '--session', '--print-address', '--nofork'],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        private_bus.addr = _busd.stdout.readline().strip()
+    return dbus.bus.BusConnection(private_bus.addr)
+
+
+def write_session(sid, leader, **extra):
+    body = {'UID': UID, 'USER': ME, 'ACTIVE': 1, 'STATE': 'active', 'SEAT': 'seat0',
+            'VTNR': 2, 'TYPE': 'wayland', 'CLASS': 'user', 'LEADER': leader}
+    start = L.proc_starttime_ticks(leader)
+    if start:
+        body['LEADER_STARTTIME'] = start
+    body.update(extra)
+    tmp = os.path.join(RUNDIR, 'sessions', '.%s.tmp' % sid)
+    with open(tmp, 'w') as f:
+        f.write(''.join('%s=%s\n' % kv for kv in body.items()))
+    os.rename(tmp, os.path.join(RUNDIR, 'sessions', str(sid)))
+
+
+def clear_sessions():
+    d = os.path.join(RUNDIR, 'sessions')
+    for n in os.listdir(d):
+        os.unlink(os.path.join(d, n))
+
+
+# -- Task 1: reconciler prerequisites ----------------------------------------
+
+def test_reconcile_grace_deadline():
+    sv = L.UserSupervisors()
+    sleeper = subprocess.Popen(['sleep', '30'])
+    try:
+        st = sv._st(UID)
+        st['pid'], st['start'] = sleeper.pid, L.proc_starttime_ticks(sleeper.pid)
+        d = sv.reconcile([], now=100.0)
+        check('reconcile: grace deadline returned',
+              d == 100.0 + L.USER_GRACE_S, repr(d))
+    finally:
+        sleeper.kill(); sleeper.wait()
+
+
+def test_reconcile_backoff_deadline():
+    sv = L.UserSupervisors()
+    st = sv._st(UID)
+    sv._crashed(UID, st, 100.0)
+    # uid stays wanted so the entry is kept; _start declines (now < next_start)
+    d = sv.reconcile([UID], now=100.5)
+    check('reconcile: backoff deadline returned',
+          d == 100.0 + L.USER_BACKOFF_S[0], repr(d))
+
+
+def test_reconcile_idle_none():
+    d = L.UserSupervisors().reconcile([], now=1.0)
+    check('reconcile: nothing pending is None', d is None, repr(d))
+
+
+def test_write_back_unchanged_skips():
+    clear_sessions()
+    write_session(7, os.getpid())
+    path = os.path.join(RUNDIR, 'sessions', '7')
+    rec = L.scan_session_files()['7']
+    obj = L.Login1Session.__new__(L.Login1Session)
+    obj.sid, obj.record = '7', rec
+    before = os.stat(path)
+    obj._write_back_active(True)
+    after = os.stat(path)
+    check('write-back: unchanged content is not rewritten',
+          (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns))
+    obj._write_back_active(False)
+    check('write-back: a real change is still written',
+          L.read_state_file(path).get('ACTIVE') == '0')
+    clear_sessions()
+
+
+def test_resolve_dead_leader():
+    clear_sessions()
+    leader = subprocess.Popen(['sleep', '30'])
+    write_session(8, leader.pid)
+    reg = L.SessionRegistry(private_bus())
+    reg.sync()
+    present = '8' in reg.sessions
+    leader.kill(); leader.wait()
+    got = reg.find('8')
+    check('resolve: live session found first', present)
+    check('resolve: dead-leader session is not handed out',
+          got is None and '8' not in reg.sessions, repr(got))
+    for o in list(reg.sessions.values()):
+        o.shutdown()
+    clear_sessions()
+
+
+TESTS = [
+    test_reconcile_grace_deadline,
+    test_reconcile_backoff_deadline,
+    test_reconcile_idle_none,
+    test_write_back_unchanged_skips,
+    test_resolve_dead_leader,
+]
+
+
+def main():
+    print(f"schema-logind event tests (tmp {TMP})\n")
+    try:
+        for t in TESTS:
+            try:
+                t()
+            except Exception as e:
+                check(t.__name__, False, 'raised %r' % e)
+    finally:
+        if _busd:
+            _busd.terminate()
+    failed = [r for r in results if not r[1]]
+    print(f"\n{len(results) - len(failed)}/{len(results)} passed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()
