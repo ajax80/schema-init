@@ -36,18 +36,6 @@ int main(void) {
     assert(run_until_exit(250) == THAW_DELAY_MS);
     assert(run_until_exit(5000) == THAW_DELAY_MS);
 
-    /* DBox 12-09 B8: psi tripped at boot with 3.1 of 3.8 GB available */
-    assert(!mem_short(3139012, 3825072));
-    assert(!mem_short(1961656, 3825072));
-    assert(mem_short(700000, 3825072));
-    assert(!mem_short(1000000 * MEM_SHORT_PCT / 100, 1000000));
-    assert(mem_short(1000000 * MEM_SHORT_PCT / 100 - 1, 1000000));
-    /* unreadable meminfo keeps the old behaviour: psi alone decides */
-    assert(mem_short(0, 0));
-    assert(mem_short(-1, 3825072));
-    /* 22 GB available would overflow a 32-bit long times 100 */
-    assert(!mem_short(22000000, 24000000));
-
     printf("all pressure_step tests passed\n");
     return 0;
 }

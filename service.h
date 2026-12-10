@@ -62,21 +62,73 @@ static inline long reclaim_target(long long current, long cap) {
 
 enum { PRESSURE_NONE = 0, PRESSURE_ENTER = 1, PRESSURE_EXIT = -1 };
 
-/* A memory stall counts only when memory is actually short or the kernel is
- * reclaiming. Boot I/O trips the psi trigger with most of RAM free (DBox: 3.1
- * of 3.8 GB available, pgscan 0), and freezing or reclaiming services then
- * only pushes the session stack into swap. Page-cache thrash can leave
- * MemAvailable high, but it shows up as pgscan advancing. Once in survival a
- * stall alone holds it, or a reclaim that lifts MemAvailable over the line
- * would thaw and re-enter every few seconds (init.c pid1_loop_pressure
- * applies both). Unknown meminfo (< 0, or total 0)
- * keeps psi alone deciding. Pure — unit-tested in tests/test_pressure_step.c. */
-#define MEM_SHORT_PCT          20
-static inline int mem_short(long avail_kb, long total_kb) {
-    if (avail_kb < 0 || total_kb <= 0) return 1;
-    return (long long)avail_kb * 100 < (long long)total_kb * MEM_SHORT_PCT;
+/* Survival is a host-wide posture: it answers the machine running out of
+ * memory, not one cgroup hitting its own memory.high/max (those limits throttle
+ * and reclaim within the cgroup by themselves).
+ *
+ * A psi memory stall counts only when memory is short or the kernel is
+ * reclaiming. Boot I/O trips the trigger with most of RAM free (DBox: 3.1 of
+ * 3.8 GB available, pgscan 0), and freezing or reclaiming then only pushes
+ * the session stack into swap. Page-cache thrash can leave MemAvailable high
+ * but shows as pgscan advancing.
+ *
+ * The memory latch is separate from the survival posture, so a CPU-entered
+ * survival never makes a benign stall count. It enters below MEM_ENTER_PCT
+ * available (or while the kernel reclaims). For MEM_MIN_HOLD_MS after entry
+ * it holds, stall or not: psi goes quiet for seconds at a time in a sustained
+ * climb, and our own reclaim of frozen services can lift MemAvailable past the
+ * hold line, so without this the posture thaws and re-enters every few seconds
+ * (seen in tests/livetest/pressure-vm.sh). After that it holds only below MEM_HOLD_PCT or while the
+ * kernel reclaims, so an episode always ends once the evidence does. The
+ * thresholds are starting values for small machines, not tuned for large ones.
+ *
+ * scanning: 1 pgscan advanced, 0 it did not, -1 no fresh baseline. A stall
+ * that only reclaim could justify, with no baseline, is decided by a re-check
+ * MEM_RECHECK_MS later (recheck=1), which never defers again. Unknown meminfo
+ * (avail < 0 or total <= 0) leaves reclaim alone to decide.
+ * Pure — unit-tested in tests/test_mem_policy.c. */
+#define MEM_ENTER_PCT          20
+#define MEM_HOLD_PCT           25
+#define MEM_MIN_HOLD_MS        30000
+#define MEM_RECHECK_MS         1000
+enum { MEM_NO = 0, MEM_YES = 1, MEM_RECHECK = 2 };
+
+typedef struct {
+    int      under;
+    uint64_t since_ms;   /* when the latch was entered */
+} mem_latch_t;
+
+/* 1 below pct% of total, 0 not, -1 unknown. long long: 32-bit long overflows. */
+static inline int mem_below(long avail_kb, long total_kb, int pct) {
+    if (avail_kb < 0 || total_kb <= 0) return -1;
+    return (long long)avail_kb * 100 < (long long)total_kb * pct;
 }
 
+static inline int mem_policy(mem_latch_t *l, uint64_t now_ms, int stall, long avail_kb,
+                             long total_kb, int scanning, int recheck) {
+    if (l->under && now_ms - l->since_ms < MEM_MIN_HOLD_MS) return MEM_YES;
+    if (!stall) return MEM_NO;
+    if (mem_below(avail_kb, total_kb, l->under ? MEM_HOLD_PCT : MEM_ENTER_PCT) == 1 || scanning == 1) {
+        if (!l->under) { l->under = 1; l->since_ms = now_ms; }
+        return MEM_YES;
+    }
+    l->under = 0;
+    return scanning < 0 && !recheck ? MEM_RECHECK : MEM_NO;
+}
+
+/* pgscan (kswapd + direct) advanced since a baseline under THAW_DELAY_MS old.
+ * own_ms: when PID 1 last wrote memory.reclaim, on a kernel that counts that as
+ * direct scanning (no pgscan_proactive); 0 otherwise. A delta whose window
+ * overlaps OWN_RECLAIM_MS after that write may be ours, so it reads as 0. The
+ * window is shorter than THAW_DELAY_MS, so it cannot force a thaw by itself.
+ * Pure — unit-tested in tests/test_mem_policy.c. */
+#define OWN_RECLAIM_MS         3000
+static inline int scan_signal(uint64_t prev_ms, unsigned long long prev, uint64_t now_ms,
+                              unsigned long long sum, uint64_t own_ms) {
+    if (!prev_ms || now_ms - prev_ms > THAW_DELAY_MS) return -1;
+    if (own_ms && own_ms <= now_ms && own_ms + OWN_RECLAIM_MS >= prev_ms) return 0;
+    return sum > prev;
+}
 
 /* Survival-posture hysteresis on CLOCK_MONOTONIC ms: enter on the first
  * stalled pass, leave after THAW_DELAY_MS with no stall, however far apart

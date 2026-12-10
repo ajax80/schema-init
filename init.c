@@ -68,6 +68,9 @@ static uint64_t     last_reclaim_ms = 0;
 #define CPU_CHECK_MS        2000            /* critical cpu.pressure avg10 read rate */
 static int          cpu_stalled = 0;
 static int          stall_causes = 0;     /* 1 memory, 2 critical cpu; this episode */
+static mem_latch_t  mem_latch;            /* apart from the posture (mem_policy) */
+static uint64_t     reclaim_write_ms = 0; /* last forked memory.reclaim writer */
+static uint64_t     mem_recheck_ms = 0;   /* due time of a deferred stall decision, 0 none */
 
 /*
  * IEC 62304 / ISO 26262 Safety Audit Traceability:
@@ -593,31 +596,32 @@ static void read_meminfo_kb(long *avail, long *total) {
     fclose(f);
 }
 
-static int system_mem_short(void) {
-    long avail, total;
-    read_meminfo_kb(&avail, &total);
-    return mem_short(avail, total);
-}
-
-/* pgscan advanced since the previous stall pass: the kernel is reclaiming.
- * A baseline older than THAW_DELAY_MS is stale (scanning hours ago says
- * nothing about this stall), so the first pass of an episode reports 0 and the
- * next trigger window, about 1 s later, decides. */
-static int kernel_scanning(uint64_t now_ms) {
-    static unsigned long long prev;
-    static uint64_t prev_ms;
+/* pgscan_kswapd + pgscan_direct; *proactive: the kernel counts memory.reclaim
+ * separately (pgscan_proactive), so our own reclaim cannot appear as scanning. */
+static unsigned long long read_pgscan(int *proactive) {
     unsigned long long v, sum = 0;
     char key[64];
-    int scanning;
     FILE *f = fopen("/proc/vmstat", "r");
+    *proactive = 0;
     if (!f) return 0;
-    while (fscanf(f, "%63s %llu", key, &v) == 2)
+    while (fscanf(f, "%63s %llu", key, &v) == 2) {
         if (!strcmp(key, "pgscan_kswapd") || !strcmp(key, "pgscan_direct")) sum += v;
+        else if (!strcmp(key, "pgscan_proactive")) *proactive = 1;
+    }
     fclose(f);
-    scanning = prev_ms && now_ms - prev_ms <= THAW_DELAY_MS && sum > prev;
-    prev = sum;
-    prev_ms = now_ms;
-    return scanning;
+    return sum;
+}
+
+static unsigned long long scan_prev;
+static uint64_t scan_prev_ms;
+
+static int kernel_scan(uint64_t now_ms) {
+    int proactive, r;
+    unsigned long long sum = read_pgscan(&proactive);
+    r = scan_signal(scan_prev_ms, scan_prev, now_ms, sum, proactive ? 0 : reclaim_write_ms);
+    scan_prev = sum;
+    scan_prev_ms = now_ms;
+    return r;
 }
 
 static int critical_cpu_pressure(void) {
@@ -721,6 +725,7 @@ static void reclaim_pass(void) {
     }
     if (!any) return;
     pid = fork();
+    if (pid > 0) reclaim_write_ms = monotonic_ms();
     if (pid != 0) return; /* parent, or fork failure: do not block PID 1 */
     service_reset_child_sigmask();
     for (i = 0; i < svc_count; i++)
@@ -1242,14 +1247,34 @@ static void remount_all_ro(void) {
     }
 }
 
-/* Survival posture: enter on the first stalled pass that counts (see
- * mem_short), thaw after THAW_DELAY_MS without one. With a psi trigger armed
- * the stall is the trigger, not avg10, whose ~14 s decay would hold the thaw. */
+/* Survival posture: enter on the first stalled pass that counts (mem_policy),
+ * thaw after THAW_DELAY_MS without one. With a psi trigger armed the stall is
+ * the trigger, not avg10, whose ~14 s decay would hold the thaw. */
 static void pid1_loop_pressure(int psi_fired) {
+    static int meminfo_warned;
     uint64_t now = monotonic_ms();
     int stall = psi_fired || (psi_fd < 0 && read_system_mem_pressure() > 10.0);
-    /* short-circuit: meminfo and vmstat are read only on a stalled pass */
-    int mem = stall && (system_under_pressure || system_mem_short() || kernel_scanning(now));
+    int recheck = 0, mem = 0;
+    if (!stall && mem_recheck_ms && now >= mem_recheck_ms)
+        stall = recheck = 1;
+    /* keep the pgscan baseline fresh on passes that run anyway, so the first
+     * stall of an episode can usually decide at once instead of re-checking */
+    if (!stall && now - scan_prev_ms > THAW_DELAY_MS / 2)
+        kernel_scan(now);
+    if (stall) {
+        long avail, total;
+        int r;
+        read_meminfo_kb(&avail, &total);
+        if (avail < 0 && !meminfo_warned) {
+            meminfo_warned = 1;
+            printf("[schema-init] memory pressure: no MemAvailable; stalls count only while the kernel reclaims\n");
+        }
+        r = mem_policy(&mem_latch, now, 1, avail, total, kernel_scan(now), recheck);
+        mem_recheck_ms = r == MEM_RECHECK ? now + MEM_RECHECK_MS : 0;
+        mem = r == MEM_YES;
+    } else {
+        mem = mem_policy(&mem_latch, now, 0, -1, 0, 0, 0) == MEM_YES;
+    }
     /* avg10 only moves every 2 s; reading it faster returns the same value. */
     if ((int64_t)now >= cpu_check_due) {
         cpu_check_due = (int64_t)now + CPU_CHECK_MS;
@@ -1263,6 +1288,7 @@ static void pid1_loop_pressure(int psi_fired) {
     else if (act == PRESSURE_EXIT) {
         execute_survival_posture(0);
         stall_causes = 0;
+        mem_latch.under = 0;
     }
     if (system_under_pressure && mem)
         reclaim_maybe();
@@ -1283,6 +1309,8 @@ static int64_t pid1_wake_due(int64_t now_m, int *tick) {
         }
     if (watchdog_fd >= 0 && now_m + watchdog_pet_ms < due)
         due = now_m + watchdog_pet_ms;
+    if (mem_recheck_ms && (int64_t)mem_recheck_ms < due)
+        due = (int64_t)mem_recheck_ms;
     return due;
 }
 
@@ -1295,6 +1323,10 @@ static void pid1_loop_tail(void) {
 static int pid1_reexec_refuse(char *err, size_t errsz) {
     static const char *cause[] = { "cause unknown", "memory stall",
         "critical service starved for CPU", "memory stall + critical service starved for CPU" };
+    if (mem_recheck_ms) {
+        snprintf(err, errsz, "a memory stall decision is pending; retry in a second");
+        return 1;
+    }
     if (!system_under_pressure)
         return 0;
     snprintf(err, errsz, "under pressure (%s); retry after %d s without a stall",

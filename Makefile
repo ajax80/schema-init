@@ -345,6 +345,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) -DCARD_TIMEOUT_SECS=2 schema-user.c engine.c engine_conf.c schema.c service.c watch.c seccomp.c group.c caps.c ns.c landlock.c svc_serial.c sha256.c -lrt -o $(TESTDIR)/card-user && sh tests/test_card_timeout.sh $(TESTDIR)/card-user
 	$(CC) $(CFLAGS) tests/test_reclaim.c -o $(TESTDIR)/reclaim && $(TESTDIR)/reclaim
 	$(CC) $(CFLAGS) tests/test_pressure_step.c -o $(TESTDIR)/pressure && $(TESTDIR)/pressure
+	$(CC) $(CFLAGS) tests/test_mem_policy.c -o $(TESTDIR)/mem-policy && $(TESTDIR)/mem-policy
 	$(CC) $(CFLAGS) tests/test_next_wake.c -o $(TESTDIR)/next-wake && $(TESTDIR)/next-wake
 	$(CC) $(CFLAGS) tests/test_pi_bootguard.c -o $(TESTDIR)/pi-bootguard && $(TESTDIR)/pi-bootguard
 	$(CC) $(CFLAGS) tests/test_svc_dir_env.c -o $(TESTDIR)/svc-dir-env && $(TESTDIR)/svc-dir-env
