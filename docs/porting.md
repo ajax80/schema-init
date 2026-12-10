@@ -88,7 +88,7 @@ Full KDE Plasma 6 desktop on Fedora 44 with schema-init as PID 1. Boots from a b
 | `sddm` | Display manager (via sddm-logged wrapper, no systemd session) |
 | `sound-modules` | oneshot — loads AMD Ryzen audio modules at boot |
 | `bluetoothd` | Starts `bluez` daemon — registers `org.bluez`, restores KDE Bluetooth applet |
-| `zram-swap` | oneshot — zstd-compressed zram swap device; replaces systemd's `zram-generator` |
+| `zram-swap` | oneshot — zram swap set up from zram-generator's own config (`zram-generator.conf` and drop-ins); replaces systemd's `zram-generator`, sets no sysctls |
 
 Install it with the migrate wizard or the installer ISO; both use the portable service set in `distros/fedora-installer/rail/services`. `distros/fedora-kde/hosts/blakbox/` is the author's own machine, kept byte-for-byte in step with the live box by `scripts/schema-drift`. See [`distros/fedora-kde/README.md`](../distros/fedora-kde/README.md) for the layout and key fixes.
 

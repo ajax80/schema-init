@@ -77,7 +77,7 @@ def run(fstab_line, rcs=(), fat=None, cmdline='', ftype='ext4', ready_after=1, f
                    SCHEMA_FSTAB=os.path.join(t, 'fstab'), SCHEMA_CONSOLE=os.path.join(t, 'console'),
                    SCHEMA_CMDLINE=os.path.join(t, 'cmdline'), FAKE_TYPE=ftype,
                    FAKE_READY_AFTER=str(ready_after), FAKE_FSCK_SLEEP=fsck_sleep, FAKE_LATE_AT=late_at,
-                   SCHEMA_RUN=tmpdir or t)
+                   SCHEMA_RUN=tmpdir or t, SCHEMA_UNIT_DIRS=os.path.join(t, 'units'))
         t0 = time.monotonic()
         out = subprocess.run(['sh', SCRIPT], env=env, capture_output=True, text=True, timeout=30).stdout
         global elapsed, leftover, times

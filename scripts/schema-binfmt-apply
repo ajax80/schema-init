@@ -1,0 +1,46 @@
+#!/bin/sh
+# Register binfmt_misc handlers from binfmt.d, as systemd-binfmt.service does:
+# /etc, /run, /usr/local/lib, /usr/lib binfmt.d/*.conf, an earlier directory
+# overriding a later one by file name, applied in name order. Existing entries
+# are flushed first, so a removed file's handler does not linger. Lines starting
+# with # or ; are comments. Always exit 0: one bad line must not hold boot.
+
+DIRS=${SCHEMA_BINFMT_DIRS:-/etc/binfmt.d /run/binfmt.d /usr/local/lib/binfmt.d /usr/lib/binfmt.d}
+BM=${SCHEMA_BINFMT_MNT:-/proc/sys/fs/binfmt_misc}
+
+files=$(seen=" "
+    for d in $DIRS; do
+        for f in "$d"/*.conf; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            n=${f##*/}
+            case "$seen" in *" $n "*) continue ;; esac
+            seen="$seen$n "
+            [ "$(readlink -f "$f")" = /dev/null ] && continue   # masked
+            [ -f "$f" ] || continue
+            printf '%s\t%s\n' "$n" "$f"
+        done
+    done | sort | cut -f2)
+[ -n "$files" ] || exit 0
+
+[ -e "$BM/register" ] || mount -t binfmt_misc binfmt_misc "$BM" 2>/dev/null
+[ -e "$BM/register" ] || { echo "schema-binfmt-apply: binfmt_misc not available"; exit 0; }
+echo -1 > "$BM/status" 2>/dev/null
+
+n=0 bad=0
+for f in $files; do
+    while IFS= read -r line || [ -n "$line" ]; do
+        # trimmed first, as systemd-binfmt does: an indented comment is a comment
+        line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        case "$line" in ''|'#'*|';'*) continue ;; esac
+        # The kernel takes one rule per write and ignores a trailing newline;
+        # >> leaves a regular file (the test's) one rule per line.
+        if printf '%s\n' "$line" >> "$BM/register" 2>/dev/null; then
+            n=$((n + 1))
+        else
+            bad=$((bad + 1))
+            echo "schema-binfmt-apply: $f: could not register: $line"
+        fi
+    done < "$f"
+done
+echo "schema-binfmt-apply: $n registered${bad:+, $bad failed}" | sed 's/, 0 failed//'
+exit 0

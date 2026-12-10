@@ -1,6 +1,13 @@
 #!/bin/sh
 # Mount /etc/fstab at boot, read live every time (mount-fstab.svc).
 #
+# Like systemd-remount-fs, "/" and already-mounted pseudo filesystems listed in
+# fstab are remounted with their fstab options (PID 1 remounts / rw with none,
+# so compress=, noatime and the like would otherwise never apply). fstab tmpfs
+# entries are mounted, and /tmp gets the distro's tmp.mount when that unit is
+# wanted by local-fs.target and not masked, as under systemd. A failed remount
+# is logged and leaves the mount as it was.
+#
 # Parents before children, a bind after its source; already-mounted targets
 # skipped. Each device is waited for up to x-systemd.device-timeout= (default
 # 90 s, nofail 10 s; 0 = no limit). noauto, _netdev, / and pseudo filesystems
@@ -181,6 +188,64 @@ check() {
 
 mounted() { findmnt -rno TARGET --mountpoint "$1" >/dev/null 2>&1; }
 
+remount() {
+    if mount -o "remount,$(clean_opts "$2")" "$1" 2>&1; then
+        log "$1 remounted with its fstab options"
+    else
+        log "$1: remount with fstab options ($2) FAILED, left as mounted"
+    fi
+}
+
+# fstab pseudo entry: remount it when something (PID 1, the initramfs) already
+# mounted it, else mount the kinds that need nothing but a target.
+do_pseudo() {
+    spec=$1 tgt=$2 fs=$3 opts=$4
+    if mounted "$tgt"; then remount "$tgt" "$opts"; return; fi
+    case "$fs" in
+        tmpfs|ramfs|hugetlbfs|mqueue) ;;
+        *) log "$tgt ($fs) skipped: not mounted, and not a kind mounted from fstab here"; return ;;
+    esac
+    mkdir -p "$tgt"
+    if mount -t "$fs" -o "$(clean_opts "$opts")" "$spec" "$tgt" 2>&1; then
+        log "$tgt mounted ($fs)"
+    else
+        log "$tgt mount FAILED ($fs)"; failed=1
+    fi
+}
+
+# systemd's tmp.mount, when the distro enables it (Fedora: a static unit linked
+# into local-fs.target.wants) and the admin has not masked it. Earlier unit dirs
+# override later ones by name, as in systemd. Options= escapes % as %%.
+UNIT_DIRS=${SCHEMA_UNIT_DIRS:-/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system}
+tmp_unit() {
+    mounted /tmp && return
+    # An fstab /tmp entry replaces tmp.mount under systemd, noauto or nofail
+    # included: a /tmp disk that is late or missing must not become a RAM tmpfs.
+    if awk '/^[[:space:]]*#/ { next } $2 == "/tmp" { f = 1 } END { exit !f }' "$FSTAB"; then return; fi
+    unit= wanted=
+    for d in $UNIT_DIRS; do
+        if [ -z "$unit" ] && { [ -e "$d/tmp.mount" ] || [ -L "$d/tmp.mount" ]; }; then
+            [ "$(readlink -f "$d/tmp.mount")" = /dev/null ] && { log "/tmp: tmp.mount is masked"; return; }
+            unit=$d/tmp.mount
+        fi
+        [ -e "$d/local-fs.target.wants/tmp.mount" ] && wanted=1
+    done
+    [ -n "$unit" ] && [ -n "$wanted" ] || return
+    what=$(sed -n 's/^What=//p' "$unit" | tail -1)
+    type=$(sed -n 's/^Type=//p' "$unit" | tail -1)
+    o=$(sed -n 's/^Options=//p' "$unit" | tail -1 | sed 's/%%/%/g')
+    # x-systemd.graceful-option=X: use X when the kernel accepts it, else drop it
+    grace=$(opt_val "$o" x-systemd.graceful-option)
+    o=$(clean_opts "$o")
+    if [ -n "$grace" ] && mount -t "${type:-tmpfs}" -o "$o,$grace" "${what:-tmpfs}" /tmp 2>/dev/null; then
+        log "/tmp mounted (tmp.mount: ${type:-tmpfs} $o,$grace)"
+    elif mount -t "${type:-tmpfs}" -o "$o" "${what:-tmpfs}" /tmp 2>&1; then
+        log "/tmp mounted (tmp.mount: ${type:-tmpfs} $o)"
+    else
+        log "/tmp: tmp.mount FAILED"; failed=1
+    fi
+}
+
 failed=0
 
 do_entry() {
@@ -236,9 +301,10 @@ rows=$(awk -v pseudo="$PSEUDO" '
     /^[[:space:]]*#/ || NF < 3 { next }
     {
         spec=$1; tgt=$2; fs=$3; opts=(NF >= 4 ? $4 : "defaults")
-        if (fs ~ ("^(" pseudo ")$") || tgt == "/") next
         o="," opts ","
         if (o ~ /,noauto,/) next
+        if (tgt == "/") { print "root\t0\t" spec "\t/\t" fs "\t" opts "\t0"; next }
+        if (fs ~ ("^(" pseudo ")$")) { t2=tgt; print "p\t" gsub(/\//, "/", t2) "\t" spec "\t" tgt "\t" fs "\t" opts "\t0"; next }
         if (o ~ /,_netdev,/) { print "skip\t0\t" spec "\t" tgt "\t" fs "\t_netdev"; next }
         pass="m"
         depth=(fs == "swap") ? 0 : gsub(/\//, "/", tgt)
@@ -294,9 +360,15 @@ EOF
     wait
 fi
 
+# First, before the disk mounts and fsck: under systemd tmp.mount is ordered
+# before almost everything, so nothing should get to write into the on-disk
+# /tmp that the tmpfs then hides.
+tmp_unit
 while IFS=$tab read -r pass depth spec tgt fs opts fpass; do
     [ -n "$spec" ] || continue
     if [ "$pass" = skip ]; then log "$tgt skipped (_netdev: no network ordering here)"; continue; fi
+    if [ "$pass" = root ]; then remount / "$opts"; continue; fi
+    if [ "$pass" = p ]; then do_pseudo "$spec" "$tgt" "$fs" "$opts"; continue; fi
     do_entry "$spec" "$tgt" "$fs" "$opts" "$fpass"
 done <<EOF
 $rows

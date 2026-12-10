@@ -89,12 +89,14 @@ install -Dm0755 scripts/schema-systemd1.py %{buildroot}/usr/local/bin/schema-sys
 install -Dm0755 scripts/schema-session-register %{buildroot}/usr/local/bin/schema-session-register
 install -Dm0755 scripts/schema-session-unregister %{buildroot}/usr/local/bin/schema-session-unregister
 install -Dm0755 scripts/schema-sysctl-apply %{buildroot}%{_libexecdir}/schema-init/schema-sysctl-apply
+install -Dm0755 scripts/schema-binfmt-apply %{buildroot}%{_libexecdir}/schema-init/schema-binfmt-apply
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-udevd-launch %{buildroot}%{_libexecdir}/schema-init/schema-udevd-launch
 install -Dm0644 distros/fedora-installer/rail/services/udevd.svc %{buildroot}%{_datadir}/%{name}/udevd.svc
 install -Dm0755 scripts/schema-mount-fstab %{buildroot}%{_libexecdir}/schema-init/schema-mount-fstab
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-sysprep.sh %{buildroot}/usr/local/bin/schema-sysprep.sh
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-sshd-start.sh %{buildroot}/usr/local/bin/schema-sshd-start.sh
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-zram-start.sh %{buildroot}/usr/local/bin/schema-zram-start.sh
+install -Dm0644 examples/99-schema-zram-aggressive.conf %{buildroot}%{_datadir}/%{name}/examples/99-schema-zram-aggressive.conf
 install -Dm0755 scripts/09_schema_fallback %{buildroot}%{_sysconfdir}/grub.d/09_schema_fallback
 install -Dm0755 scripts/09_schema_bls_save %{buildroot}%{_sysconfdir}/grub.d/09_schema_bls_save
 install -Dm0755 scripts/11_schema_bls_restore %{buildroot}%{_sysconfdir}/grub.d/11_schema_bls_restore
@@ -205,6 +207,7 @@ fi
 %dir %{_sysconfdir}/schema-dbus
 %config(noreplace) %{_sysconfdir}/schema-dbus/masked
 %{_datadir}/%{name}/udevd.svc
+%{_datadir}/%{name}/examples/99-schema-zram-aggressive.conf
 %ghost %attr(0644,root,root) %{_sysconfdir}/schema-init/schema-udev.ship-md5
 
 %package session
@@ -342,6 +345,17 @@ if grep -qs '^exec=/usr/local/bin/schema-zram-start.sh$' "$svcd/zram.svc" &&
     if [ -e "$svcd/zram-recompress.svc" ] ||
        cp %{_datadir}/%{name}/migrate/distros/fedora-installer/rail/services/zram-recompress.svc "$svcd/zram-recompress.svc"; then
         touch "$st/rail-zram-recompress-added"
+    fi
+fi
+
+# binfmt.svc (binfmt.d, systemd-binfmt's job) joined the rail later; give it
+# to a box running the rail's sysctl.svc, once. It registers at next boot.
+if grep -qs '^exec=/usr/libexec/schema-init/schema-sysctl-apply$' "$svcd/sysctl.svc" &&
+   [ ! -e "$st/rail-binfmt-added" ]; then
+    mkdir -p "$st"
+    if [ -e "$svcd/binfmt.svc" ] ||
+       cp %{_datadir}/%{name}/migrate/distros/fedora-installer/rail/services/binfmt.svc "$svcd/binfmt.svc"; then
+        touch "$st/rail-binfmt-added"
     fi
 fi
 
@@ -559,6 +573,7 @@ fi
 /usr/local/bin/schema-zram-start.sh
 %dir %{_libexecdir}/schema-init
 %{_libexecdir}/schema-init/schema-sysctl-apply
+%{_libexecdir}/schema-init/schema-binfmt-apply
 %{_libexecdir}/schema-init/schema-udevd-launch
 %{_libexecdir}/schema-init/schema-mount-fstab
 %{_libexecdir}/schema-init/schema-bus-activate
