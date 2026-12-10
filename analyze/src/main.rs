@@ -13,7 +13,10 @@ const KEEP: usize = 500;
 // is there so a GNOME box records its compositor too; absent names are skipped.
 // Not Xwayland: kwin starts and restarts it on demand, so its start time is noise.
 const SESSION_PROCS: [&str; 5] = ["kwin_wayland", "gnome-shell", "plasmashell", "kded6", "xdg-desktop-portal"];
+const COMPOSITORS: [&str; 2] = ["kwin_wayland", "gnome-shell"];
 const AUTOSTART_DIR: &str = "/etc/xdg/autostart";
+const SETTLE_S: f64 = 30.0;
+const SETTLE_CAP_S: f64 = 300.0;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Svc {
@@ -231,19 +234,75 @@ fn base(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn desktop_exec(text: &str) -> Option<String> {
-    let cmd = text.lines().find_map(|l| l.strip_prefix("Exec="))?;
-    let prog = cmd.split_whitespace().find(|w| *w != "env" && !w.contains('='))?;
-    Some(base(prog).to_string())
+#[derive(Debug, Clone, PartialEq)]
+struct Proc {
+    names: Vec<String>,
+    start: f64,
+    uid: u32,
 }
 
-fn milestones(procs: &[(String, f64)], autostart: &[String]) -> Vec<(String, f64)> {
-    let first = |name: &str| procs.iter().filter(|p| p.0 == name).map(|p| p.1).min_by(f64::total_cmp);
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Autostart {
+    name: String,
+    hidden: bool,
+    only: Vec<String>,
+    not: Vec<String>,
+}
+
+fn list_field(text: &str, key: &str) -> Vec<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(|v| v.split(';').filter(|s| !s.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+fn parse_autostart(text: &str) -> Option<Autostart> {
+    let cmd = text.lines().find_map(|l| l.strip_prefix("Exec="))?;
+    let prog = cmd.split_whitespace().map(|w| w.trim_matches('"')).find(|w| *w != "env" && !w.contains('='))?;
+    Some(Autostart {
+        name: base(prog).to_string(),
+        hidden: text.lines().any(|l| l.trim() == "Hidden=true"),
+        only: list_field(text, "OnlyShowIn="),
+        not: list_field(text, "NotShowIn="),
+    })
+}
+
+// A script shows its interpreter as argv0; the script itself is argv1.
+fn proc_names(argv: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = argv.first().map(|a| vec![base(a).to_string()]).unwrap_or_default();
+    let interp = names.first().is_some_and(|n| ["sh", "bash", "perl", "ruby"].contains(&n.as_str()) || n.starts_with("python"));
+    if let Some(a) = argv.get(1).filter(|a| interp && !a.starts_with('-')) {
+        names.push(base(a).to_string());
+    }
+    names
+}
+
+fn milestones(procs: &[Proc], autostart: &[Autostart]) -> Vec<(String, f64)> {
+    // The session belongs to whoever runs the compositor; uid < 1000 is a greeter.
+    let Some(comp) = procs
+        .iter()
+        .filter(|p| p.uid >= 1000 && p.names.iter().any(|n| COMPOSITORS.contains(&n.as_str())))
+        .min_by(|a, b| a.start.total_cmp(&b.start))
+    else {
+        return Vec::new();
+    };
+    let desktop = if comp.names.iter().any(|n| n == "gnome-shell") { "GNOME" } else { "KDE" };
+    let first = |name: &str| {
+        procs
+            .iter()
+            .filter(|p| p.uid == comp.uid && p.names.iter().any(|n| n == name))
+            .map(|p| p.start)
+            .min_by(f64::total_cmp)
+    };
     let mut out: Vec<(String, f64)> =
         SESSION_PROCS.iter().filter_map(|n| Some((n.to_string(), first(n)?))).collect();
-    // Plasma launches the autostart set only after its own startup; the last of
-    // those to start is when the desktop finished coming up.
-    let done = autostart.iter().filter_map(|n| first(n)).max_by(f64::total_cmp);
+    // The desktop launches its autostart set only after its own startup; the last
+    // of those to start is when the session finished coming up.
+    let done = autostart
+        .iter()
+        .filter(|a| !a.hidden && (a.only.is_empty() || a.only.iter().any(|d| d == desktop)) && !a.not.iter().any(|d| d == desktop))
+        .filter_map(|a| first(&a.name))
+        .max_by(f64::total_cmp);
     if let Some(t) = done {
         out.push(("autostart-done".to_string(), t));
     }
@@ -251,30 +310,64 @@ fn milestones(procs: &[(String, f64)], autostart: &[String]) -> Vec<(String, f64
     out
 }
 
+fn uptime() -> f64 {
+    read_trim("/proc/uptime").split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0.0)
+}
+
 fn session_snapshot() -> Vec<(String, f64)> {
     let hz = match unsafe { sysconf(2) } {
         n if n > 0 => n as f64,
         _ => 100.0,
     };
-    let procs: Vec<(String, f64)> = fs::read_dir("/proc")
+    let procs: Vec<Proc> = fs::read_dir("/proc")
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit())))
         .filter_map(|e| {
             let cmd = fs::read(e.path().join("cmdline")).ok()?;
-            let argv0 = String::from_utf8_lossy(cmd.split(|&c| c == 0).next()?).into_owned();
+            let cmd = String::from_utf8_lossy(&cmd).into_owned();
+            let argv: Vec<&str> = cmd.split('\0').filter(|a| !a.is_empty()).collect();
             let start = stat_starttime(&fs::read_to_string(e.path().join("stat")).ok()?)?;
-            (!argv0.is_empty()).then(|| (base(&argv0).to_string(), start as f64 / hz))
+            let uid = fs::read_to_string(e.path().join("status"))
+                .ok()?
+                .lines()
+                .find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().next()?.parse().ok())?;
+            let names = proc_names(&argv);
+            (!names.is_empty()).then(|| Proc { names, start: start as f64 / hz, uid })
         })
         .collect();
-    let autostart: Vec<String> = fs::read_dir(AUTOSTART_DIR)
+    let autostart: Vec<Autostart> = fs::read_dir(AUTOSTART_DIR)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| desktop_exec(&fs::read_to_string(e.path()).ok()?))
+        .filter_map(|e| parse_autostart(&fs::read_to_string(e.path()).ok()?))
         .collect();
     milestones(&procs, &autostart)
+}
+
+fn display_socket() -> bool {
+    let any = |dir: &str, pre: &str| {
+        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(pre)))
+    };
+    any("/tmp/.X11-unix", "X")
+        || fs::read_dir("/run/user").into_iter().flatten().flatten().any(|u| any(&u.path().to_string_lossy(), "wayland-"))
+}
+
+// The boot timer may fire while a slow desktop is still coming up. Wait for a
+// session (only where a display exists, so headless boxes don't wait) and for
+// SETTLE_S without a new milestone, up to SETTLE_CAP_S after boot.
+fn settled_session() -> Vec<(String, f64)> {
+    loop {
+        let m = session_snapshot();
+        let now = uptime();
+        let last = m.iter().map(|x| x.1).fold(0.0, f64::max);
+        let waiting = if m.is_empty() { display_socket() } else { now - last < SETTLE_S };
+        if !waiting || now >= SETTLE_CAP_S {
+            return m;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
 }
 
 fn local_time(epoch: i64) -> String {
@@ -350,7 +443,7 @@ fn snapshot() -> Result<Boot, String> {
         last_ready: head.map(|h| h.1),
         pid1_rss_kb: rss,
         svcs,
-        sess: session_snapshot(),
+        sess: settled_session(),
     })
 }
 
@@ -604,8 +697,14 @@ fn regressions(boots: &[Boot], window: usize, min_delta: f64) -> Option<(&Boot, 
     if let Some(now) = last.userspace_s {
         check("userspace", now, prev.iter().filter_map(|b| b.userspace_s).collect(), true);
     }
-    for (name, now) in &last.sess {
-        check(&format!("session {name}"), *now, prev.iter().filter_map(|b| b.sess(name)).collect(), true);
+    // Relative to the compositor's start, so time spent at a login prompt is
+    // not counted as a slower desktop.
+    let comp = |b: &Boot| COMPOSITORS.iter().find_map(|c| Some((*c, b.sess(c)?)));
+    if let Some((cname, c)) = comp(last) {
+        for (name, t) in last.sess.iter().filter(|m| m.0 != cname) {
+            let vals = prev.iter().filter_map(|b| Some(b.sess(name)? - b.sess(cname)?)).collect();
+            check(&format!("session {name} (after {cname})"), t - c, vals, true);
+        }
     }
     for s in &last.svcs {
         let (now, by_cost) = s.cost.map_or((s.ready, false), |c| (c, true));
@@ -829,29 +928,53 @@ critical chain → schema-bootok
     }
 
     #[test]
-    fn desktop_exec_first_program() {
-        assert_eq!(desktop_exec("[Desktop Entry]\nExec=/usr/bin/kdeconnectd\n").as_deref(), Some("kdeconnectd"));
-        assert_eq!(desktop_exec("Exec=env FOO=1 BAR=2 xembedsniproxy --x\n").as_deref(), Some("xembedsniproxy"));
-        assert_eq!(desktop_exec("Name=x\n"), None);
+    fn autostart_parse() {
+        let a = parse_autostart("[Desktop Entry]\nExec=\"/opt/app/bin/app\" --x\nOnlyShowIn=KDE;GNOME;\nHidden=true\n").unwrap();
+        assert_eq!(a, Autostart { name: "app".into(), hidden: true, only: vec!["KDE".into(), "GNOME".into()], not: vec![] });
+        assert_eq!(parse_autostart("Exec=env FOO=1 xembedsniproxy\n").unwrap().name, "xembedsniproxy");
+        assert!(parse_autostart("Name=x\n").is_none());
     }
 
     #[test]
-    fn milestones_earliest_and_autostart_done() {
-        let p = |n: &str, t: f64| (n.to_string(), t);
+    fn proc_names_sees_scripts() {
+        assert_eq!(proc_names(&["/usr/bin/python3", "/usr/bin/blueman-applet"]), vec!["python3", "blueman-applet"]);
+        assert_eq!(proc_names(&["/usr/bin/python3", "-m", "x"]), vec!["python3"]);
+        assert_eq!(proc_names(&["/usr/bin/kwin_wayland", "--xwayland"]), vec!["kwin_wayland"]);
+        assert!(proc_names(&[]).is_empty());
+    }
+
+    fn pr(n: &str, t: f64, uid: u32) -> Proc {
+        Proc { names: vec![n.into()], start: t, uid }
+    }
+
+    fn auto(n: &str) -> Autostart {
+        Autostart { name: n.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn milestones_session_user_only() {
         let procs = vec![
-            p("plasmashell", 13.07),
-            p("kwin_wayland", 9.19),
-            p("plasmashell", 30.0),
-            p("kdeconnectd", 14.63),
-            p("kalendarac", 19.59),
-            p("helium", 16.6),
+            pr("kwin_wayland", 5.0, 977),
+            pr("kwin_wayland", 9.19, 1000),
+            pr("plasmashell", 13.07, 1000),
+            pr("plasmashell", 30.0, 1000),
+            pr("plasmashell", 4.0, 1001),
+            pr("kdeconnectd", 14.63, 1000),
+            pr("kalendarac", 19.59, 1000),
+            pr("gnome-keyring-daemon", 95.0, 1000),
+            pr("hidden-app", 90.0, 1000),
         ];
-        let auto = vec!["kdeconnectd".to_string(), "kalendarac".into(), "notrunning".into()];
+        let mut gk = auto("gnome-keyring-daemon");
+        gk.only = vec!["GNOME".into()];
+        let mut hid = auto("hidden-app");
+        hid.hidden = true;
+        let autos = vec![auto("kdeconnectd"), auto("kalendarac"), auto("notrunning"), gk, hid];
+        let p = |n: &str, t: f64| (n.to_string(), t);
         assert_eq!(
-            milestones(&procs, &auto),
+            milestones(&procs, &autos),
             vec![p("kwin_wayland", 9.19), p("plasmashell", 13.07), p("autostart-done", 19.59)]
         );
-        assert!(milestones(&[], &auto).is_empty());
+        assert!(milestones(&[pr("kwin_wayland", 5.0, 977)], &autos).is_empty());
     }
 
     #[test]
@@ -859,16 +982,21 @@ critical chain → schema-bootok
         let mut boots: Vec<Boot> = (0..4)
             .map(|i| {
                 let mut b = boot(&format!("2026100{i}"), "a", 4.0, &[("udevd", 4.0)]);
-                b.sess = vec![("plasmashell".into(), 13.0), ("autostart-done".into(), 21.0)];
+                b.sess = vec![("kwin_wayland".into(), 9.0), ("plasmashell".into(), 13.0), ("autostart-done".into(), 21.0)];
                 b
             })
             .collect();
+        let mut late_login = boot("20261008", "a", 4.0, &[("udevd", 4.0)]);
+        late_login.sess = vec![("kwin_wayland".into(), 69.0), ("plasmashell".into(), 73.0), ("autostart-done".into(), 81.0)];
+        boots.push(late_login);
+        assert!(regressions(&boots, 10, 0.25).unwrap().2.is_empty());
         let mut last = boot("20261009", "a", 4.0, &[("udevd", 4.0)]);
-        last.sess = vec![("plasmashell".into(), 13.1), ("autostart-done".into(), 141.0)];
+        last.sess = vec![("kwin_wayland".into(), 9.0), ("plasmashell".into(), 13.1), ("autostart-done".into(), 137.0)];
         boots.push(last);
         let (_, _, hits) = regressions(&boots, 10, 0.25).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].name, "session autostart-done");
+        assert_eq!(hits[0].name, "session autostart-done (after kwin_wayland)");
+        assert_eq!(hits[0].now, 128.0);
     }
 
     #[test]
