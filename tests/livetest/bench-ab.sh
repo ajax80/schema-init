@@ -2,6 +2,7 @@
 # A/B boot bench (docs/benchmarks.md): A = stock systemd entry, B = schema-init
 # entry, same kernel. Run from another machine:
 #   bench-ab.sh OUT ROUNDS STOCK_ID SCHEMA_ID [ssh-opts...] HOST
+# STOCK_ID and SCHEMA_ID are BLS entry ids: /boot/loader/entries/ID.conf.
 # ROUNDS is per side and must be even. BENCH_STOCK_HOST: where the target
 # answers when booted stock, if not HOST (Eli gets another DHCP address and no
 # tailscale under stock systemd). BENCH_SEED fixes the boot order. BENCH_UID:
@@ -59,6 +60,26 @@ boot_into() {
     [ "$before" != "$after" ] || { echo "### boot_id unchanged: did not reboot" >> "$out"; return 1; }
 }
 
+# $1 entry id: its BLS options line. grub2-set-default takes a name that no
+# entry has and GRUB then boots its default, so a missing entry ran the wrong
+# kernel cmdline unnoticed (DBox R5, 12-10: stock booted without selinux=0).
+entry_opts() {
+    local f="/boot/loader/entries/$1.conf"
+    r "sudo -n test -f '$f'" || { echo "no BLS entry '$1' on the target (or ssh/sudo failed)" >&2; return 1; }
+    r "sudo -n sed -n 's/^options[[:space:]]*//p' '$f'"
+}
+
+# $1 the entry's options, $2 /proc/cmdline: every option word must be there.
+# GRUB expands $tuned_params and the like, so those words are not compared.
+opts_booted() {
+    local w words
+    read -ra words <<< "$1"
+    for w in "${words[@]}"; do
+        [[ $w == \$* ]] && continue
+        [[ " $2 " == *" $w "* ]] || return 1
+    done
+}
+
 # $1 the record tag. One record per settle point, all in this boot.
 measure() {
     local up s suffix
@@ -95,12 +116,17 @@ restore() {
     echo "### could not restore saved_entry: run grub2-set-default '$orig' on the target" | tee -a "$out" >&2
 }
 trap restore EXIT
+opts_a=$(entry_opts "$stock") && [ -n "$opts_a" ] || { echo "cannot read entry '$stock' options" >&2; exit 1; }
+opts_b=$(entry_opts "$schema") && [ -n "$opts_b" ] || { echo "cannot read entry '$schema' options" >&2; exit 1; }
 echo "# $(date -Is) rounds=$rounds stock=$stock schema=$schema settle=${settle}s target=$schema_host stock_target=$stock_host" >> "$out"
 echo "# seed=$seed warmup=$warm sequence=$seq_ restore=$orig bench_metrics_sha=$(sha256sum < "$here/bench-metrics" | cut -c1-16) bench_uid=$uid" >> "$out"
+# "#:" not "# ": the header parser would read option words as header keys
+echo "#: stock options: $opts_a" >> "$out"
+echo "#: schema options: $opts_b" >> "$out"
 na=0 nb=0
 for (( i = 0; i < ${#warm} + ${#seq_}; i++ )); do
     if (( i < ${#warm} )); then side=${warm:i:1}; else side=${seq_:i-${#warm}:1}; fi
-    if [ "$side" = A ]; then id=$stock h=$stock_host want=systemd; else id=$schema h=$schema_host want=schema-init; fi
+    if [ "$side" = A ]; then id=$stock h=$stock_host want=systemd opts=$opts_a; else id=$schema h=$schema_host want=schema-init opts=$opts_b; fi
     if (( i < ${#warm} )); then
         tag="${side}0 discarded (warm-up)"
     elif [ "$side" = A ]; then
@@ -111,6 +137,8 @@ for (( i = 0; i < ${#warm} + ${#seq_}; i++ )); do
     boot_into "$id" "$h" || exit 1
     got=$(r "cat /proc/1/comm")
     [ "$got" = "$want" ] || { echo "### ${tag%% *} booted $got, wanted $want" >> "$out"; exit 1; }
+    got=$(r "cat /proc/cmdline")
+    opts_booted "$opts" "$got" || { echo "### ${tag%% *} cmdline '$got' lacks entry $id's options '$opts'" >> "$out"; exit 1; }
     measure "$tag" || { echo "### measure failed" >> "$out"; exit 1; }
 done
 echo "### DONE $(date +%T)" >> "$out"
