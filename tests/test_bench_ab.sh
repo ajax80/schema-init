@@ -25,6 +25,14 @@ case $c in
     "sudo -n grub2-editenv list") echo "saved_entry=$(cat "$S/entry")";;
     "(sleep 1; sudo -n reboot)"*) echo $((boot + 1)) > "$S/boot"; : > "$S/down";;
     "id -u") echo 4242;;
+    "sudo -n test -f '/boot/loader/entries/"*) [[ $c != *"/${FAKE_NO_ENTRY:-none}.conf'" ]];;
+    "sudo -n sed -n "*"/stock.conf'") echo 'root=UUID=x ro quiet $tuned_params selinux=0';;
+    "sudo -n sed -n "*"/schema.conf'") echo 'root=UUID=x ro quiet init=/sbin/schema-init';;
+    "cat /proc/cmdline")
+        # FAKE_DEFAULT_BOOT: GRUB booted its default for stock (no selinux=0)
+        if [ "$(cat "$S/entry")" = stock ]; then
+            [ -n "${FAKE_DEFAULT_BOOT:-}" ] && echo "BOOT_IMAGE=k root=UUID=x ro quiet" || echo "BOOT_IMAGE=k root=UUID=x ro quiet tuned selinux=0"
+        else echo "BOOT_IMAGE=k root=UUID=x ro quiet init=/sbin/schema-init"; fi;;
     "cut -d. -f1 /proc/uptime") echo 999;;
     "cat > /tmp/bench-metrics"*) cat > /dev/null;;
     "cat /proc/1/comm") [ "$(cat "$S/entry")" = stock ] && echo systemd || echo schema-init;;
@@ -55,6 +63,14 @@ grep -q '^# seed=7 .* bench_uid=4242$' "$T/one" || fail "header lacks bench_uid:
 [ "$(grep -c '^ready_wayland=.* ready_uid=4242$' "$T/one")" = 6 ] || fail "BENCH_UID not passed to every collector run"
 [ "$(cat "$T/state/entry")" = schema ] || fail "saved_entry not restored"
 python3 tests/livetest/bench-summary "$T/one" >/dev/null 2>"$T/err" || fail "summary rejected the run: $(cat "$T/err")"
+grep -q '^#: stock options: root=UUID=x ro quiet \$tuned_params selinux=0$' "$T/one" || fail "header lacks the stock entry's options"
+
+# grub2-set-default takes an unknown id and GRUB boots its default entry
+run "$T/noent" BENCH_SETTLE_SEC=240 FAKE_NO_ENTRY=stock && fail "ran with the stock entry missing"
+grep -q "no BLS entry 'stock'" "$T/err" || fail "missing entry refused without saying why: $(cat "$T/err")"
+[ -s "$T/noent" ] && fail "a run refused at preflight still wrote to OUT"
+run "$T/dflt" BENCH_SETTLE_SEC=240 FAKE_DEFAULT_BOOT=1 && fail "measured a boot whose cmdline lacks the entry's options"
+grep -q '^### A[0-9]* cmdline .* lacks entry stock' "$T/dflt" || fail "wrong-cmdline boot not noted: $(grep '^###' "$T/dflt")"
 
 run "$T/multi" BENCH_SETTLE_SEC=120,240 || fail "multi-settle run failed: $(cat "$T/err")"
 [ "$(grep -c '^### [AB][0-9].* @120 ' "$T/multi")" = 6 ] && [ "$(grep -c '^### [AB][0-9].* @240 ' "$T/multi")" = 6 ] \
