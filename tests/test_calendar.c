@@ -144,6 +144,30 @@ int main(void) {
     localtime_r(&sp2, &tm);
     assert(tm.tm_mday == 11 && tm.tm_hour == 2 && tm.tm_min == 30);
 
+    /* /etc/adjtime: the third line names the RTC's timescale */
+    assert(adjtime_is_local("0.0 0 0.0\n0\nLOCAL\n") == 1);
+    assert(adjtime_is_local("0.0 0 0.0\n0\nLOCAL") == 1);
+    assert(adjtime_is_local("0.0 0 0.0\r\n0\r\nLOCAL\r\n") == 1);
+    assert(adjtime_is_local("0.0 0 0.0\n0\nUTC\n") == 0);
+    assert(adjtime_is_local("0.0 0 0.0\n0\n") == 0);
+    assert(adjtime_is_local("LOCAL\n") == 0);
+    assert(adjtime_is_local("") == 0);
+    assert(adjtime_is_local("0.0 0 0.0\n0\nLOCALX\n") == 0);
+    assert(adjtime_is_local("0.0 0 0.0\n0\nLOCAL \n") == 1);
+    assert(adjtime_is_local("0.0 0 0.0\n0\n\tLOCAL\t\n") == 1);
+
+    /* CST in December is UTC-6: 360 minutes west; CDT in July is 300 */
+    assert(rtc_minuteswest(at(2026, 12, 10, 3, 0)) == 360);
+    assert(rtc_minuteswest(at(2026, 7, 1, 12, 0)) == 300);
+    /* raw = local wall time read as UTC. 2026-11-01 03:00 CST (after
+     * fall-back) reads as 03:00Z, still CDT locally: the offset must be 360 */
+    setenv("TZ", "UTC", 1); tzset();
+    time_t rfb = at(2026, 11, 1, 3, 0), rsf = at(2026, 3, 8, 22, 0);
+    setenv("TZ", "America/Chicago", 1); tzset();
+    assert(rtc_minuteswest(rfb) == 360);
+    /* 2026-03-08 22:00 CDT (after spring-forward) reads as 22:00Z = 16:00 CST */
+    assert(rtc_minuteswest(rsf) == 300);
+
     printf("all calendar tests passed\n");
     return 0;
 }

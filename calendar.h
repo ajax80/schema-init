@@ -230,4 +230,28 @@ static inline time_t calendar_recent_at_or_before(const cal_spec_t *s, int n, ti
     return best;
 }
 
+/* hwclock(8)'s /etc/adjtime: line 3 is UTC or LOCAL; anything else means UTC. */
+static inline int adjtime_is_local(const char *text) {
+    for (int skip = 2; skip > 0; skip--) {
+        text = strchr(text, '\n');
+        if (!text) return 0;
+        text++;
+    }
+    text += strspn(text, " \t");
+    size_t n = strcspn(text, " \t\r\n");
+    return n == 5 && !strncmp(text, "LOCAL", 5);
+}
+
+static inline int rtc_minuteswest_at(time_t t) {
+    struct tm tm;
+    localtime_r(&t, &tm);
+    return (int)(-tm.tm_gmtoff / 60);
+}
+
+/* raw: the unwarped clock, i.e. local wall time read as UTC. Re-ask at the
+ * true instant so a boot within hours of a DST change takes the right side. */
+static inline int rtc_minuteswest(time_t raw) {
+    return rtc_minuteswest_at(raw + (time_t)rtc_minuteswest_at(raw) * 60);
+}
+
 #endif
