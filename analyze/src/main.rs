@@ -9,6 +9,11 @@ use std::time::Duration;
 const SOCK: &str = "/run/schema-init.sock";
 const DIR: &str = "/var/lib/schema-init/boots";
 const KEEP: usize = 500;
+// Session processes whose earliest live start marks a desktop milestone. gnome-shell
+// is there so a GNOME box records its compositor too; absent names are skipped.
+// Not Xwayland: kwin starts and restarts it on demand, so its start time is noise.
+const SESSION_PROCS: [&str; 5] = ["kwin_wayland", "gnome-shell", "plasmashell", "kded6", "xdg-desktop-portal"];
+const AUTOSTART_DIR: &str = "/etc/xdg/autostart";
 
 #[derive(Debug, Clone, PartialEq)]
 struct Svc {
@@ -29,6 +34,7 @@ struct Boot {
     last_ready: Option<String>,
     pid1_rss_kb: Option<u64>,
     svcs: Vec<Svc>,
+    sess: Vec<(String, f64)>,
 }
 
 impl Boot {
@@ -38,6 +44,10 @@ impl Boot {
 
     fn total(&self) -> Option<f64> {
         Some(self.kernel_s? + self.userspace_s?)
+    }
+
+    fn sess(&self, name: &str) -> Option<f64> {
+        self.sess.iter().find(|m| m.0 == name).map(|m| m.1)
     }
 
     fn serialize(&self) -> String {
@@ -62,6 +72,9 @@ impl Boot {
             let cost = s.cost.map_or("-".to_string(), |c| format!("{c:.3}"));
             o += &format!("svc {} {} {:.3}\n", s.name, cost, s.ready);
         }
+        for (name, t) in &self.sess {
+            o += &format!("sess {name} {t:.3}\n");
+        }
         o
     }
 
@@ -83,6 +96,13 @@ impl Boot {
                     if let [name, cost, ready] = f[..] {
                         if let Ok(ready) = ready.parse() {
                             b.svcs.push(Svc { name: name.to_string(), cost: cost.parse().ok(), ready });
+                        }
+                    }
+                }
+                "sess" => {
+                    if let Some((name, t)) = v.split_once(' ') {
+                        if let Ok(t) = t.parse() {
+                            b.sess.push((name.to_string(), t));
                         }
                     }
                 }
@@ -167,6 +187,7 @@ fn parse_report(text: &str) -> Option<Boot> {
         last_ready: None,
         pid1_rss_kb: rss,
         svcs,
+        sess: Vec::new(),
     })
 }
 
@@ -197,6 +218,63 @@ struct Tm {
 extern "C" {
     fn localtime_r(t: *const c_long, tm: *mut Tm) -> *mut Tm;
     fn signal(sig: c_int, handler: usize) -> usize;
+    fn sysconf(name: c_int) -> c_long;
+}
+
+// Field 22 of /proc/PID/stat, in clock ticks since boot. comm (field 2) may hold
+// spaces and ')', so count from the last ')'.
+fn stat_starttime(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn base(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn desktop_exec(text: &str) -> Option<String> {
+    let cmd = text.lines().find_map(|l| l.strip_prefix("Exec="))?;
+    let prog = cmd.split_whitespace().find(|w| *w != "env" && !w.contains('='))?;
+    Some(base(prog).to_string())
+}
+
+fn milestones(procs: &[(String, f64)], autostart: &[String]) -> Vec<(String, f64)> {
+    let first = |name: &str| procs.iter().filter(|p| p.0 == name).map(|p| p.1).min_by(f64::total_cmp);
+    let mut out: Vec<(String, f64)> =
+        SESSION_PROCS.iter().filter_map(|n| Some((n.to_string(), first(n)?))).collect();
+    // Plasma launches the autostart set only after its own startup; the last of
+    // those to start is when the desktop finished coming up.
+    let done = autostart.iter().filter_map(|n| first(n)).max_by(f64::total_cmp);
+    if let Some(t) = done {
+        out.push(("autostart-done".to_string(), t));
+    }
+    out.sort_by(|x, y| x.1.total_cmp(&y.1));
+    out
+}
+
+fn session_snapshot() -> Vec<(String, f64)> {
+    let hz = match unsafe { sysconf(2) } {
+        n if n > 0 => n as f64,
+        _ => 100.0,
+    };
+    let procs: Vec<(String, f64)> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit())))
+        .filter_map(|e| {
+            let cmd = fs::read(e.path().join("cmdline")).ok()?;
+            let argv0 = String::from_utf8_lossy(cmd.split(|&c| c == 0).next()?).into_owned();
+            let start = stat_starttime(&fs::read_to_string(e.path().join("stat")).ok()?)?;
+            (!argv0.is_empty()).then(|| (base(&argv0).to_string(), start as f64 / hz))
+        })
+        .collect();
+    let autostart: Vec<String> = fs::read_dir(AUTOSTART_DIR)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| desktop_exec(&fs::read_to_string(e.path()).ok()?))
+        .collect();
+    milestones(&procs, &autostart)
 }
 
 fn local_time(epoch: i64) -> String {
@@ -272,6 +350,7 @@ fn snapshot() -> Result<Boot, String> {
         last_ready: head.map(|h| h.1),
         pid1_rss_kb: rss,
         svcs,
+        sess: session_snapshot(),
     })
 }
 
@@ -402,8 +481,8 @@ fn cmd_history(boots: &[Boot], n: usize) {
         return;
     }
     println!(
-        "  {:>4}  {:<19}  {:<14}  {:>8}  {:>9}  {:>8}  {:>9}  slowest",
-        "#", "booted", "host", "k→PID1", "userspace", "total", "PID1 RSS"
+        "  {:>4}  {:<19}  {:<14}  {:>8}  {:>9}  {:>8}  {:>8}  {:>9}  slowest",
+        "#", "booted", "host", "k→PID1", "userspace", "total", "desktop", "PID1 RSS"
     );
     for (i, b) in boots.iter().enumerate().skip(boots.len().saturating_sub(n)) {
         let slow = b
@@ -414,13 +493,14 @@ fn cmd_history(boots: &[Boot], n: usize) {
             .map_or(String::new(), |s| format!("{} {}", s.name, fmt_s(s.cost)));
         let rss = b.pid1_rss_kb.map_or("-".to_string(), |r| format!("{r} kB"));
         println!(
-            "  {:>4}  {:<19}  {:<14.14}  {:>8}  {:>9}  {:>8}  {:>9}  {}",
+            "  {:>4}  {:<19}  {:<14.14}  {:>8}  {:>9}  {:>8}  {:>8}  {:>9}  {}",
             i + 1,
             b.booted,
             b.host,
             fmt_s(b.kernel_s),
             fmt_s(b.userspace_s),
             fmt_s(b.total()),
+            fmt_s(b.sess("autostart-done")),
             rss,
             slow
         );
@@ -453,6 +533,15 @@ fn cmd_compare(boots: &[Boot], a: &str, b: &str, all: bool) -> Result<(), String
             format!("{y} kB"),
             format!("{:+} kB", y as i64 - x as i64)
         );
+    }
+    let sess: Vec<&str> = b.sess.iter().filter(|m| a.sess(&m.0).is_some()).map(|m| m.0.as_str()).collect();
+    if !sess.is_empty() {
+        println!();
+        println!("  {:<24} {:>9} {:>9} {:>9}", "session (since boot)", "A", "B", "Δ");
+        for name in sess {
+            let (x, y) = (a.sess(name).unwrap(), b.sess(name).unwrap());
+            println!("  {:<24} {:>9} {:>9} {:>9}", name, fmt_s(Some(x)), fmt_s(Some(y)), fmt_d(y - x));
+        }
     }
 
     let mut rows: Vec<(&str, f64, f64, bool)> = b
@@ -515,6 +604,9 @@ fn regressions(boots: &[Boot], window: usize, min_delta: f64) -> Option<(&Boot, 
     if let Some(now) = last.userspace_s {
         check("userspace", now, prev.iter().filter_map(|b| b.userspace_s).collect(), true);
     }
+    for (name, now) in &last.sess {
+        check(&format!("session {name}"), *now, prev.iter().filter_map(|b| b.sess(name)).collect(), true);
+    }
     for s in &last.svcs {
         let (now, by_cost) = s.cost.map_or((s.ready, false), |c| (c, true));
         let vals = prev
@@ -558,7 +650,8 @@ fn usage() -> ExitCode {
     eprint!(
         "usage: schema-analyze [--dir DIR] COMMAND
   record [--force]        save this boot's timing from PID 1 (one file per boot)
-  history [-n N]          one line per recorded boot (default last 20)
+  history [-n N]          one line per recorded boot (default last 20);
+                          desktop = last system autostart app started, since boot
   compare [A [B]]         per-service change, A→B (default: previous vs latest)
                           A/B: #index from history, -1 = latest, or id prefix
           [--all]         every service, not just the 15 biggest moves
@@ -723,8 +816,59 @@ critical chain → schema-bootok
             last_ready: Some("schema-bootok".into()),
             pid1_rss_kb: Some(4716),
             svcs,
+            sess: vec![("kwin_wayland".into(), 9.19), ("autostart-done".into(), 21.68)],
         };
         assert_eq!(Boot::deserialize(&b.id, &b.serialize()), b);
+    }
+
+    #[test]
+    fn stat_starttime_survives_odd_comm() {
+        let stat = "3559 (we) ird (x)) S 1 3559 3559 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 41 0 1663 1000 200";
+        assert_eq!(stat_starttime(stat), Some(1663));
+        assert_eq!(stat_starttime("garbage"), None);
+    }
+
+    #[test]
+    fn desktop_exec_first_program() {
+        assert_eq!(desktop_exec("[Desktop Entry]\nExec=/usr/bin/kdeconnectd\n").as_deref(), Some("kdeconnectd"));
+        assert_eq!(desktop_exec("Exec=env FOO=1 BAR=2 xembedsniproxy --x\n").as_deref(), Some("xembedsniproxy"));
+        assert_eq!(desktop_exec("Name=x\n"), None);
+    }
+
+    #[test]
+    fn milestones_earliest_and_autostart_done() {
+        let p = |n: &str, t: f64| (n.to_string(), t);
+        let procs = vec![
+            p("plasmashell", 13.07),
+            p("kwin_wayland", 9.19),
+            p("plasmashell", 30.0),
+            p("kdeconnectd", 14.63),
+            p("kalendarac", 19.59),
+            p("helium", 16.6),
+        ];
+        let auto = vec!["kdeconnectd".to_string(), "kalendarac".into(), "notrunning".into()];
+        assert_eq!(
+            milestones(&procs, &auto),
+            vec![p("kwin_wayland", 9.19), p("plasmashell", 13.07), p("autostart-done", 19.59)]
+        );
+        assert!(milestones(&[], &auto).is_empty());
+    }
+
+    #[test]
+    fn regress_flags_slow_session() {
+        let mut boots: Vec<Boot> = (0..4)
+            .map(|i| {
+                let mut b = boot(&format!("2026100{i}"), "a", 4.0, &[("udevd", 4.0)]);
+                b.sess = vec![("plasmashell".into(), 13.0), ("autostart-done".into(), 21.0)];
+                b
+            })
+            .collect();
+        let mut last = boot("20261009", "a", 4.0, &[("udevd", 4.0)]);
+        last.sess = vec![("plasmashell".into(), 13.1), ("autostart-done".into(), 141.0)];
+        boots.push(last);
+        let (_, _, hits) = regressions(&boots, 10, 0.25).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "session autostart-done");
     }
 
     #[test]

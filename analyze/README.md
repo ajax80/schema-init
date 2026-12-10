@@ -23,10 +23,21 @@ sudo make install-analyze   # installs the already-built binary; never runs carg
 | command | |
 |---|---|
 | `record [--force]` | save this boot's `timing` + `analyze` from PID 1 to `/var/lib/schema-init/boots/` (root); one file per kernel boot_id, `--force` replaces it |
-| `history [-n N]` | one line per boot: kernel→PID 1, userspace, total, PID 1 RSS, slowest service |
+| `history [-n N]` | one line per boot: kernel→PID 1, userspace, total, desktop, PID 1 RSS, slowest service |
 | `compare [A [B]]` | per-service cost change A→B, biggest moves first (default previous→latest; `--all`) |
 | `regress [--window N] [--min S]` | latest boot vs the median of up to N earlier boots on the same host; exit 1 when a service is slower by more than S seconds *and* 25% |
 | `import FILE...` | backfill from `tests/livetest/boot-capture.sh` reports |
+
+`record` also notes when the desktop session came up, in seconds since boot:
+the earliest live start of `kwin_wayland`, `gnome-shell`, `plasmashell`, `kded6`
+and `xdg-desktop-portal`, plus `autostart-done`, the latest start among running
+programs from `/etc/xdg/autostart` (Plasma launches that set only once its own
+startup is through). That last one is the `desktop` column in `history`.
+`compare` shows these milestones in a section of their own, and `regress` checks them.
+They are process start times, not first paint, so a stall shows up only as a
+later start. A process that has been restarted since boot counts from its
+restart. Boots without a session, and boots recorded before this was added,
+have no milestones.
 
 Boots are named `<booted-at>-<host>`; select one by `#index` from `history`,
 `-1` for the latest, or an id prefix such as `20261011`. Given no boot,
