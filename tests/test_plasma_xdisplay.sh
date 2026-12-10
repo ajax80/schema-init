@@ -54,6 +54,14 @@ M=$T/mark; export M
 xd >/dev/null && fail "took X1, older than this kwin, for its display: $(xd)"
 listening 111 "$X/X1" 555 "$X/X2" > "$P/net/unix"
 [ "$(xd)" = ":2" ] || fail "with the old kwin's X1 still up, kwin's X2 not chosen, got '$(xd)'"
+# kwin 6.8 holds its real display and the Xwayland init display made right
+# after it (2026-12-10 blakbox: X0 real, X1 init; X1 never accepts clients).
+rm -f "$X/X1"; sock X8; sock X9; touch "$X/X8" "$X/X9"
+listening 888 "$X/X8" 999 "$X/X9" > "$P/net/unix"
+[ "$(xd)" = ":8" ] || fail "kwin's two sockets after the mark: real (lower) display not chosen, got '$(xd)'"
+listening 999 "$X/X9" 888 "$X/X8" > "$P/net/unix"
+[ "$(xd)" = ":8" ] || fail "lower display not chosen when listed second, got '$(xd)'"
+rm -f "$X/X8" "$X/X9"
 chmod 755 "$P/100/fd"; unset M
 sock X4; listening 555 "$X/X2" 777 "$X/X7" 444 "$X/X4" > "$P/net/unix"; rm "$P/100/fd/3"
 xd >/dev/null && fail "guessed between two unclaimed X sockets: $(xd)"
