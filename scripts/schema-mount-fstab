@@ -219,6 +219,9 @@ do_pseudo() {
 UNIT_DIRS=${SCHEMA_UNIT_DIRS:-/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system}
 tmp_unit() {
     mounted /tmp && return
+    # An fstab /tmp entry replaces tmp.mount under systemd, noauto or nofail
+    # included: a /tmp disk that is late or missing must not become a RAM tmpfs.
+    if awk '/^[[:space:]]*#/ { next } $2 == "/tmp" { f = 1 } END { exit !f }' "$FSTAB"; then return; fi
     unit= wanted=
     for d in $UNIT_DIRS; do
         if [ -z "$unit" ] && { [ -e "$d/tmp.mount" ] || [ -L "$d/tmp.mount" ]; }; then
@@ -357,6 +360,10 @@ EOF
     wait
 fi
 
+# First, before the disk mounts and fsck: under systemd tmp.mount is ordered
+# before almost everything, so nothing should get to write into the on-disk
+# /tmp that the tmpfs then hides.
+tmp_unit
 while IFS=$tab read -r pass depth spec tgt fs opts fpass; do
     [ -n "$spec" ] || continue
     if [ "$pass" = skip ]; then log "$tgt skipped (_netdev: no network ordering here)"; continue; fi
@@ -366,7 +373,6 @@ while IFS=$tab read -r pass depth spec tgt fs opts fpass; do
 done <<EOF
 $rows
 EOF
-tmp_unit
 
 rm -f /forcefsck /fastboot
 [ -z "$fsck_dir" ] || rm -rf "$fsck_dir"

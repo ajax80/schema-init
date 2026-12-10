@@ -20,15 +20,18 @@
 CONF_DIRS=${SCHEMA_ZRAM_CONF_DIRS:-/etc/systemd /run/systemd /usr/local/lib/systemd /usr/lib/systemd}
 CMDLINE=${SCHEMA_CMDLINE:-/proc/cmdline}
 ram_kb=${SCHEMA_ZRAM_RAM_KB:-$(awk '/MemTotal/{print $2}' /proc/meminfo)}
-DEV=/sys/block/zram0
+DEV=${SCHEMA_ZRAM_DEV:-/sys/block/zram0}
+# compression-algorithm's trailing "(params)" group, for the recompress timer
+TRIGGER=${SCHEMA_ZRAM_TRIGGER:-/run/schema-zram-recompress}
 
 # Timer mode (zram-recompress.svc): only when the config named recompression
-# algorithms; pages untouched since the last run are recompressed, then
-# everything is marked idle again.
+# algorithms. Recompresses with the config's trigger params (default
+# type=idle: pages untouched since the last run), then marks everything idle.
 if [ "${1:-}" = recompress ]; then
     [ -e "$DEV/recomp_algorithm" ] && grep -q '\[' "$DEV/recomp_algorithm" 2>/dev/null \
         && [ "$(cat "$DEV/disksize")" != "0" ] || exit 0
-    echo type=idle > "$DEV/recompress" 2>/dev/null
+    t=$(cat "$TRIGGER" 2>/dev/null)
+    echo "${t:-type=idle}" > "$DEV/recompress" 2>/dev/null
     echo all > "$DEV/idle"
     exit 0
 fi
@@ -55,6 +58,7 @@ read_zram0() {
     [ -n "$files" ] || { echo none; return; }
     # shellcheck disable=SC2086
     awk '
+        FNR == 1 { sec = "" }   # a drop-in starts outside any section
         /^[[:space:]]*[#;]/ || /^[[:space:]]*$/ { next }
         /^[[:space:]]*\[/ { s=$0; gsub(/[][[:space:]]/, "", s); sec=s; if (sec == "zram0") found=1; next }
         sec == "zram0" {
@@ -99,59 +103,99 @@ size_expr() {
         { e=$0; p=1; bad=0; next_tok(); v=expr(); if (tok != "") bad=1; if (!bad) print v }'
 }
 
+# Sets none (the reason there is no device, empty when there is one), zdisk,
+# zlimit, prio and algo. No subshell, no eval: config values stay data.
 plan() {
+    none= zdisk= zlimit=0 prio=100 algo=
     for w in $(cat "$CMDLINE" 2>/dev/null); do
-        case "$w" in systemd.zram=0|systemd.zram=no|systemd.zram=false) echo "none (systemd.zram=0)"; return ;; esac
+        case "$w" in systemd.zram=0|systemd.zram=no|systemd.zram=false) none="systemd.zram=0"; return ;; esac
     done
     kv=$(read_zram0)
-    [ "$kv" = none ] && { echo "none (no [zram0] in zram-generator config)"; return; }
+    if [ "$kv" = none ]; then
+        # SCHEMA_ZRAM_DISKSIZE in the .svc is the owner's explicit choice too
+        if [ -n "${SCHEMA_ZRAM_DISKSIZE:-}" ]; then
+            zdisk=$SCHEMA_ZRAM_DISKSIZE zlimit=${SCHEMA_ZRAM_MEM_LIMIT:-0}
+            return
+        fi
+        none="no [zram0] in zram-generator config"
+        return
+    fi
     get() { printf '%s\n' "$kv" | sed -n "s/^$1=//p" | tail -1; }
     fst=$(get fs-type)
-    [ -z "$fst" ] || [ "$fst" = swap ] || { echo "none (fs-type=$fst is not supported here)"; return; }
+    [ -z "$fst" ] || [ "$fst" = swap ] || { none="fs-type=$fst is not supported here"; return; }
     if printf '%s\n' "$kv" | grep -q '^zram-size='; then sz=$(get zram-size); else sz='min(ram / 2, 4096)'; fi
-    [ -n "$sz" ] || { echo "none (zram-size is empty)"; return; }
+    [ -n "$sz" ] || { none="zram-size is empty"; return; }
     mib=$(size_expr "$sz" $((ram_kb / 1024)))
-    [ -n "$mib" ] || { echo "none (zram-size '$sz' not understood)"; return; }
+    [ -n "$mib" ] || { none="zram-size '$sz' not understood"; return; }
     zdisk=$(awk -v m="$mib" 'BEGIN { printf "%d", m * 1048576 }')
-    [ "$zdisk" -gt 0 ] || { echo "none (zram-size is 0)"; return; }
-    zlimit=0
+    [ "$zdisk" -gt 0 ] || { none="zram-size is 0"; return; }
     rl=$(get zram-resident-limit)
     [ -z "$rl" ] || { m=$(size_expr "$rl" $((ram_kb / 1024))); [ -z "$m" ] || zlimit=$(awk -v m="$m" 'BEGIN { printf "%d", m * 1048576 }'); }
     zdisk=${SCHEMA_ZRAM_DISKSIZE:-$zdisk}
     zlimit=${SCHEMA_ZRAM_MEM_LIMIT:-$zlimit}
     algo=$(get compression-algorithm)
-    prio=$(get swap-priority); prio=${prio:-100}
-    printf 'disksize=%s mem_limit=%s prio=%s algo=%s\n' "$zdisk" "$zlimit" "$prio" "${algo:--}"
+    p=$(get swap-priority); prio=${p:-100}
 }
 
-p=$(plan)
+# compression-algorithm, as zram-generator reads it: "zstd(level=3) lz4 (type=huge)"
+# is algorithms each with optional attached (params), then an optional
+# free-standing (params) for the recompress trigger. One line each:
+# "A name params" or "T params".
+algos() {
+    printf '%s\n' "$1" | awk '{
+        s = $0; n = length(s); i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (c ~ /[ \t]/) { i++; continue }
+            if (c == "(") { j = index(substr(s, i), ")"); if (!j) j = n - i + 2; print "T " substr(s, i + 1, j - 2); i += j; continue }
+            name = ""
+            while (i <= n && substr(s, i, 1) !~ /[ \t(]/) { name = name substr(s, i, 1); i++ }
+            prm = ""
+            if (substr(s, i, 1) == "(") { j = index(substr(s, i), ")"); if (!j) j = n - i + 2; prm = substr(s, i + 1, j - 2); i += j }
+            print "A " name " " prm
+        }
+    }'
+}
+
+plan
 if [ -n "${SCHEMA_ZRAM_SIZES_ONLY:-}" ]; then
-    printf '%s\n' "$p"
+    if [ -n "$none" ]; then echo "none ($none)"
+    else printf 'disksize=%s mem_limit=%s prio=%s algo=%s\n' "$zdisk" "$zlimit" "$prio" "${algo:--}"; fi
     exit 0
 fi
-case "$p" in none*) echo "schema-zram-start: no zram device: ${p#none }"; exit 0 ;; esac
-eval "$(printf '%s\n' "$p" | sed -n 's/^disksize=\([^ ]*\) mem_limit=\([^ ]*\) prio=\([^ ]*\) algo=\(.*\)$/zdisk=\1 zlimit=\2 prio=\3 algo="\4"/p')"
+if [ -n "$none" ]; then
+    echo "schema-zram-start: no zram device: $none"
+    case "$none" in "no [zram0]"*)
+        echo "schema-zram-start: for zram swap install zram-generator-defaults, write [zram0] to /etc/systemd/zram-generator.conf, or set SCHEMA_ZRAM_DISKSIZE in the .svc" ;;
+    esac
+    exit 0
+fi
 
-modprobe zram num_devices=1 2>/dev/null || true
+[ -n "${SCHEMA_ZRAM_DEV:-}" ] || modprobe zram num_devices=1 2>/dev/null || true
 [ -d "$DEV" ] || exit 0
 # already configured (disksize nonzero)? leave it be: reconfiguring a live
 # device fails EBUSY.
 [ "$(cat "$DEV/disksize" 2>/dev/null)" != "0" ] && exit 0
 # comp_algorithm before disksize; unset keeps the kernel default, as under
-# zram-generator. Extra algorithms are recompression ones ("zstd lz4"); a
-# "(params)" group belongs to the recompress trigger, which zram-recompress.svc
-# issues as type=idle, so it is dropped here.
-if [ "$algo" != - ]; then
-    first=1 rp=1
-    for a in $(printf '%s\n' "$algo" | sed 's/([^)]*)//g'); do
-        if [ $first = 1 ]; then
+# zram-generator. Later algorithms are recompression ones, priority 1, 2, ...;
+# per-algorithm params go to algorithm_params by the same priority.
+rm -f "$TRIGGER"
+if [ -n "$algo" ]; then
+    rp=0
+    algos "$algo" | while read -r kind a prm; do
+        if [ "$kind" = T ]; then
+            printf '%s\n' "$a${prm:+ $prm}" > "$TRIGGER"
+            continue
+        fi
+        if [ $rp = 0 ]; then
             echo "$a" > "$DEV/comp_algorithm" 2>/dev/null || echo "schema-zram-start: compression $a not supported, kernel default kept"
-            first=0
         else
             echo "algo=$a priority=$rp" > "$DEV/recomp_algorithm" 2>/dev/null \
                 || echo "schema-zram-start: recompression $a not supported"
-            rp=$((rp + 1))
         fi
+        [ -z "$prm" ] || echo "priority=$rp $prm" > "$DEV/algorithm_params" 2>/dev/null \
+            || echo "schema-zram-start: $a ($prm) not accepted"
+        rp=$((rp + 1))
     done
 fi
 echo "$zdisk" > "$DEV/disksize"

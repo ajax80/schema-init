@@ -132,6 +132,14 @@ rc, calls, out = run('', units=[({'tmp.mount': TMP_UNIT.replace('size=50%%', 'si
 check('/etc copy overrides /usr/lib by name', len(calls) == 1 and 'size=1G' in calls[0], calls)
 rc, calls, out = run('tmpfs /tmp tmpfs size=2G 0 0\n', units=WANTED)
 check('fstab /tmp wins over tmp.mount', calls == ['mount -t tmpfs -o size=2G tmpfs /tmp'], calls)
+rc, calls, out = run('UUID=x /tmp ext4 noauto 0 2\n', units=WANTED)
+check('noauto fstab /tmp: no tmpfs in its place', calls == [], calls)
+rc, calls, out = run('UUID=x /tmp ext4 nofail 0 0\n', units=WANTED, fail='/tmp')
+check('nofail fstab /tmp that failed: no tmpfs in its place',
+      not any(c.endswith('tmpfs /tmp') for c in calls), calls)
+rc, calls, out = run('UUID=d /data ext4 defaults 0 0\n', units=WANTED)
+check('tmp.mount applied before the disk mounts', calls[:1] and calls[0].endswith('tmpfs /tmp')
+      and any('/data' in c for c in calls[1:]), calls)
 rc, calls, out = run('', units=WANTED, mounted='/tmp')
 check('/tmp already mounted: left alone', calls == [], calls)
 

@@ -68,7 +68,48 @@ for s in scripts/zram-swap.sh distros/fedora-installer/rail/scripts/schema-zram-
     printf '[zram0]\nfs-type = ext4\n' > "$T/usr/zram-generator.conf"
     name="fs-type other than swap: not supported, no device"
     check $s 4194304 "none (fs-type=ext4 is not supported here)"
+
+    reset
+    name="no config but SCHEMA_ZRAM_DISKSIZE in the .svc: the owner's device"
+    check $s 4194304 "disksize=2G mem_limit=0 prio=100 algo=-" SCHEMA_ZRAM_DISKSIZE=2G
+    printf '[zram0]\nzram-size = 1024\n' > "$T/usr/zram-generator.conf"
+    printf 'zram-size = 4096\n[zram1]\n' > "$T/usr/zram-generator.conf.d/50-x.conf"
+    name="drop-in key before any section does not land in the previous file's [zram0]"
+    check $s 4194304 "disksize=1073741824 mem_limit=0 prio=100 algo=-"
 done
+
+# Applied to a fake device: algorithms, per-algorithm params, the trigger, and
+# a config value that must stay data (no eval).
+apply() {   # conf -> leaves $T/dev
+    reset; rm -rf "$T/dev" "$T/bin"; mkdir -p "$T/dev" "$T/bin"
+    for f in comp_algorithm recomp_algorithm algorithm_params mem_limit recompress idle; do : > "$T/dev/$f"; done
+    echo 0 > "$T/dev/disksize"
+    printf '#!/bin/sh\necho "$0 $*" >> %s/calls\n' "$T" > "$T/bin/mkswap"; chmod +x "$T/bin/mkswap"; cp "$T/bin/mkswap" "$T/bin/swapon"
+    printf '%s' "$1" > "$T/usr/zram-generator.conf"
+    env PATH="$T/bin:$PATH" SCHEMA_ZRAM_DEV="$T/dev" SCHEMA_ZRAM_TRIGGER="$T/trigger" SCHEMA_ZRAM_RAM_KB=4194304 \
+        SCHEMA_ZRAM_CONF_DIRS="$T/etc $T/usr" SCHEMA_CMDLINE="$T/cmdline" sh scripts/zram-swap.sh > "$T/out" 2>&1
+}
+is() { if [ "$(cat "$2" 2>/dev/null)" = "$3" ]; then echo "  ok  $1"; else echo "  FAIL $1: got '$(cat "$2" 2>/dev/null)' want '$3'"; fail=1; fi; }
+apply '[zram0]
+zram-size = 1024
+compression-algorithm = zstd(level=9) lz4 (type=huge)
+swap-priority = 7
+'
+is "primary algorithm" "$T/dev/comp_algorithm" zstd
+is "recompression algorithm" "$T/dev/recomp_algorithm" "algo=lz4 priority=1"
+is "per-algorithm params by priority" "$T/dev/algorithm_params" "priority=0 level=9"
+is "trigger params kept for the timer" "$T/trigger" "type=huge"
+is "disksize" "$T/dev/disksize" 1073741824
+grep -q 'swapon -p 7 ' "$T/calls" && echo "  ok  swap priority" || { echo "  FAIL swap priority: $(cat "$T/calls")"; fail=1; }
+env SCHEMA_ZRAM_DEV="$T/dev" SCHEMA_ZRAM_TRIGGER="$T/trigger" sh scripts/zram-swap.sh recompress
+: # recomp_algorithm in the fake has no [selected] marker, so timer mode exits: covered on hardware
+rm -f "$T/calls" "$T/pwned"
+apply "[zram0]
+zram-size = 1024
+compression-algorithm = zstd \"\$(touch $T/pwned)\" \`touch $T/pwned\`
+"
+[ ! -e "$T/pwned" ] && echo "  ok  config value is not executed" || { echo "  FAIL config value was executed"; fail=1; }
+is "disksize still set after a hostile value" "$T/dev/disksize" 1073741824
 
 # the two copies are one script
 cmp -s scripts/zram-swap.sh distros/fedora-installer/rail/scripts/schema-zram-start.sh \
