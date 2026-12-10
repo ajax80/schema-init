@@ -23,6 +23,24 @@ REQUIRED_V = {
 }
 SAME = ["init", "init_sha", "kernel", "selinux", "cmdline"]
 SAME_V2 = CONFIG
+
+
+# Mount options as compared: seclabel only says SELinux is on, which the
+# selinux field already records, and a tmpfs size= taken as a share of RAM
+# moves by a few KiB between boots of the same machine (MemTotal does), so it
+# is compared in MiB. The raw values stay in the record.
+def cfg(r, k):
+    v = r.get(k)
+    if not (k.startswith("mnt_") and v):
+        return v
+    fs, _, opts = v.partition(":")
+    out = []
+    for o in opts.split(","):
+        if o == "seclabel":
+            continue
+        m = re.fullmatch(r"size=(\d+)k", o)
+        out.append(f"size={int(m.group(1)) // 1024}M" if m else o)
+    return fs + ":" + ",".join(out)
 METRICS = ["ready_wayland", "ready_shell", "ready_frame", "earliest_surviving_pid1_child", "kwin", "plasmashell",
            "stack_procs", "stack_threads", "stack_pss_kb", "pid1_pss_kb", "all_pss_kb",
            "unavail_kib", "slab_kib", "journal_kib", "user_procs", "load1",
@@ -185,7 +203,7 @@ for settle, by_side in recs.items():
                 errors.append(f"{tag}: same boot_id as {boot_ids[key]}")
             boot_ids[key] = tag
         for k in SAME + (SAME_V2 if v2 else []):
-            vals = {r.get(k) for r in rs}
+            vals = {cfg(r, k) for r in rs}
             if len(vals) > 1:
                 errors.append(f"side {side}: {k} differs between boots: {sorted(map(str, vals))}")
 
@@ -216,7 +234,7 @@ if v2:
         if by_side["A"] and by_side["B"]:
             a0, b0 = by_side["A"][0], by_side["B"][0]
             for k in CONFIG:
-                if a0.get(k) != b0.get(k):
+                if cfg(a0, k) != cfg(b0, k):
                     config_notes.append(f"{k}: A={a0.get(k)} B={b0.get(k)}")
     config_notes = list(dict.fromkeys(config_notes))
 
