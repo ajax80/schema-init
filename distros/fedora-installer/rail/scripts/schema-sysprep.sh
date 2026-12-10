@@ -6,9 +6,15 @@
 mkdir -p /run/systemd/system /run/dbus /run/udev /run/lock /run/user 2>/dev/null
 rm -f /run/nologin 2>/dev/null
 
-# x11.conf's D!/r! boot semantics: tmpfiles below runs --create only, and /tmp is
-# not a tmpfs on these installs, so stale X sockets and locks would otherwise
-# survive a reboot (and fake ready_path=/tmp/.X11-unix/X1 for vnc).
+# /tmp first: where the distro makes it a tmpfs (Fedora's tmp.mount), it must
+# be mounted before anything below is laid out in it. Mounted later, by
+# mount-fstab.svc, it hid /tmp/.X11-unix: kwin could make no X socket and the
+# session waited out its 30 s for one (12-09 R5 pilot: plasmashell +28 s).
+[ -x /usr/libexec/schema-init/schema-mount-fstab ] && /usr/libexec/schema-init/schema-mount-fstab --tmp
+
+# x11.conf's D!/r! boot semantics: tmpfiles below runs --create only, and /tmp
+# may be on disk, so stale X sockets and locks would otherwise survive a reboot
+# (and fake ready_path=/tmp/.X11-unix/X1 for vnc).
 for d in /tmp/.X11-unix /tmp/.ICE-unix /tmp/.XIM-unix /tmp/.font-unix; do
     [ -L "$d" ] && rm -f "$d"
     mkdir -p "$d"

@@ -45,6 +45,11 @@ def cfg_same(ra, rb, k):
                 nums[m.group(1)] = int(m.group(2)) * {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[m.group(3)]
             else:
                 flags.append(o)
+        # no size= on a tmpfs is the kernel default, half of RAM: stock's /tmp
+        # shows it on some boots and not others (12-09 pilot)
+        if fs == "tmpfs" and str(r.get("memtotal_kib", "")).isdigit():
+            nums.setdefault("size", int(r["memtotal_kib"]) * 1024 // 2)
+            nums.setdefault("nr_inodes", int(r["memtotal_kib"]) // 4 // 2)   # half the RAM pages
         return fs, flags, nums
     fa, xa, na = parse(a, ra, rb)
     fb, xb, nb = parse(b, rb, ra)

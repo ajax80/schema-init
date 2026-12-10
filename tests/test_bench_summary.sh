@@ -19,7 +19,7 @@ import sys
 o = dict(rounds="4", seq="ABBABAAB", warm="AB", settle="240", uid="1000", done="1",
          drop="", a_init="systemd", a_sel="off", a_cmd="selinux=0", b_init="schema-init",
          frame="", ruid="", extra_done="0", shell="", v="1", b_swappiness="60", drift="",
-         wempty="", wnoframe="", wdup="", drop_key="", a_label="", runk="765955k", runk_b2="765951k", drift_key="")
+         wempty="", wnoframe="", wdup="", drop_key="", a_label="", runk="765955k", runk_b2="765951k", drift_key="", b_run="765955k", mem="", a_inodes="")
 o.update(a.split("=", 1) for a in sys.argv[2:])
 L = [f"# 2026-12-09T08:00:00-06:00 rounds={o['rounds']} stock=a schema=b settle={o['settle']}s target=x stock_target=x",
      f"# seed=1 warmup={o['warm']} sequence={o['seq']} restore=b bench_metrics_sha=0"
@@ -63,10 +63,13 @@ for side, warm in order:
                    "mnt_root=btrfs:rw,compress=zstd:1 mnt_home=btrfs:rw,compress=zstd:1 mnt_tmp=tmpfs:rw "
                    "mnt_run=tmpfs:rw,nosuid,size=RUNK mnt_dev_shm=tmpfs:rw,nosuid mnt_stacked=0 "
                    "zram_algo=lzo-rle zram_disksize=3916431360 swaps=zram0:100 zswap=N")
-            cfg = cfg.replace("RUNK", o["runk_b2"] if tag == "B2" else o["runk"] if side == "A" else "765955k")
+            rk = o["runk_b2"] if tag == "B2" else o["runk"] if side == "A" else o["b_run"]
+            cfg = cfg.replace(",size=RUNK", "" if rk == "NONE" else ",size=" + rk)
             if side == "A" and o["a_label"]:
                 cfg = cfg.replace("tmpfs:rw,", "tmpfs:rw,seclabel,").replace("btrfs:rw,", "btrfs:rw,seclabel,") \
                          .replace("mnt_tmp=tmpfs:rw ", "mnt_tmp=tmpfs:rw,seclabel ")
+            if o["a_inodes"] and side == "A":
+                cfg = cfg.replace("mnt_dev_shm=tmpfs:rw,nosuid ", f"mnt_dev_shm=tmpfs:rw,nosuid,nr_inodes={o['a_inodes']} ")
             if o["drift_key"] and tag == "B2":
                 cfg = cfg.replace(o["drift_key"] + "=0", o["drift_key"] + "=1")
             L.append(cfg)
@@ -74,7 +77,7 @@ for side, warm in order:
             L.append("disk_write_kib=41000 journal_resident_kib=52000")
         L.append("stack_procs=14 stack_threads=15 stack_pss_kb=54146 stack_rss_kb=1 pid1_pss_kb=3893 pid1_rss_kb=1 pss_read_failures=0")
         L.append("all_pss_kb=1537336 user_procs=111 load1=0.39")
-        L.append("unavail_kib=1949870 slab_kib=143886")
+        L.append("unavail_kib=1949870 slab_kib=143886" + (f" memtotal_kib={o['mem']}" if o["mem"] else ""))
         L.append("journal_kib=476880")
         L.append("samples=190 peak_swap_used_kib=98000 min_memavailable_kib=700000 disk_read_kib_at_frame=812000")
         L.append("psi_mem_some_us=1200 psi_io_some_us=90000 pswpout=24500 disk_read_kib=990000 active_file_kib=1 inactive_file_kib=2 anonpages_kib=3")
@@ -158,5 +161,11 @@ grep -q 'mnt_tmp: A=tmpfs:rw,seclabel B=tmpfs:rw' "$T/out" || fail "seclabel on 
 ok v=2 runk=1048576k
 grep -q 'mnt_run: A=' "$T/out" || fail "a real /run size difference was hidden"
 bad "mnt_run differs between boots" v=2 runk_b2=900k
+ok v=2 runk=1912532k runk_b2=NONE b_run=NONE mem=3825068
+grep -q 'configuration: identical on both sides' "$T/out" || fail "a tmpfs with no size= not compared as the default, half of RAM"
+ok v=2 mem=3825068 a_inodes=478133
+grep -q 'configuration: identical on both sides' "$T/out" || fail "a tmpfs with no nr_inodes= not compared as the default, half the RAM pages"
+ok v=2 runk=1912532k runk_b2=NONE b_run=NONE
+grep -q 'mnt_run: A=' "$T/out" || fail "without memtotal_kib, a size= on one side only was not reported"
 bad "mnt_stacked differs between boots: \['0', '1'\]\|mnt_stacked differs between boots: \['1', '0'\]" v=2 drift_key=mnt_stacked
 echo "PASS: bench_summary"
