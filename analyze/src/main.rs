@@ -9,6 +9,14 @@ use std::time::Duration;
 const SOCK: &str = "/run/schema-init.sock";
 const DIR: &str = "/var/lib/schema-init/boots";
 const KEEP: usize = 500;
+// Session processes whose earliest live start marks a desktop milestone. gnome-shell
+// is there so a GNOME box records its compositor too; absent names are skipped.
+// Not Xwayland: kwin starts and restarts it on demand, so its start time is noise.
+const SESSION_PROCS: [&str; 5] = ["kwin_wayland", "gnome-shell", "plasmashell", "kded6", "xdg-desktop-portal"];
+const COMPOSITORS: [&str; 2] = ["kwin_wayland", "gnome-shell"];
+const AUTOSTART_DIR: &str = "/etc/xdg/autostart";
+const SETTLE_S: f64 = 30.0;
+const SETTLE_CAP_S: f64 = 300.0;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Svc {
@@ -29,6 +37,7 @@ struct Boot {
     last_ready: Option<String>,
     pid1_rss_kb: Option<u64>,
     svcs: Vec<Svc>,
+    sess: Vec<(String, f64)>,
 }
 
 impl Boot {
@@ -38,6 +47,10 @@ impl Boot {
 
     fn total(&self) -> Option<f64> {
         Some(self.kernel_s? + self.userspace_s?)
+    }
+
+    fn sess(&self, name: &str) -> Option<f64> {
+        self.sess.iter().find(|m| m.0 == name).map(|m| m.1)
     }
 
     fn serialize(&self) -> String {
@@ -62,6 +75,9 @@ impl Boot {
             let cost = s.cost.map_or("-".to_string(), |c| format!("{c:.3}"));
             o += &format!("svc {} {} {:.3}\n", s.name, cost, s.ready);
         }
+        for (name, t) in &self.sess {
+            o += &format!("sess {name} {t:.3}\n");
+        }
         o
     }
 
@@ -83,6 +99,13 @@ impl Boot {
                     if let [name, cost, ready] = f[..] {
                         if let Ok(ready) = ready.parse() {
                             b.svcs.push(Svc { name: name.to_string(), cost: cost.parse().ok(), ready });
+                        }
+                    }
+                }
+                "sess" => {
+                    if let Some((name, t)) = v.split_once(' ') {
+                        if let Ok(t) = t.parse() {
+                            b.sess.push((name.to_string(), t));
                         }
                     }
                 }
@@ -167,6 +190,7 @@ fn parse_report(text: &str) -> Option<Boot> {
         last_ready: None,
         pid1_rss_kb: rss,
         svcs,
+        sess: Vec::new(),
     })
 }
 
@@ -197,6 +221,153 @@ struct Tm {
 extern "C" {
     fn localtime_r(t: *const c_long, tm: *mut Tm) -> *mut Tm;
     fn signal(sig: c_int, handler: usize) -> usize;
+    fn sysconf(name: c_int) -> c_long;
+}
+
+// Field 22 of /proc/PID/stat, in clock ticks since boot. comm (field 2) may hold
+// spaces and ')', so count from the last ')'.
+fn stat_starttime(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn base(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Proc {
+    names: Vec<String>,
+    start: f64,
+    uid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Autostart {
+    name: String,
+    hidden: bool,
+    only: Vec<String>,
+    not: Vec<String>,
+}
+
+fn list_field(text: &str, key: &str) -> Vec<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(|v| v.split(';').filter(|s| !s.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+fn parse_autostart(text: &str) -> Option<Autostart> {
+    let cmd = text.lines().find_map(|l| l.strip_prefix("Exec="))?;
+    let prog = cmd.split_whitespace().map(|w| w.trim_matches('"')).find(|w| *w != "env" && !w.contains('='))?;
+    Some(Autostart {
+        name: base(prog).to_string(),
+        hidden: text.lines().any(|l| l.trim() == "Hidden=true"),
+        only: list_field(text, "OnlyShowIn="),
+        not: list_field(text, "NotShowIn="),
+    })
+}
+
+// A script shows its interpreter as argv0; the script itself is argv1.
+fn proc_names(argv: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = argv.first().map(|a| vec![base(a).to_string()]).unwrap_or_default();
+    let interp = names.first().is_some_and(|n| ["sh", "bash", "perl", "ruby"].contains(&n.as_str()) || n.starts_with("python"));
+    if let Some(a) = argv.get(1).filter(|a| interp && !a.starts_with('-')) {
+        names.push(base(a).to_string());
+    }
+    names
+}
+
+fn milestones(procs: &[Proc], autostart: &[Autostart]) -> Vec<(String, f64)> {
+    // The session belongs to whoever runs the compositor; uid < 1000 is a greeter.
+    let Some(comp) = procs
+        .iter()
+        .filter(|p| p.uid >= 1000 && p.names.iter().any(|n| COMPOSITORS.contains(&n.as_str())))
+        .min_by(|a, b| a.start.total_cmp(&b.start))
+    else {
+        return Vec::new();
+    };
+    let desktop = if comp.names.iter().any(|n| n == "gnome-shell") { "GNOME" } else { "KDE" };
+    let first = |name: &str| {
+        procs
+            .iter()
+            .filter(|p| p.uid == comp.uid && p.names.iter().any(|n| n == name))
+            .map(|p| p.start)
+            .min_by(f64::total_cmp)
+    };
+    let mut out: Vec<(String, f64)> =
+        SESSION_PROCS.iter().filter_map(|n| Some((n.to_string(), first(n)?))).collect();
+    // The desktop launches its autostart set only after its own startup; the last
+    // of those to start is when the session finished coming up.
+    let done = autostart
+        .iter()
+        .filter(|a| !a.hidden && (a.only.is_empty() || a.only.iter().any(|d| d == desktop)) && !a.not.iter().any(|d| d == desktop))
+        .filter_map(|a| first(&a.name))
+        .max_by(f64::total_cmp);
+    if let Some(t) = done {
+        out.push(("autostart-done".to_string(), t));
+    }
+    out.sort_by(|x, y| x.1.total_cmp(&y.1));
+    out
+}
+
+fn uptime() -> f64 {
+    read_trim("/proc/uptime").split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0.0)
+}
+
+fn session_snapshot() -> Vec<(String, f64)> {
+    let hz = match unsafe { sysconf(2) } {
+        n if n > 0 => n as f64,
+        _ => 100.0,
+    };
+    let procs: Vec<Proc> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit())))
+        .filter_map(|e| {
+            let cmd = fs::read(e.path().join("cmdline")).ok()?;
+            let cmd = String::from_utf8_lossy(&cmd).into_owned();
+            let argv: Vec<&str> = cmd.split('\0').filter(|a| !a.is_empty()).collect();
+            let start = stat_starttime(&fs::read_to_string(e.path().join("stat")).ok()?)?;
+            let uid = fs::read_to_string(e.path().join("status"))
+                .ok()?
+                .lines()
+                .find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().next()?.parse().ok())?;
+            let names = proc_names(&argv);
+            (!names.is_empty()).then(|| Proc { names, start: start as f64 / hz, uid })
+        })
+        .collect();
+    let autostart: Vec<Autostart> = fs::read_dir(AUTOSTART_DIR)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| parse_autostart(&fs::read_to_string(e.path()).ok()?))
+        .collect();
+    milestones(&procs, &autostart)
+}
+
+fn display_socket() -> bool {
+    let any = |dir: &str, pre: &str| {
+        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(pre)))
+    };
+    any("/tmp/.X11-unix", "X")
+        || fs::read_dir("/run/user").into_iter().flatten().flatten().any(|u| any(&u.path().to_string_lossy(), "wayland-"))
+}
+
+// The boot timer may fire while a slow desktop is still coming up. Wait for a
+// session (only where a display exists, so headless boxes don't wait) and for
+// SETTLE_S without a new milestone, up to SETTLE_CAP_S after boot.
+fn settled_session() -> Vec<(String, f64)> {
+    loop {
+        let m = session_snapshot();
+        let now = uptime();
+        let last = m.iter().map(|x| x.1).fold(0.0, f64::max);
+        let waiting = if m.is_empty() { display_socket() } else { now - last < SETTLE_S };
+        if !waiting || now >= SETTLE_CAP_S {
+            return m;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
 }
 
 fn local_time(epoch: i64) -> String {
@@ -272,6 +443,7 @@ fn snapshot() -> Result<Boot, String> {
         last_ready: head.map(|h| h.1),
         pid1_rss_kb: rss,
         svcs,
+        sess: settled_session(),
     })
 }
 
@@ -402,8 +574,8 @@ fn cmd_history(boots: &[Boot], n: usize) {
         return;
     }
     println!(
-        "  {:>4}  {:<19}  {:<14}  {:>8}  {:>9}  {:>8}  {:>9}  slowest",
-        "#", "booted", "host", "k→PID1", "userspace", "total", "PID1 RSS"
+        "  {:>4}  {:<19}  {:<14}  {:>8}  {:>9}  {:>8}  {:>8}  {:>9}  slowest",
+        "#", "booted", "host", "k→PID1", "userspace", "total", "desktop", "PID1 RSS"
     );
     for (i, b) in boots.iter().enumerate().skip(boots.len().saturating_sub(n)) {
         let slow = b
@@ -414,13 +586,14 @@ fn cmd_history(boots: &[Boot], n: usize) {
             .map_or(String::new(), |s| format!("{} {}", s.name, fmt_s(s.cost)));
         let rss = b.pid1_rss_kb.map_or("-".to_string(), |r| format!("{r} kB"));
         println!(
-            "  {:>4}  {:<19}  {:<14.14}  {:>8}  {:>9}  {:>8}  {:>9}  {}",
+            "  {:>4}  {:<19}  {:<14.14}  {:>8}  {:>9}  {:>8}  {:>8}  {:>9}  {}",
             i + 1,
             b.booted,
             b.host,
             fmt_s(b.kernel_s),
             fmt_s(b.userspace_s),
             fmt_s(b.total()),
+            fmt_s(b.sess("autostart-done")),
             rss,
             slow
         );
@@ -453,6 +626,15 @@ fn cmd_compare(boots: &[Boot], a: &str, b: &str, all: bool) -> Result<(), String
             format!("{y} kB"),
             format!("{:+} kB", y as i64 - x as i64)
         );
+    }
+    let sess: Vec<&str> = b.sess.iter().filter(|m| a.sess(&m.0).is_some()).map(|m| m.0.as_str()).collect();
+    if !sess.is_empty() {
+        println!();
+        println!("  {:<24} {:>9} {:>9} {:>9}", "session (since boot)", "A", "B", "Δ");
+        for name in sess {
+            let (x, y) = (a.sess(name).unwrap(), b.sess(name).unwrap());
+            println!("  {:<24} {:>9} {:>9} {:>9}", name, fmt_s(Some(x)), fmt_s(Some(y)), fmt_d(y - x));
+        }
     }
 
     let mut rows: Vec<(&str, f64, f64, bool)> = b
@@ -515,6 +697,15 @@ fn regressions(boots: &[Boot], window: usize, min_delta: f64) -> Option<(&Boot, 
     if let Some(now) = last.userspace_s {
         check("userspace", now, prev.iter().filter_map(|b| b.userspace_s).collect(), true);
     }
+    // Relative to the compositor's start, so time spent at a login prompt is
+    // not counted as a slower desktop.
+    let comp = |b: &Boot| COMPOSITORS.iter().find_map(|c| Some((*c, b.sess(c)?)));
+    if let Some((cname, c)) = comp(last) {
+        for (name, t) in last.sess.iter().filter(|m| m.0 != cname) {
+            let vals = prev.iter().filter_map(|b| Some(b.sess(name)? - b.sess(cname)?)).collect();
+            check(&format!("session {name} (after {cname})"), t - c, vals, true);
+        }
+    }
     for s in &last.svcs {
         let (now, by_cost) = s.cost.map_or((s.ready, false), |c| (c, true));
         let vals = prev
@@ -558,7 +749,8 @@ fn usage() -> ExitCode {
     eprint!(
         "usage: schema-analyze [--dir DIR] COMMAND
   record [--force]        save this boot's timing from PID 1 (one file per boot)
-  history [-n N]          one line per recorded boot (default last 20)
+  history [-n N]          one line per recorded boot (default last 20);
+                          desktop = last system autostart app started, since boot
   compare [A [B]]         per-service change, A→B (default: previous vs latest)
                           A/B: #index from history, -1 = latest, or id prefix
           [--all]         every service, not just the 15 biggest moves
@@ -723,8 +915,88 @@ critical chain → schema-bootok
             last_ready: Some("schema-bootok".into()),
             pid1_rss_kb: Some(4716),
             svcs,
+            sess: vec![("kwin_wayland".into(), 9.19), ("autostart-done".into(), 21.68)],
         };
         assert_eq!(Boot::deserialize(&b.id, &b.serialize()), b);
+    }
+
+    #[test]
+    fn stat_starttime_survives_odd_comm() {
+        let stat = "3559 (we) ird (x)) S 1 3559 3559 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 41 0 1663 1000 200";
+        assert_eq!(stat_starttime(stat), Some(1663));
+        assert_eq!(stat_starttime("garbage"), None);
+    }
+
+    #[test]
+    fn autostart_parse() {
+        let a = parse_autostart("[Desktop Entry]\nExec=\"/opt/app/bin/app\" --x\nOnlyShowIn=KDE;GNOME;\nHidden=true\n").unwrap();
+        assert_eq!(a, Autostart { name: "app".into(), hidden: true, only: vec!["KDE".into(), "GNOME".into()], not: vec![] });
+        assert_eq!(parse_autostart("Exec=env FOO=1 xembedsniproxy\n").unwrap().name, "xembedsniproxy");
+        assert!(parse_autostart("Name=x\n").is_none());
+    }
+
+    #[test]
+    fn proc_names_sees_scripts() {
+        assert_eq!(proc_names(&["/usr/bin/python3", "/usr/bin/blueman-applet"]), vec!["python3", "blueman-applet"]);
+        assert_eq!(proc_names(&["/usr/bin/python3", "-m", "x"]), vec!["python3"]);
+        assert_eq!(proc_names(&["/usr/bin/kwin_wayland", "--xwayland"]), vec!["kwin_wayland"]);
+        assert!(proc_names(&[]).is_empty());
+    }
+
+    fn pr(n: &str, t: f64, uid: u32) -> Proc {
+        Proc { names: vec![n.into()], start: t, uid }
+    }
+
+    fn auto(n: &str) -> Autostart {
+        Autostart { name: n.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn milestones_session_user_only() {
+        let procs = vec![
+            pr("kwin_wayland", 5.0, 977),
+            pr("kwin_wayland", 9.19, 1000),
+            pr("plasmashell", 13.07, 1000),
+            pr("plasmashell", 30.0, 1000),
+            pr("plasmashell", 4.0, 1001),
+            pr("kdeconnectd", 14.63, 1000),
+            pr("kalendarac", 19.59, 1000),
+            pr("gnome-keyring-daemon", 95.0, 1000),
+            pr("hidden-app", 90.0, 1000),
+        ];
+        let mut gk = auto("gnome-keyring-daemon");
+        gk.only = vec!["GNOME".into()];
+        let mut hid = auto("hidden-app");
+        hid.hidden = true;
+        let autos = vec![auto("kdeconnectd"), auto("kalendarac"), auto("notrunning"), gk, hid];
+        let p = |n: &str, t: f64| (n.to_string(), t);
+        assert_eq!(
+            milestones(&procs, &autos),
+            vec![p("kwin_wayland", 9.19), p("plasmashell", 13.07), p("autostart-done", 19.59)]
+        );
+        assert!(milestones(&[pr("kwin_wayland", 5.0, 977)], &autos).is_empty());
+    }
+
+    #[test]
+    fn regress_flags_slow_session() {
+        let mut boots: Vec<Boot> = (0..4)
+            .map(|i| {
+                let mut b = boot(&format!("2026100{i}"), "a", 4.0, &[("udevd", 4.0)]);
+                b.sess = vec![("kwin_wayland".into(), 9.0), ("plasmashell".into(), 13.0), ("autostart-done".into(), 21.0)];
+                b
+            })
+            .collect();
+        let mut late_login = boot("20261008", "a", 4.0, &[("udevd", 4.0)]);
+        late_login.sess = vec![("kwin_wayland".into(), 69.0), ("plasmashell".into(), 73.0), ("autostart-done".into(), 81.0)];
+        boots.push(late_login);
+        assert!(regressions(&boots, 10, 0.25).unwrap().2.is_empty());
+        let mut last = boot("20261009", "a", 4.0, &[("udevd", 4.0)]);
+        last.sess = vec![("kwin_wayland".into(), 9.0), ("plasmashell".into(), 13.1), ("autostart-done".into(), 137.0)];
+        boots.push(last);
+        let (_, _, hits) = regressions(&boots, 10, 0.25).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "session autostart-done (after kwin_wayland)");
+        assert_eq!(hits[0].now, 128.0);
     }
 
     #[test]
