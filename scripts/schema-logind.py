@@ -385,6 +385,7 @@ _UDEV_DB_RE = re.compile(r'([cb])(\d+):(\d+)')
 # every sync (up to 50/s under events, 4 Hz in legacy) and a persistent failure
 # must not become a setfacl spawn loop.
 UACCESS_RETRY_S = 5.0
+UACCESS_ENUM_GAP_S = 0.25  # udev-DB enumeration at most this often (the old tick)
 
 # --- per-user supervisor (schema-user) --------------------------------------
 # Overridable for the same reason as the dirs above: a test aims these at a
@@ -1778,6 +1779,8 @@ class SessionRegistry:
         self._seat_udev_mtime = {}   # seat_id -> udev-DB mtime at last enumeration
         self._seat_uaccess_retry = {}  # seat_id -> (uid, monotonic) earliest retry after a failure
         self._seat_uaccess_stale = {}  # seat_id -> uids that may still hold ACLs after a failed step
+        self._seat_enum_at = {}      # seat_id -> monotonic of the last udev-DB enumeration
+        self._seat_enum_due = {}     # seat_id -> monotonic a deferred enumeration is owed at
         self.supervisors = None      # UserSupervisors, attached by main()
         self._supervisor_deadline = None   # monotonic, from the last reconcile
 
@@ -1792,6 +1795,7 @@ class SessionRegistry:
 
     def next_deadline(self):
         due = [t for _, t in self._seat_uaccess_retry.values()]
+        due += self._seat_enum_due.values()
         if self._supervisor_deadline is not None:
             due.append(self._supervisor_deadline)
         return min(due) if due else None
@@ -1986,7 +1990,9 @@ class SessionRegistry:
         self._sync_users()
         self._write_derived()
         if self.supervisors:
-            # A bug here must never stop the session projection above.
+            # A bug here must never stop the session projection above, and a
+            # past deadline kept from before it would re-arm a 4 Hz timer forever.
+            self._supervisor_deadline = None
             try:
                 self._supervisor_deadline = self.supervisors.reconcile(
                     self.session_uids())
@@ -2079,10 +2085,23 @@ class SessionRegistry:
             udev_mtime = os.stat(UDEV_DATA_DIR).st_mtime_ns
         except OSError:
             udev_mtime = None
-        if (seat_id not in self._seat_uaccess_nodes
-                or udev_mtime != self._seat_udev_mtime.get(seat_id)):
+        # Every udev DB write wakes a sync (up to 50/s in a storm); a full
+        # enumeration is held to the old 4 Hz, and the deadline owes the last one.
+        now = time.monotonic()
+        if seat_id not in self._seat_uaccess_nodes:
+            stale_db = True
+        elif udev_mtime != self._seat_udev_mtime.get(seat_id):
+            due = self._seat_enum_at.get(seat_id, 0) + UACCESS_ENUM_GAP_S
+            stale_db = now >= due
+            if not stale_db:
+                self._seat_enum_due[seat_id] = due
+        else:
+            stale_db = False
+        if stale_db:
             self._seat_uaccess_nodes[seat_id] = uaccess_seat_nodes(seat_id)
             self._seat_udev_mtime[seat_id] = udev_mtime
+            self._seat_enum_at[seat_id] = now
+            self._seat_enum_due.pop(seat_id, None)
         nodes = self._seat_uaccess_nodes[seat_id]
 
         fp = _uaccess_fingerprint(nodes)
@@ -2127,7 +2146,8 @@ class SessionRegistry:
             self._seat_uaccess_stale.pop(seat_id, None)
         if active_uid is None:
             for cache in (self._seat_active_uid, self._seat_uaccess_fp,
-                          self._seat_uaccess_nodes, self._seat_udev_mtime):
+                          self._seat_uaccess_nodes, self._seat_udev_mtime,
+                          self._seat_enum_at, self._seat_enum_due):
                 cache.pop(seat_id, None)
         else:
             self._seat_active_uid[seat_id] = active_uid
@@ -2366,8 +2386,9 @@ class EventDriver:
             return self.mode
         try:
             self._ino = InotifyWatch()
-            # A dir that does not exist yet (udev not up) is picked up by the
-            # reconcile; once watched, losing it is handled at once.
+            # A dir that does not exist yet (udev not up) is picked up when its
+            # parent reports it, else by the reconcile; once watched, losing it
+            # is handled at once.
             self._watch_missing()
             parent = os.path.dirname(self.linger)
             wd = self._ino.add(parent, InotifyWatch.IN_CREATE | InotifyWatch.IN_MOVED_TO
@@ -2402,9 +2423,22 @@ class EventDriver:
 
     def _watch_missing(self):
         have = {p for r, p in self._wd.values() if r == 'essential'}
+        parents = {p for r, p in self._wd.values() if r == 'parent'}
         for d in self.dirs:
-            if d not in have and os.path.isdir(d):
+            if d in have:
+                continue
+            if os.path.isdir(d):
                 self._watch(d, 'essential')
+                continue
+            # udev not up yet: its data dir appears in moments, and uaccess
+            # must follow at once, not at the 10 s reconcile.
+            parent = os.path.dirname(d)
+            if parent not in parents:
+                wd = self._ino.add(parent, InotifyWatch.IN_CREATE | InotifyWatch.IN_MOVED_TO
+                                   | InotifyWatch.IN_ONLYDIR)
+                if wd is not None:
+                    self._wd[wd] = ('parent', parent)
+                    parents.add(parent)
 
     def _watch_linger(self):
         if self._ino is None or any(r == 'linger' for r, _ in self._wd.values()):
@@ -2439,8 +2473,14 @@ class EventDriver:
         for wd, mask, name in events:
             role, path = self._wd.get(wd, (None, None))
             if role == 'parent':
-                if name == os.path.basename(self.linger):
+                if os.path.join(path, name) == self.linger:
                     self._watch_linger()
+                elif os.path.join(path, name) in self.dirs:
+                    try:
+                        self._watch_missing()
+                    except OSError as e:
+                        self.enter_legacy('cannot watch: %s' % e)
+                        return False
             elif role and mask & _GONE:
                 del self._wd[wd]
                 if role == 'essential':
@@ -2580,6 +2620,7 @@ class EventDriver:
 
 
 USER_GRACE_S = 30
+USER_RECHECK_S = 0.25   # a short-lived state no event reports: the old tick
 USER_STOP_TIMEOUT_S = 20
 USER_BACKOFF_S = (1, 2, 4, 8, 16, 32, 60)
 USER_CRASH_LIMIT = 5
@@ -2679,6 +2720,9 @@ class UserSupervisors:
         if user_cgroup_populated(uid):
             self.killed |= user_cgroup_pids(uid)
             kill_user_cgroup(uid)
+            # Emptying a cgroup raises no event we watch, and the pids need not
+            # be our children (no SIGCHLD): ask the deadline to look again.
+            st['next_start'] = now + USER_RECHECK_S
             return
         ensure_runtime_dir(uid)
         # A dead instance's tree has controllers enabled for its children, and
@@ -2771,6 +2815,9 @@ class UserSupervisors:
             if st['stopping']:
                 if not st['killed']:
                     due.append(st['term_at'] + USER_STOP_TIMEOUT_S)
+                elif st['pid'] is not None:
+                    # SIGKILLed: gone in moments, but an adopted pid sends no SIGCHLD.
+                    due.append(now + USER_RECHECK_S)
             elif st['absent_since'] is not None:
                 due.append(st['absent_since'] + USER_GRACE_S)
             if st['pid'] is None and not st['gave_up'] and st['next_start'] > now:

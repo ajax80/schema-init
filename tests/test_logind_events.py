@@ -610,6 +610,7 @@ def test_stale_uaccess_retry_cleared():
     reg._seat_uaccess_nodes = {'seat0': []}
     reg._seat_udev_mtime = {'seat0': os.stat(L.UDEV_DATA_DIR).st_mtime_ns}
     reg._seat_uaccess_stale = {}
+    reg._seat_enum_at = {}; reg._seat_enum_due = {}
     reg._seat_uaccess_retry = {'seat0': (UID, time.monotonic() - 1)}
     reg._supervisor_deadline = None
     reg._reconcile_uaccess('seat0', UID)
@@ -762,6 +763,78 @@ def test_reconcile_survives_poll_error():
         reg.on_poll = None; stop(d)
 
 
+def test_udev_dir_late_event():
+    if not needs_vt('review2: late udev dir via parent'):
+        return
+    late = os.path.join(TMP, 'udev-late2')
+    reg = FakeReg()
+    d = L.EventDriver(reg, vt_path=SYSVT, dirs=(os.path.join(RUNDIR, 'sessions'), late),
+                      linger=LINGER)
+    try:
+        d.start(); spin(0.1)
+        os.mkdir(late)
+        spin(0.1); reg.polls = 0
+        open(os.path.join(late, 'c1:2'), 'w').close()
+        spin(0.3)
+        check('review2: late udev dir is watched without waiting for the reconcile',
+              reg.polls >= 1 and d.mode == 'event', '%s polls=%d' % (d.mode, reg.polls))
+    finally:
+        stop(d)
+
+
+def test_reconcile_error_clears_deadline():
+    class Boom:
+        def reconcile(self, uids):
+            raise RuntimeError('cgroup')
+    reg = L.SessionRegistry.__new__(L.SessionRegistry)
+    reg._seat_uaccess_retry = {}; reg._seat_enum_due = {}
+    reg._supervisor_deadline = time.monotonic() - 5
+    reg.supervisors = Boom()
+    reg.session_uids = lambda: set()
+    reg._sync_users = reg._write_derived = lambda: None
+    reg.sessions = {}; reg._sigs = {}
+    real_scan = L.scan_session_files
+    L.scan_session_files = lambda: {}
+    try:
+        reg.sync()
+    except Exception as e:
+        check('review2: sync with a failing reconcile', False, repr(e))
+        return
+    finally:
+        L.scan_session_files = real_scan
+    check('review2: a failed reconcile leaves no past deadline (no 4 Hz forever)',
+          reg.next_deadline() is None, repr(reg.next_deadline()))
+
+
+def test_supervisor_recheck_deadlines():
+    sv = L.UserSupervisors()
+    st = sv._st(UID)
+    real = (L.user_supervisor_disabled, L.user_cgroup_populated, L.user_cgroup_pids,
+            L.kill_user_cgroup)
+    L.user_supervisor_disabled = lambda: False
+    L.user_cgroup_populated = lambda uid: True
+    L.user_cgroup_pids = lambda uid: set()
+    L.kill_user_cgroup = lambda uid: None
+    try:
+        d = sv.reconcile([UID], now=100.0)
+        check('review2: killed leftover tree is re-checked at the old tick',
+              d == 100.0 + L.USER_RECHECK_S, repr(d))
+    finally:
+        (L.user_supervisor_disabled, L.user_cgroup_populated, L.user_cgroup_pids,
+         L.kill_user_cgroup) = real
+    sleeper = subprocess.Popen(['sleep', '30'])
+    try:
+        sv = L.UserSupervisors()
+        st = sv._st(UID)
+        st['pid'], st['start'] = sleeper.pid, L.proc_starttime_ticks(sleeper.pid)
+        st['stopping'], st['killed'], st['term_at'] = True, True, 50.0
+        check('review2: a killed stop still pending is re-checked at the old tick',
+              sv._next_deadline(100.0) == 100.0 + L.USER_RECHECK_S,
+              repr(sv._next_deadline(100.0)))
+    finally:
+        sleeper.kill(); sleeper.wait()
+
+
 TESTS = [
     test_reconcile_grace_deadline,
     test_reconcile_backoff_deadline,
@@ -798,6 +871,9 @@ TESTS = [
     test_fd_count_flat_over_churn,
     test_inotify_overflow_syncs,
     test_reconcile_survives_poll_error,
+    test_udev_dir_late_event,
+    test_reconcile_error_clears_deadline,
+    test_supervisor_recheck_deadlines,
 ]
 
 
