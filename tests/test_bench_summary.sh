@@ -60,10 +60,11 @@ for side, warm in order:
                 sw = "100"
             cfg = (f"vm_swappiness={sw} vm_watermark_scale_factor=10 vm_watermark_boost_factor=15000 vm_page_cluster=3 "
                    "vm_vfs_cache_pressure=100 vm_min_free_kbytes=67584 vm_dirty_ratio=20 vm_dirty_background_ratio=10 "
-                   "mnt_root=btrfs:rw,compress=zstd:1 mnt_home=btrfs:rw,compress=zstd:1 mnt_tmp=tmpfs:rw mnt_stacked=0 "
+                   "mnt_root=btrfs:rw,compress=zstd:1 mnt_home=btrfs:rw,compress=zstd:1 mnt_tmp=tmpfs:rw "
+                   "mnt_run=tmpfs:rw,nosuid mnt_dev_shm=tmpfs:rw,nosuid mnt_stacked=0 "
                    "zram_algo=lzo-rle zram_disksize=3916431360 swaps=zram0:100 zswap=N")
             L.append(cfg)
-            L.append("disk_read_kib_at_frame=811000 disk_write_kib_at_frame=9000 survival_freezes=0 reclaim_passes=0")
+            L.append("disk_read_kib_at_frame=811000 disk_write_kib_at_frame=9000 survival_episodes=0 reclaim_passes=0")
             L.append("disk_write_kib=41000 journal_resident_kib=52000")
         L.append("stack_procs=14 stack_threads=15 stack_pss_kb=54146 stack_rss_kb=1 pid1_pss_kb=3893 pid1_rss_kb=1 pss_read_failures=0")
         L.append("all_pss_kb=1537336 user_procs=111 load1=0.39")
@@ -134,8 +135,12 @@ bad "missing.*mnt_root" v=2 drop_key=mnt_root
 bad "missing.*journal_resident_kib" v=2 drop_key=journal_resident_kib
 bad "vm_swappiness differs between boots" v=2 drift=B2
 bad "bench_uid" v=2 uid=
-bad "warm-up record is empty" wempty=A
+bad "warm-up record is empty" v=2 wempty=A
+ok wempty=A
+bad "missing.*mnt_run" v=2 drop_key=mnt_run
 bad "warm-up.*never drew" v=2 wnoframe=B
-bad "same boot_id as a warm-up" wdup=1
+bad "same boot_id as a warm-up" v=2 wdup=1
+bad "missing.*boot_id" v=2 wempty=A drop_key=boot_id
+grep -q "same boot_id as a warm-up" "$T/err" && fail "records without a boot_id reported as a warm-up's duplicate"
 bad "record_version=7" v=7
 echo "PASS: bench_summary"

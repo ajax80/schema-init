@@ -259,7 +259,8 @@ def config():
             mnt[tgt] = f"{fs}:{opts}"   # the last mount on a target is the visible one
     m = " ".join(f"mnt_{'root' if t == '/' else t.strip('/').replace('/', '_')}={mnt.get(t, '-')}"
                  for t in ("/", "/home", "/tmp", "/run", "/dev/shm"))
-    api = [l.split()[1] for l in read("/proc/self/mounts").splitlines() if l.split()[1] in ("/run", "/dev/shm")]
+    api = [l.split()[1] for l in read("/proc/self/mounts").splitlines()
+           if l.split()[1] in ("/proc", "/sys", "/dev", "/dev/pts", "/dev/shm", "/run", "/tmp", "/sys/fs/cgroup")]
     m += f" mnt_stacked={len(api) - len(set(api))}"
     z = "/sys/block/zram0"
     try:
@@ -275,16 +276,23 @@ def config():
     print(f"{vm} {m} {zr} swaps={swaps} zswap={zswap}")
 
 
-# schema-init's rail log is persistent and wall-clock stamped: count this
-# boot's survival freezes and reclaim passes (one per stamped second). Stock
-# writes none, so 0 there is real. Lines stamped before the clock was stepped
-# at boot can fall either side of the line; the window starts 5 s early.
-def survival_counts(since, path="/var/log/schema-init/rail.log"):
+# schema-init's rail log is persistent and wall-clock stamped; it falls back
+# to /run when /var/log is not writable, so both are read. A survival episode
+# freezes every peripheral in one pass, and a reclaim pass writes one line per
+# service, so each counts once per stamped second (passes are >= 10 s apart).
+# Stock writes none, so 0 there is real. Lines stamped before the clock was
+# stepped at boot can fall either side of the line; the window starts 5 s early.
+def survival_counts(since, paths=("/var/log/schema-init/rail.log", "/run/log/schema-init/rail.log")):
     fr, rc = set(), set()
-    try:
-        text = read(path)
-    except OSError:
-        return "survival_freezes=- reclaim_passes=-"
+    text, readable = "", False
+    for p in paths:
+        try:
+            text += read(p) + "\n"
+            readable = True
+        except OSError:
+            pass
+    if not readable:
+        return "survival_episodes=- reclaim_passes=-"
     for line in text.splitlines():
         m = re.match(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\]\s+\S+\s+(freeze|reclaim)\s", line)
         if not m:
@@ -292,7 +300,7 @@ def survival_counts(since, path="/var/log/schema-init/rail.log"):
         t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
         if t >= since - 5:
             (fr if m.group(2) == "freeze" else rc).add(t)
-    return f"survival_freezes={len(fr)} reclaim_passes={len(rc)}"
+    return f"survival_episodes={len(fr)} reclaim_passes={len(rc)}"
 
 
 # How much of the journal is in the page cache, read after the idle window so

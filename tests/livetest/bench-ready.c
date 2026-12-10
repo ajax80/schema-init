@@ -276,10 +276,11 @@ static void disk_kib(long long *rd, long long *wr)
 {
 	char line[512], name[64], sys[128];
 	unsigned long long f[11];
-	*rd = *wr = 0;
+	*rd = *wr = -1;   // unknown, never a measured zero
 	FILE *fp = fopen("/proc/diskstats", "r");
 	if (!fp)
 		return;
+	*rd = *wr = 0;
 	while (fgets(line, sizeof line, fp)) {
 		if (sscanf(line, "%*u %*u %63s %llu %llu %llu %llu %llu %llu %llu", name, &f[0], &f[1], &f[2],
 			   &f[3], &f[4], &f[5], &f[6]) != 8)

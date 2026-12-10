@@ -95,14 +95,16 @@ put(f"{T}/rail.log", "\n".join([
     "[2026-12-09 12:01:11] polkitd               reclaim       state=FUNDAMENTAL   wt=8  pid=4",
     "[2026-12-09 12:02:00] chronyd               thaw          state=FUNDAMENTAL   wt=8  pid=1",
     "[2026-12-09 12:03:00] chronyd               spawn         state=FUNDAMENTAL   wt=8  pid=1"]) + "\n")
-if bm.survival_counts(since, f"{T}/rail.log") != "survival_freezes=1 reclaim_passes=2":
-    fail(f"survival counts wrong: {bm.survival_counts(since, T + '/rail.log')}")
-if bm.survival_counts(since, f"{T}/none") != "survival_freezes=- reclaim_passes=-":
+if bm.survival_counts(since, (f"{T}/none", f"{T}/rail.log")) != "survival_episodes=1 reclaim_passes=2":
+    fail(f"survival counts wrong (or the /run fallback log not read): {bm.survival_counts(since, (T + '/none', T + '/rail.log'))}")
+if bm.survival_counts(since, (f"{T}/none",)) != "survival_episodes=- reclaim_passes=-":
     fail("an unreadable rail log was not reported as unknown")
 os.makedirs(f"{T}/j/sys")
 put(f"{T}/j/sys/system.journal", "x" * 65536)
 open(f"{T}/j/sys/system.journal").read()
-if not isinstance(bm.journal_resident_kib((f"{T}/j",)), int) or bm.journal_resident_kib((f"{T}/empty",)) != 0:
+import shutil
+if shutil.which("fincore") and not isinstance(bm.journal_resident_kib((f"{T}/j",)), int) \
+        or bm.journal_resident_kib((f"{T}/empty",)) != 0:
     fail("journal residency not read")
 EOF
 echo "PASS: bench_metrics"

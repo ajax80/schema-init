@@ -14,12 +14,12 @@ REQUIRED = ["ready_frame", "boot_id", "init", "init_sha", "kernel", "selinux", "
 # record_version) is checked against the v1 list, so older datasets still read.
 CONFIG = ["vm_swappiness", "vm_watermark_scale_factor", "vm_watermark_boost_factor", "vm_page_cluster",
           "vm_vfs_cache_pressure", "vm_min_free_kbytes", "vm_dirty_ratio", "vm_dirty_background_ratio",
-          "mnt_root", "mnt_home", "mnt_tmp", "mnt_stacked", "zram_algo", "zram_disksize", "swaps", "zswap"]
+          "mnt_root", "mnt_home", "mnt_tmp", "mnt_run", "mnt_dev_shm", "mnt_stacked", "zram_algo", "zram_disksize", "swaps", "zswap"]
 REQUIRED_V = {
     "1": REQUIRED,
     "2": REQUIRED + ["record_version", "ready_wayland", "ready_shell", "all_pss_kb", "peak_swap_used_kib",
                      "disk_read_kib_at_frame", "disk_read_kib", "disk_write_kib", "journal_resident_kib",
-                     "survival_freezes", "reclaim_passes"] + CONFIG,
+                     "survival_episodes", "reclaim_passes"] + CONFIG,
 }
 SAME = ["init", "init_sha", "kernel", "selinux", "cmdline"]
 SAME_V2 = CONFIG
@@ -31,7 +31,7 @@ METRICS = ["ready_wayland", "ready_shell", "ready_frame", "earliest_surviving_pi
            "peak_swap_used_kib", "min_memavailable_kib", "zram_orig_kib", "pswpout", "pgmajfault",
            "psi_mem_some_us", "psi_mem_full_us", "psi_io_some_us", "psi_io_full_us",
            "disk_read_kib_at_frame", "disk_write_kib_at_frame", "disk_read_kib_last_sample_before_frame",
-           "disk_read_kib", "disk_write_kib", "journal_resident_kib", "survival_freezes", "reclaim_passes"]
+           "disk_read_kib", "disk_write_kib", "journal_resident_kib", "survival_episodes", "reclaim_passes"]
 
 path = sys.argv[1]
 strict = "--allow-incomplete" not in sys.argv
@@ -116,9 +116,10 @@ v2 = "2" in versions
 if v2 and uid is None:
     errors.append("header lacks bench_uid=: a v2 run must say whose session it measured")
 
-# A warm-up boot is not summarized, but it must have happened as declared: the
-# right init, a boot of its own, a probe result.
-for w in warmups:
+# A warm-up boot is not summarized, but in v2 it must have happened as
+# declared: the right init, a boot of its own, a probe result. v1 never
+# checked warm-ups, and its datasets keep reading as they did.
+for w in (warmups if v2 else []):
     tag = w["_tag"] + (" @" + w["_settle"] if w["_settle"] else "")
     if w.get("boot_id", "-") in ("-", "None") or w.get("init", "-") in ("-", "None"):
         errors.append(f"{tag} (warm-up): no boot_id/init: the warm-up record is empty")
@@ -174,7 +175,7 @@ for settle, by_side in recs.items():
             rw, rsh, rf = num(r, "ready_wayland"), num(r, "ready_shell"), num(r, "ready_frame")
             if None not in (rw, rsh, rf) and not rw <= rsh <= rf:
                 errors.append(f"{tag}: ready_wayland/ready_shell/ready_frame out of order: {rw} {rsh} {rf}")
-            if any(w.get("boot_id") == r.get("boot_id") for w in warmups):
+            if v2 and r.get("boot_id", "-") not in ("-", "None") and any(w.get("boot_id") == r["boot_id"] for w in warmups):
                 errors.append(f"{tag}: same boot_id as a warm-up")
             b = r.get("boot_id")
             if b in (None, "-"):
