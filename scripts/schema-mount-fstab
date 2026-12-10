@@ -217,7 +217,7 @@ do_pseudo() {
 # into local-fs.target.wants) and the admin has not masked it. Earlier unit dirs
 # override later ones by name, as in systemd. Options= escapes % as %%.
 UNIT_DIRS=${SCHEMA_UNIT_DIRS:-/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system}
-tmp_unit() {
+tmp_unit() {   # [tmpfs-only]: early (--tmp), before udev, a device-backed unit waits
     mounted /tmp && return
     # An fstab /tmp entry replaces tmp.mount under systemd, noauto or nofail
     # included: a /tmp disk that is late or missing must not become a RAM tmpfs.
@@ -233,6 +233,7 @@ tmp_unit() {
     [ -n "$unit" ] && [ -n "$wanted" ] || return
     what=$(sed -n 's/^What=//p' "$unit" | tail -1)
     type=$(sed -n 's/^Type=//p' "$unit" | tail -1)
+    [ -z "${1:-}" ] || [ "${type:-tmpfs}" = tmpfs ] || return
     o=$(sed -n 's/^Options=//p' "$unit" | tail -1 | sed 's/%%/%/g')
     # x-systemd.graceful-option=X: use X when the kernel accepts it, else drop it
     grace=$(opt_val "$o" x-systemd.graceful-option)
@@ -258,17 +259,20 @@ setup_tmp() {
         exec 9> "${SCHEMA_RUN:-/run}/schema-mount-tmp.lock"
         flock 9
     fi
+    line=$(awk '/^[[:space:]]*#/ { next } $2 == "/tmp" { print $1 "\t" $3 "\t" (NF >= 4 ? $4 : "defaults"); exit }' "$FSTAB")
+    # an fstab tmpfs /tmp is this function's alone, attempted once a boot
+    # whoever got here first: the fstab loop skips it
+    case "$line" in *"$(printf '\t')tmpfs$(printf '\t')"*) tmp_done=1 ;; esac
     if ! mounted /tmp; then
-        line=$(awk '/^[[:space:]]*#/ { next } $2 == "/tmp" { print $1 "\t" $3 "\t" (NF >= 4 ? $4 : "defaults"); exit }' "$FSTAB")
         if [ -z "$line" ]; then
-            tmp_unit
+            tmp_unit "${tmpfs_only:-}"
         else
             _t=$(printf '\t')
             spec=${line%%"$_t"*} rest=${line#*"$_t"}
             fs=${rest%%"$_t"*} opts=${rest#*"$_t"}
             if [ "$fs" = tmpfs ] && ! has_opt "$opts" noauto; then
                 if mount -t tmpfs -o "$(clean_opts "$opts")" "$spec" /tmp 2>&1; then
-                    log "/tmp mounted ($spec)"; tmp_done=1
+                    log "/tmp mounted ($spec)"
                 else
                     log "/tmp mount FAILED ($spec)"; failed=1
                 fi
@@ -281,6 +285,7 @@ setup_tmp() {
 
 failed=0
 if [ "${1:-}" = --tmp ]; then
+    tmpfs_only=1
     setup_tmp
     exit 0
 fi
