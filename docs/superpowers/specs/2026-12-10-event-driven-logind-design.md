@@ -44,23 +44,37 @@ cost work in proportion to changes on the machine, not to elapsed time (Charles'
 Three wake sources, a deadline timer, and a slow safety net. The number of fds in the loop is
 fixed and does not grow with the number of sessions.
 
-1. **One inotify fd** watching `SESSIONS_DIR`, `LINGER_DIR` and `UDEV_DATA_DIR`, with masks
+1. **One inotify fd** watching `SESSIONS_DIR`, `LINGER_DIR` and `UDEV_DATA_DIR`, plus
+   `LINGER_DIR`'s parent (filtered to the `linger` name) so a linger dir that is created late is
+   seen at once. Masks:
    `IN_CREATE|IN_DELETE|IN_MOVED_TO|IN_MOVED_FROM|IN_CLOSE_WRITE|IN_DELETE_SELF|IN_MOVE_SELF`.
    Implemented through ctypes on libc `inotify_init1(IN_NONBLOCK|IN_CLOEXEC)`. The callback
    drains the fd completely. It reads events only as "something changed" and never trusts
-   their contents. A watched directory that is missing at startup (linger often is) is
-   re-added by the safety-net reconcile once it appears. `IN_Q_OVERFLOW`, `IN_IGNORED` or
-   `*_SELF` means re-adding the watches and running a full sync.
+   their contents. Each dispatch reads at most 4 × 64 KiB and then returns `True`; the fd is
+   level-triggered, so whatever is left dispatches next time and a storm cannot starve D-Bus
+   (LOGIND-03). `IN_Q_OVERFLOW` means a full sync. `IN_IGNORED` or `*_SELF` on the sessions or
+   udev-data dir means re-adding that watch at once, and if the re-add fails, falling back to
+   LEGACY (LOGIND-07). Those two are essential. Linger is optional: its parent watch covers a
+   re-create.
 2. **POLLPRI on `ACTIVE_VT_PATH`** (`/sys/class/tty/tty0/active`). The kernel calls
    `sysfs_notify` on it at every console switch, and stock systemd-logind uses the same
    mechanism. Hold the file open and watch `GLib.IO_PRI | IO_ERR` only, never `IO_IN`: a sysfs
    attribute is always readable, so watching `IO_IN` is exactly how this would spin. On wake,
-   `lseek(0)` and read the file again, which also re-arms the notification. If the path is not
-   on sysfs (test overrides) or the open fails, fall back to polling the VT alone at
-   `VT_POLL_MS`. The existing `poll()` early return while a session holds `vt_fd` (mediation)
-   is kept.
-3. **SIGCHLD** through `GLib.unix_signal_add`, which shares GLib's existing signal wakeup, so
-   there is no new fd. The handler only schedules a sync. It **never calls `waitpid(-1)`**,
+   `lseek(0)` and read the file again, which also re-arms the notification. The ack
+   (seek+read) runs **first, unconditionally**. Only after it does the existing "a session holds
+   `vt_fd` → skip" mediation check run, so a suppressed update still clears the notification
+   (LOGIND-06). `sysfs_notify` raises `POLLERR|POLLPRI` together, so `IO_ERR` is a
+   notification, not a fatal error. The source counts as dead only if the seek or read itself
+   fails, and that sends us to LEGACY. If the path is not on sysfs (test overrides) or the open
+   fails at startup, we start in LEGACY.
+3. **SIGCHLD via a self-pipe** (one `os.pipe2(O_NONBLOCK|O_CLOEXEC)`, read end on one
+   `GLib.io_add_watch(IO_IN)`). The `signal.signal(SIGCHLD, ...)` handler writes one byte,
+   ignoring `BlockingIOError`, and the watch drains the pipe and calls `request_sync()`.
+   `GLib.unix_signal_add(SIGCHLD)` is **not usable**: Charles (LOGIND-01) found it, and it was
+   re-verified on blakbox's glib2 2.88.4, which asserts and returns source id 0. A spike on blakbox
+   showed the self-pipe waking the loop 2–5 ms after a child exits; PyGObject's own signal-wakeup fd
+   during `loop.run()` is what lets the Python handler run promptly, which a test must pin. The
+   handler only schedules a sync. It **never calls `waitpid(-1)`**,
    because `subprocess.run` (setfacl, schema-ctl, the unregister script) reaps its own child
    and a `waitpid(-1)` would steal that status. `UserSupervisors` keeps its per-pid
    `waitpid(WNOHANG)`.
@@ -73,7 +87,13 @@ fixed and does not grow with the number of sessions.
    stays the authority. It is the only thing that notices a dead session leader (`leader_alive`
    has no event, by design), an adopted schema-user that was not our child, a watch that
    silently died, and a directory that appeared late. A leader's death can therefore take up to
-   10 s to reap; the 30 s supervisor grace already covers that window.
+   10 s. Session-file removal by the unregister script is still instant (inotify); the 10 s
+   window applies only to a leader that dies without unregistering (a crash or kill).
+   **Authorization boundary (LOGIND-02):** `_resolve()` (the funnel behind `find` and
+   `find_pid`, which is how polkit's `GetSessionByPID` gets to a session) checks
+   `obj.record.leader_alive()` on a hit. If the leader is dead, it runs `sync()` and looks the
+   session up again, so a dead session is never handed to an authorizer. That costs one `/proc`
+   stat per lookup. VT-switch uaccess handover is not affected: POLLPRI makes it immediate.
 
 **One reconciler, coalesced.** Every wake source above calls `request_sync()`. That function
 arms a single `GLib.idle_add`, or does nothing if one is already pending, and the idle callback
@@ -92,16 +112,37 @@ an "unchanged → return" check before its tmp write. Without it, an inotify-tri
 called the writer again would loop. Its `.tmp` rename also wakes inotify, but `request_sync`
 coalesces that wake and the scan ignores the non-alnum name.
 
+**Two modes, one transition (LOGIND-05).** `EVENT` (the sources above) and `LEGACY` (today's
+single 250 ms `poll()` timer, nothing else). `enter_legacy(reason)` is idempotent. It logs once,
+then removes every event source, the deadline timer, the reconcile timer and any pending idle,
+closes the inotify, VT and pipe fds once each, and arms exactly one `VT_POLL_MS` timer. It also
+restores the default SIGCHLD disposition. A second call does nothing. LEGACY ends only at a
+re-exec.
+
 **Spin guard.** Every source gets a dispatch counter. If one source dispatches more than
 `SPIN_LIMIT` times (50) inside one second, the guard removes that source, closes its fd once,
-logs `login1-stub: <source> spinning — falling back to 250 ms tick`, and re-arms the old
-`VT_POLL_MS` timer running the full `poll()`. That gives back today's behaviour, never worse.
-A fallback lasts until the next re-exec (SIGHUP) and is not retried automatically.
+calls `enter_legacy('<source> spinning')`. That gives back today's behaviour, never worse.
+**Aggregate guard (LOGIND-04):** `poll()` itself is counted too. More than 20 syncs in each of
+5 consecutive seconds means non-convergence (a feedback loop across sources) → `enter_legacy`.
+Counters (dispatches per source, syncs, syncs that changed nothing, time in poll) are kept in
+memory. They are printed on every fallback and once an hour while EVENT (piggybacked on a
+reconcile, not a new timer), so the soak can read them from the log.
 
-**fd ownership.** The registry owns the inotify fd and the VT fd, each with exactly one GLib
-source id. Teardown follows one path: `source_remove` first, then `os.close`, then set to
-None. Re-exec closes both before `execv` (they are CLOEXEC anyway) and the new image opens
-fresh ones; nothing about them is handed over.
+**fd ownership.** The registry owns the inotify fd, the VT fd and the pipe fds, each read fd
+with exactly one GLib source id. Teardown follows one path (inside `enter_legacy` and nowhere
+else): `source_remove` first, then `os.close`, then set to None. Re-exec does **not** close them
+(LOGIND-08): they are CLOEXEC, so a successful `execv` drops them, and a failed `execv` returns
+into a daemon whose watches are still intact. The new image opens fresh ones; nothing about
+them is handed over.
+
+**Deadlines never spin (LOGIND-09).** The timer delay is clamped to at least 250 ms, so the
+worst case is today's rate. Each deadline whose operation fails is advanced: uaccess already
+has `_seat_uaccess_retry`, `_start` failures go through `_crashed` backoff, and a stop timeout
+fires `kill_user_cgroup` once (`st['killed']`). The callback clears its stored source id before
+re-arming and returns False.
+
+Review: Charles, 12-10. Approach C approved with revisions; LOGIND-01..10 are folded in
+above, each tagged where it lands.
 
 ## Constraints
 
@@ -127,7 +168,21 @@ fresh ones; nothing about them is handed over.
   - logout/login works, and so do two sessions on different VTs;
   - a webcam replug gets its ACL;
   - `ls /proc/$(pgrep -x ...)/fd | wc -l` is flat over a 1 h idle;
-  - `pidstat -w` on logind shows about 0.1 wakeups/s.
+  - logind's own counters show about 0.1 syncs/s at idle. Measure separately (LOGIND-10):
+    context switches from `/proc/PID/status` (`voluntary_ctxt_switches`) or `pidstat -w`,
+    scheduler wakeups from the `sched:sched_wakeup` tracepoint filtered to the pid (`perf`),
+    and CPU from `pidstat -u`.
+- **Extra regression tests (Charles):**
+  - SIGCHLD wakes a sync while `subprocess.run` still gets its own status;
+  - `find_pid` on a dead-leader session returns NoSuchSession with no tick in between;
+  - an inotify storm still lets a D-Bus call through;
+  - a self-write loop trips the aggregate guard;
+  - calling `enter_legacy` twice leaves exactly one timer;
+  - a VT notify while mediation is held is still acked, with no re-dispatch;
+  - a replaced udev-data dir is re-watched immediately;
+  - a failed `execv` (bad interpreter path) leaves the watches working;
+  - a deadline whose operation keeps failing re-arms at ≥250 ms, not 0;
+  - an overnight idle soak shows a flat fd count.
 - **Re-measure on DBox:** stack ctxt/s, including a 600 s sample. Targeted idle numbers only,
   not a full boot campaign.
 
