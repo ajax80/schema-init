@@ -19,7 +19,7 @@ import sys
 o = dict(rounds="4", seq="ABBABAAB", warm="AB", settle="240", uid="1000", done="1",
          drop="", a_init="systemd", a_sel="off", a_cmd="selinux=0", b_init="schema-init",
          frame="", ruid="", extra_done="0", shell="", v="1", b_swappiness="60", drift="",
-         wempty="", wnoframe="", wdup="", drop_key="", a_label="", runk="765016k")
+         wempty="", wnoframe="", wdup="", drop_key="", a_label="", runk="765955k", runk_b2="765951k", drift_key="")
 o.update(a.split("=", 1) for a in sys.argv[2:])
 L = [f"# 2026-12-09T08:00:00-06:00 rounds={o['rounds']} stock=a schema=b settle={o['settle']}s target=x stock_target=x",
      f"# seed=1 warmup={o['warm']} sequence={o['seq']} restore=b bench_metrics_sha=0"
@@ -63,9 +63,12 @@ for side, warm in order:
                    "mnt_root=btrfs:rw,compress=zstd:1 mnt_home=btrfs:rw,compress=zstd:1 mnt_tmp=tmpfs:rw "
                    "mnt_run=tmpfs:rw,nosuid,size=RUNK mnt_dev_shm=tmpfs:rw,nosuid mnt_stacked=0 "
                    "zram_algo=lzo-rle zram_disksize=3916431360 swaps=zram0:100 zswap=N")
-            cfg = cfg.replace("RUNK", "765012k" if tag == "B2" else o["runk"] if side == "A" else "765016k")
+            cfg = cfg.replace("RUNK", o["runk_b2"] if tag == "B2" else o["runk"] if side == "A" else "765955k")
             if side == "A" and o["a_label"]:
-                cfg = cfg.replace("tmpfs:rw,", "tmpfs:rw,seclabel,").replace("btrfs:rw,", "btrfs:rw,seclabel,")
+                cfg = cfg.replace("tmpfs:rw,", "tmpfs:rw,seclabel,").replace("btrfs:rw,", "btrfs:rw,seclabel,") \
+                         .replace("mnt_tmp=tmpfs:rw ", "mnt_tmp=tmpfs:rw,seclabel ")
+            if o["drift_key"] and tag == "B2":
+                cfg = cfg.replace(o["drift_key"] + "=0", o["drift_key"] + "=1")
             L.append(cfg)
             L.append("disk_read_kib_at_frame=811000 disk_write_kib_at_frame=9000 survival_episodes=0 reclaim_passes=0")
             L.append("disk_write_kib=41000 journal_resident_kib=52000")
@@ -148,8 +151,12 @@ grep -q "same boot_id as a warm-up" "$T/err" && fail "records without a boot_id 
 bad "record_version=7" v=7
 # 12-09 pilot: SELinux's seclabel on A and a /run size= that moved 4 KiB
 # between boots are not configuration differences
-ok v=2 a_label=1
+ok v=2 a_label=1 a_sel=permissive a_cmd=enforcing=0
 grep -q 'configuration: identical on both sides' "$T/out" || fail "seclabel or a few KiB of tmpfs size reported as a configuration difference"
+ok v=2 a_label=1
+grep -q 'mnt_tmp: A=tmpfs:rw,seclabel B=tmpfs:rw' "$T/out" || fail "seclabel on one side only, same SELinux state, not reported"
 ok v=2 runk=1048576k
 grep -q 'mnt_run: A=' "$T/out" || fail "a real /run size difference was hidden"
+bad "mnt_run differs between boots" v=2 runk_b2=900k
+bad "mnt_stacked differs between boots: \['0', '1'\]\|mnt_stacked differs between boots: \['1', '0'\]" v=2 drift_key=mnt_stacked
 echo "PASS: bench_summary"
