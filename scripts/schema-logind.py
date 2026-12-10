@@ -381,9 +381,11 @@ SESSION_UNREGISTER = os.environ.get(
 UDEV_DATA_DIR = os.environ.get('SCHEMA_LOGIND_UDEV_DATA', '/run/udev/data')
 DEV_DIR = os.environ.get('SCHEMA_LOGIND_DEV_DIR', '/dev')
 _UDEV_DB_RE = re.compile(r'([cb])(\d+):(\d+)')
-# A node setfacl failed on is retried, but no sooner than this: derive runs at
-# 4 Hz and a persistent failure must not become a setfacl spawn loop.
+# A node setfacl failed on is retried, but no sooner than this: derive runs on
+# every sync (up to 50/s under events, 4 Hz in legacy) and a persistent failure
+# must not become a setfacl spawn loop.
 UACCESS_RETRY_S = 5.0
+UACCESS_ENUM_GAP_S = 0.25  # udev-DB enumeration at most this often (the old tick)
 
 # --- per-user supervisor (schema-user) --------------------------------------
 # Overridable for the same reason as the dirs above: a test aims these at a
@@ -822,7 +824,7 @@ class SessionRecord:
     Those fallbacks are LAZY and cached. get_session_leader() and
     get_desktop_name() each walk all of /proc, and this object is rebuilt on
     every scan — resolving them eagerly would put two full /proc scans per
-    session on a 4 Hz timer, which is the shape of both prior CPU-spin
+    session on every sync (4 Hz in legacy mode), which is the shape of both prior CPU-spin
     incidents. Nothing here touches /proc until D-Bus actually asks for a
     property that needs it.
     """
@@ -1008,7 +1010,7 @@ def scan_session_files():
             # allocates by creating an EMPTY file (the shell's O_EXCL) and
             # only then renames the real content over it, so this is the
             # normal half-built moment of a login in progress — not a
-            # session, and not something to put on the bus for 250 ms.
+            # session, and not something to put on the bus even briefly.
             continue
         records[name] = SessionRecord(name, data)
 
@@ -1300,6 +1302,9 @@ class Login1Session(dbus.service.Object):
                 continue
             body.append(line)
         body += ['%s=%s' % (k, v) for k, v in want.items() if v is not None]
+        # logind watches this directory: a no-op rewrite would wake our own sync
+        if '\n'.join(body) + '\n' == text:
+            return
         tmp = path + '.tmp'
         try:
             with open(tmp, 'w') as f:
@@ -1751,10 +1756,10 @@ class SessionRegistry:
     The login path owns the directory; this owns the bus objects and the
     derived seat/user files. Neither side hardcodes an id.
 
-    Watch mechanism is the existing 250 ms VT poll, deliberately: an added
-    Gio.FileMonitor or raw inotify fd would be a new long-lived descriptor in
-    a GLib loop, and that is the exact shape of both prior CPU-spin incidents
-    (the pidfd leak and the half-open peer wedge). A readdir of a directory
+    Watch mechanism is EventDriver (#644): one inotify fd for the whole
+    directory, never an fd per session. Per-session descriptors in a GLib loop
+    are the exact shape of both prior CPU-spin incidents (the pidfd leak and
+    the half-open peer wedge); a fixed handful behind a spin guard is not. A readdir of a directory
     holding single-digit entries at 4 Hz costs nothing, and SessionRecord
     keeps every /proc-walking fallback lazy so a scan stays pure file I/O.
     """
@@ -1774,22 +1779,42 @@ class SessionRegistry:
         self._seat_udev_mtime = {}   # seat_id -> udev-DB mtime at last enumeration
         self._seat_uaccess_retry = {}  # seat_id -> (uid, monotonic) earliest retry after a failure
         self._seat_uaccess_stale = {}  # seat_id -> uids that may still hold ACLs after a failed step
+        self._seat_enum_at = {}      # seat_id -> monotonic of the last udev-DB enumeration
+        self._seat_enum_due = {}     # seat_id -> monotonic a deferred enumeration is owed at
         self.supervisors = None      # UserSupervisors, attached by main()
+        self._supervisor_deadline = None   # monotonic, from the last reconcile
 
     # -- lookup --------------------------------------------------------------
 
     def get(self, sid):
         return self.sessions.get(str(sid))
 
+    def fingerprint(self):
+        return (tuple(sorted(self._sigs.items())), self._last_vt,
+                tuple(sorted(self._derived.items())))
+
+    def next_deadline(self):
+        due = [t for _, t in self._seat_uaccess_retry.values()]
+        due += self._seat_enum_due.values()
+        if self._supervisor_deadline is not None:
+            due.append(self._supervisor_deadline)
+        return min(due) if due else None
+
     # A lookup that misses re-reads the directory before answering when it
     # holds an entry the registry doesn't: a compositor asks for its session a
-    # few ms after the login script's rename, inside the 250 ms poll, and the
-    # last poll's answer was NoSuchSession. Only then: polkit asks for pids in
+    # few ms after the login script's rename, before the event-triggered sync
+    # has run, and the last sync's answer was NoSuchSession. Only then: polkit asks for pids in
     # no session at all, and those cost one listdir. The seat and other reads
     # are covered by the login script asking once (GetSession) before it
     # starts the desktop -- see schema-plasma-autologin.sh.
     def _resolve(self, lookup, key):
         obj = lookup(key)
+        # Leader death has no event (no per-session fd, see above) and the
+        # safety-net sync is seconds away: never hand a dead session to an
+        # authorizer in that window.
+        if obj is not None and not obj.record.leader_alive():
+            self.sync()
+            obj = lookup(key)
         if obj is None:
             try:
                 names = os.listdir(SESSIONS_DIR)
@@ -1965,9 +1990,12 @@ class SessionRegistry:
         self._sync_users()
         self._write_derived()
         if self.supervisors:
-            # A bug here must never stop the session projection above.
+            # A bug here must never stop the session projection above, and a
+            # past deadline kept from before it would re-arm a 4 Hz timer forever.
+            self._supervisor_deadline = None
             try:
-                self.supervisors.reconcile(self.session_uids())
+                self._supervisor_deadline = self.supervisors.reconcile(
+                    self.session_uids())
             except Exception as e:
                 print(f"login1-stub: schema-user reconcile failed: {e}",
                       file=sys.stderr)
@@ -2057,10 +2085,23 @@ class SessionRegistry:
             udev_mtime = os.stat(UDEV_DATA_DIR).st_mtime_ns
         except OSError:
             udev_mtime = None
-        if (seat_id not in self._seat_uaccess_nodes
-                or udev_mtime != self._seat_udev_mtime.get(seat_id)):
+        # Every udev DB write wakes a sync (up to 50/s in a storm); a full
+        # enumeration is held to the old 4 Hz, and the deadline owes the last one.
+        now = time.monotonic()
+        if seat_id not in self._seat_uaccess_nodes:
+            stale_db = True
+        elif udev_mtime != self._seat_udev_mtime.get(seat_id):
+            due = self._seat_enum_at.get(seat_id, 0) + UACCESS_ENUM_GAP_S
+            stale_db = now >= due
+            if not stale_db:
+                self._seat_enum_due[seat_id] = due
+        else:
+            stale_db = False
+        if stale_db:
             self._seat_uaccess_nodes[seat_id] = uaccess_seat_nodes(seat_id)
             self._seat_udev_mtime[seat_id] = udev_mtime
+            self._seat_enum_at[seat_id] = now
+            self._seat_enum_due.pop(seat_id, None)
         nodes = self._seat_uaccess_nodes[seat_id]
 
         fp = _uaccess_fingerprint(nodes)
@@ -2069,6 +2110,9 @@ class SessionRegistry:
         stale = self._seat_uaccess_stale.get(seat_id, set())
         revoke = (stale | {old}) - {None, active_uid}
         if old == active_uid and prev == fp and not revoke:
+            # Nothing left to do (the failed node may be gone from the DB):
+            # a kept retry would hold a past deadline and a 4 Hz timer forever.
+            self._seat_uaccess_retry.pop(seat_id, None)
             return
         if old != active_uid or revoke:
             targets = list(fp)                    # login / switch / logout / stale: all
@@ -2082,7 +2126,7 @@ class SessionRegistry:
             failed = apply_uaccess_acl(targets, active_uid, sorted(revoke))
         except Exception as e:
             # e.g. setfacl not installed: gate it like a failure, or this
-            # re-execs and logs every 4 Hz cycle.
+            # re-execs and logs on every sync.
             print(f"login1-stub: uaccess re-scan failed on {seat_id}: {e}",
                   file=sys.stderr)
             self._seat_uaccess_retry[seat_id] = (active_uid,
@@ -2102,16 +2146,17 @@ class SessionRegistry:
             self._seat_uaccess_stale.pop(seat_id, None)
         if active_uid is None:
             for cache in (self._seat_active_uid, self._seat_uaccess_fp,
-                          self._seat_uaccess_nodes, self._seat_udev_mtime):
+                          self._seat_uaccess_nodes, self._seat_udev_mtime,
+                          self._seat_enum_at, self._seat_enum_due):
                 cache.pop(seat_id, None)
         else:
             self._seat_active_uid[seat_id] = active_uid
             self._seat_uaccess_fp[seat_id] = fp
 
     def _write_if_changed(self, path, content):
-        # Compared against what we last wrote rather than re-read: this runs at
-        # 4 Hz and the point is to touch the filesystem only when something
-        # actually moved.
+        # Compared against what we last wrote rather than re-read: this runs on
+        # every sync and the point is to touch the filesystem only when
+        # something actually moved.
         if self._derived.get(path) == content:
             return
         tmp = path + '.tmp'
@@ -2130,7 +2175,8 @@ class SessionRegistry:
     # -- VT ------------------------------------------------------------------
 
     def poll(self):
-        """The one 250 ms timer: reconcile the directory, then the active VT."""
+        """The one reconciler: the directory, then the active VT. EventDriver
+        calls it on change and every RECONCILE_S; legacy mode every 250 ms."""
         self.sync()
 
         # A session that holds VT_PROCESS mediation is authoritative and the
@@ -2165,7 +2211,416 @@ class SessionRegistry:
                 }, [])
 
 
+# -- event sources (#644) -----------------------------------------------------
+# A fixed handful of fds for the whole daemon, never one per session or
+# process: per-object fds in the GLib loop were the shape of both prior CPU-spin
+# incidents. These classes hold an fd and know how to read it; EventDriver owns
+# the GLib side and the only teardown path.
+
+class InotifyWatch:
+    IN_MODIFY = 0x2
+    IN_CLOSE_WRITE = 0x8
+    IN_MOVED_FROM = 0x40
+    IN_MOVED_TO = 0x80
+    IN_CREATE = 0x100
+    IN_DELETE = 0x200
+    IN_DELETE_SELF = 0x400
+    IN_MOVE_SELF = 0x800
+    IN_Q_OVERFLOW = 0x4000
+    IN_IGNORED = 0x8000
+    IN_ONLYDIR = 0x1000000
+    _EV = struct.Struct('iIII')
+
+    def __init__(self):
+        import ctypes
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        fd = self._libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+        self.fd = fd
+
+    def add(self, path, mask):
+        wd = self._libc.inotify_add_watch(self.fd, os.fsencode(path), mask)
+        return wd if wd >= 0 else None
+
+    def drain(self, max_bytes=4 * 65536):
+        out, total = [], 0
+        while total < max_bytes:
+            # the kernel only hands out whole events: the buffer must fit one
+            # with a NAME_MAX name
+            try:
+                buf = os.read(self.fd, max(min(65536, max_bytes - total), 16 + 256))
+            except BlockingIOError:
+                break
+            if not buf:
+                break
+            total += len(buf)
+            off = 0
+            while off + self._EV.size <= len(buf):
+                wd, mask, _cookie, ln = self._EV.unpack_from(buf, off)
+                off += self._EV.size
+                name = buf[off:off + ln].split(b'\0', 1)[0].decode(errors='replace')
+                off += ln
+                out.append((wd, mask, name))
+        return out
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+class VtNotify:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+
+    # The seek+read is also what re-arms sysfs_notify: an unread notification
+    # stays pending and the watch dispatches forever.
+    def ack(self):
+        os.lseek(self.fd, 0, os.SEEK_SET)
+        return os.read(self.fd, 64).decode(errors='replace').strip()
+
+    @staticmethod
+    def is_sysfs(path):
+        try:
+            real = os.path.realpath(path)
+            with open('/proc/self/mountinfo') as f:
+                mounts = []
+                for line in f:
+                    left, _, right = line.partition(' - ')
+                    mounts.append((left.split()[4], right.split()[0]))
+        except (OSError, IndexError):
+            return False
+        best, fstype = '', None
+        for mnt, fs in mounts:
+            if (real == mnt or real.startswith(mnt.rstrip('/') + '/')) and len(mnt) >= len(best):
+                best, fstype = mnt, fs
+        return fstype == 'sysfs'
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+# GLib cannot watch SIGCHLD (g_unix_signal_source_new asserts on it, glib
+# 2.88), so a self-pipe carries it. The handler never waits on anything:
+# waitpid(-1) would steal the status subprocess.run is waiting for.
+class ChildPipe:
+    def __init__(self):
+        self.fd, self._w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+
+    def _on_signal(self, signum, frame):
+        try:
+            os.write(self._w, b'x')
+        except (BlockingIOError, OSError):
+            pass
+
+    def install(self):
+        signal.signal(signal.SIGCHLD, self._on_signal)
+
+    def uninstall(self):
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+
+    def drain(self):
+        n = 0
+        while True:
+            try:
+                b = os.read(self.fd, 512)
+            except BlockingIOError:
+                break
+            if not b:
+                break
+            n += len(b)
+        return n
+
+    def close(self):
+        for attr in ('fd', '_w'):
+            fd = getattr(self, attr)
+            if fd is not None:
+                os.close(fd)
+                setattr(self, attr, None)
+
+
+RECONCILE_S = float(os.environ.get('SCHEMA_LOGIND_RECONCILE_S', '10'))
+SPIN_LIMIT = int(os.environ.get('SCHEMA_LOGIND_SPIN_LIMIT', '50'))
+AGG_LIMIT = 20          # syncs in one second ...
+AGG_SECS = 5            # ... for this many seconds running = not converging
+MIN_DEADLINE_MS = 250   # never faster than the old tick, whatever the deadline says
+SYNC_GAP_MS = 20        # event-triggered syncs at most 50/s: bounded work under a storm or a loop
+REPORT_S = 3600
+_DIR_MASK = (InotifyWatch.IN_CREATE | InotifyWatch.IN_DELETE | InotifyWatch.IN_MOVED_TO
+             | InotifyWatch.IN_MOVED_FROM | InotifyWatch.IN_CLOSE_WRITE
+             | InotifyWatch.IN_DELETE_SELF | InotifyWatch.IN_MOVE_SELF
+             | InotifyWatch.IN_ONLYDIR)
+_GONE = InotifyWatch.IN_DELETE_SELF | InotifyWatch.IN_MOVE_SELF | InotifyWatch.IN_IGNORED
+
+
+# Wakes registry.poll() on change instead of every 250 ms (#644). Events only
+# say "look again"; poll() stays the one reconciler and the 10 s safety net
+# stays the authority (leader death has no event by design). Any source that
+# misbehaves drops the whole daemon back to the old 250 ms tick via
+# enter_legacy(), the only teardown path, until the next re-exec.
+class EventDriver:
+
+    def __init__(self, registry, vt_path=None, dirs=None, linger=None):
+        self.registry = registry
+        self.vt_path = vt_path or ACTIVE_VT_PATH
+        self.dirs = tuple(dirs or (SESSIONS_DIR, UDEV_DATA_DIR))
+        self.linger = linger or LINGER_DIR
+        self.mode = None
+        self.counters = {'syncs': 0, 'noop_syncs': 0, 'poll_ms': 0.0}
+        self._sources = {}
+        self._idle = self._deadline = self._reconcile = self._legacy = None
+        self._ino = self._vt = self._child = None
+        self._wd = {}           # wd -> (role, path); role essential|linger|parent
+        self._spin = {}         # source -> (window start, count)
+        self._agg = [0.0, 0, 0]  # window start, syncs in it, hot windows in a row
+        self._reported = time.monotonic()
+        self._last_sync = 0.0
+
+    def start(self):
+        if not VtNotify.is_sysfs(self.vt_path):
+            self.enter_legacy('no sysfs VT at %s' % self.vt_path)
+            return self.mode
+        try:
+            self._ino = InotifyWatch()
+            # A dir that does not exist yet (udev not up) is picked up when its
+            # parent reports it, else by the reconcile; once watched, losing it
+            # is handled at once.
+            self._watch_missing()
+            parent = os.path.dirname(self.linger)
+            wd = self._ino.add(parent, InotifyWatch.IN_CREATE | InotifyWatch.IN_MOVED_TO
+                               | InotifyWatch.IN_ONLYDIR)
+            if wd is not None:
+                self._wd[wd] = ('parent', parent)
+            self._watch_linger()
+            self._vt = VtNotify(self.vt_path)
+            self._vt.ack()
+            self._child = ChildPipe()
+            self._child.install()
+        except OSError as e:
+            self.enter_legacy('event setup failed: %s' % e)
+            return self.mode
+        self.mode = 'event'
+        self._sources['inotify'] = GLib.io_add_watch(
+            self._ino.fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_inotify)
+        # IO_IN never: a sysfs attribute is always readable
+        self._sources['vt'] = GLib.io_add_watch(
+            self._vt.fd, GLib.PRIORITY_DEFAULT, GLib.IO_PRI | GLib.IO_ERR, self._on_vt)
+        self._sources['child'] = GLib.io_add_watch(
+            self._child.fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_child)
+        self._reconcile = GLib.timeout_add(int(RECONCILE_S * 1000), self._on_reconcile)
+        self.request_sync()
+        return self.mode
+
+    def _watch(self, path, role):
+        wd = self._ino.add(path, _DIR_MASK)
+        if wd is None:
+            raise OSError(errno.ENOENT, 'cannot watch %s' % path)
+        self._wd[wd] = (role, path)
+
+    def _watch_missing(self):
+        have = {p for r, p in self._wd.values() if r == 'essential'}
+        parents = {p for r, p in self._wd.values() if r == 'parent'}
+        for d in self.dirs:
+            if d in have:
+                continue
+            if os.path.isdir(d):
+                self._watch(d, 'essential')
+                continue
+            # udev not up yet: its data dir appears in moments, and uaccess
+            # must follow at once, not at the 10 s reconcile.
+            parent = os.path.dirname(d)
+            if parent not in parents:
+                wd = self._ino.add(parent, InotifyWatch.IN_CREATE | InotifyWatch.IN_MOVED_TO
+                                   | InotifyWatch.IN_ONLYDIR)
+                if wd is not None:
+                    self._wd[wd] = ('parent', parent)
+                    parents.add(parent)
+
+    def _watch_linger(self):
+        if self._ino is None or any(r == 'linger' for r, _ in self._wd.values()):
+            return
+        wd = self._ino.add(self.linger, _DIR_MASK)
+        if wd is not None:
+            self._wd[wd] = ('linger', self.linger)
+
+    # -- wake sources ---------------------------------------------------------
+
+    def _spinning(self, name):
+        now = time.monotonic()
+        start, n = self._spin.get(name, (now, 0))
+        if now - start >= 1.0:
+            start, n = now, 0
+        self._spin[name] = (start, n + 1)
+        if n + 1 > SPIN_LIMIT:
+            self.enter_legacy('%s spinning' % name)
+            return True
+        return False
+
+    def _count(self, name):
+        self.counters['src:' + name] = self.counters.get('src:' + name, 0) + 1
+
+    def _on_inotify(self, fd, cond):
+        if self.mode != 'event':
+            return False
+        self._count('inotify')
+        events = self._ino.drain()
+        if not events:
+            return not self._spinning('inotify')
+        for wd, mask, name in events:
+            role, path = self._wd.get(wd, (None, None))
+            if role == 'parent':
+                if os.path.join(path, name) == self.linger:
+                    self._watch_linger()
+                elif os.path.join(path, name) in self.dirs:
+                    try:
+                        self._watch_missing()
+                    except OSError as e:
+                        self.enter_legacy('cannot watch: %s' % e)
+                        return False
+            elif role and mask & _GONE:
+                del self._wd[wd]
+                if role == 'essential':
+                    try:
+                        self._watch(path, 'essential')
+                    except OSError as e:
+                        self.enter_legacy('lost watch on %s: %s' % (path, e))
+                        return False
+        self.request_sync()
+        return True
+
+    def _on_vt(self, fd, cond):
+        if self.mode != 'event':
+            return False
+        self._count('vt')
+        # ack before anything can return early: an unread sysfs notification
+        # stays pending and re-dispatches forever. POLLERR comes with every
+        # sysfs_notify, so IO_ERR alone is not a failure; a failed read is.
+        try:
+            self._vt.ack()
+        except OSError as e:
+            self.enter_legacy('vt read failed: %s' % e)
+            return False
+        if self._spinning('vt'):
+            return False
+        self.request_sync()
+        return True
+
+    def _on_child(self, fd, cond):
+        if self.mode != 'event':
+            return False
+        self._count('child')
+        if not self._child.drain():
+            return not self._spinning('child')
+        self.request_sync()
+        return True
+
+    def _on_reconcile(self):
+        self._count('reconcile')
+        try:
+            self._watch_missing()
+        except OSError as e:
+            self.enter_legacy('cannot watch: %s' % e)
+            return False
+        self._watch_linger()
+        # The safety net is the only leader-death reaper: an exception escaping
+        # here would make GLib drop this timer for good.
+        try:
+            self.sync_now()
+        except Exception as e:
+            print('login1-stub: reconcile failed: %r' % e, file=sys.stderr)
+        if self.mode == 'event' and time.monotonic() - self._reported >= REPORT_S:
+            self._reported = time.monotonic()
+            print('login1-stub: event counters %s' % self._report())
+        return self.mode == 'event'
+
+    def _on_deadline(self):
+        self._deadline = None
+        self._count('deadline')
+        self.sync_now()
+        return False
+
+    # -- the one reconciler ---------------------------------------------------
+
+    def request_sync(self):
+        if self.mode != 'event' or self._idle is not None:
+            return
+        wait = SYNC_GAP_MS - (time.monotonic() - self._last_sync) * 1000
+        self._idle = (GLib.idle_add(self._run_idle) if wait <= 0
+                      else GLib.timeout_add(int(wait) + 1, self._run_idle))
+
+    def _run_idle(self):
+        self._idle = None
+        self.sync_now()
+        return False
+
+    def sync_now(self):
+        before = self.registry.fingerprint()
+        t = time.monotonic()
+        self.registry.poll()
+        now = self._last_sync = time.monotonic()
+        self.counters['syncs'] += 1
+        self.counters['poll_ms'] += (now - t) * 1000
+        changed = self.registry.fingerprint() != before
+        if not changed:
+            self.counters['noop_syncs'] += 1
+        if self.mode != 'event':
+            return
+        if now - self._agg[0] >= 1.0:
+            self._agg[2] = self._agg[2] + 1 if self._agg[1] > AGG_LIMIT else 0
+            self._agg[0], self._agg[1] = now, 0
+        # Only syncs that changed state count: a feedback loop keeps changing
+        # it, a udev storm (coldplug, udevadm trigger) does not and is already
+        # rate-capped.
+        if changed:
+            self._agg[1] += 1
+        if self._agg[2] >= AGG_SECS:
+            self.enter_legacy('sync not converging')
+            return
+        self._arm_deadline()
+
+    def _arm_deadline(self):
+        if self._deadline is not None:
+            GLib.source_remove(self._deadline)
+            self._deadline = None
+        due = self.registry.next_deadline()
+        if due is None:
+            return
+        ms = max(MIN_DEADLINE_MS, int((due - time.monotonic()) * 1000) + 1)
+        self._deadline = GLib.timeout_add(ms, self._on_deadline)
+
+    # -- fallback -------------------------------------------------------------
+
+    def _report(self):
+        return ' '.join('%s=%s' % (k, round(v, 1) if isinstance(v, float) else v)
+                        for k, v in sorted(self.counters.items()))
+
+    def enter_legacy(self, reason):
+        if self.mode == 'legacy':
+            return
+        self.mode = 'legacy'
+        for sid in list(self._sources.values()) + [self._idle, self._deadline, self._reconcile]:
+            if sid is not None:
+                GLib.source_remove(sid)
+        self._sources.clear()
+        self._idle = self._deadline = self._reconcile = None
+        if self._child is not None:
+            self._child.uninstall()
+        for w in (self._ino, self._vt, self._child):
+            if w is not None:
+                w.close()
+        self._ino = self._vt = self._child = None
+        self._wd.clear()
+        self._legacy = GLib.timeout_add(VT_POLL_MS, self.registry.poll)
+        print('login1-stub: event sources off (%s) — %d ms tick; %s'
+              % (reason, VT_POLL_MS, self._report()), file=sys.stderr)
+
+
 USER_GRACE_S = 30
+USER_RECHECK_S = 0.25   # a short-lived state no event reports: the old tick
 USER_STOP_TIMEOUT_S = 20
 USER_BACKOFF_S = (1, 2, 4, 8, 16, 32, 60)
 USER_CRASH_LIMIT = 5
@@ -2173,9 +2628,10 @@ USER_CRASH_WINDOW_S = 300
 
 
 # One schema-user per user with a session or a linger file. Driven from
-# SessionRegistry.sync() on the existing 250 ms tick, for the same reason the
-# registry is: no child watch, no pidfd, nothing new held open in the GLib
-# loop. Liveness is a waitpid(WNOHANG) per tick for our own children; an
+# SessionRegistry.sync(), for the same reason the registry is: no child watch,
+# no pidfd, nothing per-child held open in the GLib loop. SIGCHLD (via
+# EventDriver's self-pipe) and the deadline reconcile() returns only say when
+# to look. Liveness is a waitpid(WNOHANG) per sync for our own children; an
 # instance adopted from an earlier logind is checked by its /proc start ticks
 # instead, which also guards every signal against a recycled pid.
 class UserSupervisors:
@@ -2264,6 +2720,9 @@ class UserSupervisors:
         if user_cgroup_populated(uid):
             self.killed |= user_cgroup_pids(uid)
             kill_user_cgroup(uid)
+            # Emptying a cgroup raises no event we watch, and the pids need not
+            # be our children (no SIGCHLD): ask the deadline to look again.
+            st['next_start'] = now + USER_RECHECK_S
             return
         ensure_runtime_dir(uid)
         # A dead instance's tree has controllers enabled for its children, and
@@ -2346,6 +2805,24 @@ class UserSupervisors:
                 elif now - st['absent_since'] >= USER_GRACE_S:
                     self._signal(st, signal.SIGTERM)
                     st['stopping'], st['term_at'] = True, now
+        return self._next_deadline(now)
+
+    # What the event loop arms its one timer for; None means nothing is
+    # waiting on the clock and only an event or the safety net wakes us.
+    def _next_deadline(self, now):
+        due = []
+        for st in self.state.values():
+            if st['stopping']:
+                if not st['killed']:
+                    due.append(st['term_at'] + USER_STOP_TIMEOUT_S)
+                elif st['pid'] is not None:
+                    # SIGKILLed: gone in moments, but an adopted pid sends no SIGCHLD.
+                    due.append(now + USER_RECHECK_S)
+            elif st['absent_since'] is not None:
+                due.append(st['absent_since'] + USER_GRACE_S)
+            if st['pid'] is None and not st['gave_up'] and st['next_start'] > now:
+                due.append(st['next_start'])
+        return min(due) if due else None
 
 
 class Login1User(dbus.service.Object):
@@ -2815,7 +3292,7 @@ class Login1Manager(dbus.service.Object):
         # "session over". We deliberately do not watch it — one long-lived fd
         # per session inside the GLib loop is the shape of both prior CPU-spin
         # incidents here. Sessions are reaped by the LEADER-alive check on the
-        # existing 250 ms sync instead, so this only has to be a valid fd the
+        # 10 s safety-net sync instead (and at every lookup), so this only has to be a valid fd the
         # caller can hold and close. Our copy is closed because UnixFd dups for
         # the wire; not closing it is exactly the leak just fixed in Inhibit().
         fd = os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC)
@@ -3530,6 +4007,31 @@ class VarlinkServer:
             return {'error': 'io.systemd.Error.NoSuchMethod', 'parameters': {'method': method}}
 
 
+# Event fds are not closed first: CLOEXEC drops them on success, and a failed
+# exec has to return to a daemon whose watches still work.
+def _exec_self():
+    interp = sys.executable or os.path.realpath('/proc/self/exe')
+    try:
+        os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
+    except OSError as e:
+        print(f"login1-stub: re-exec FAILED ({e}) — continuing on old code",
+              file=sys.stderr)
+
+
+# Always True: a callback that raises or returns False loses the SIGHUP source,
+# and the next HUP would then kill logind instead of re-exec'ing it.
+def _reexec_via(registry):
+    holder = next((o for o in registry.sessions.values()
+                   if o.vt_fd is not None), None) or registry.primary()
+    if holder is None:
+        print("login1-stub: no session to re-exec through — exec'ing bare",
+              file=sys.stderr)
+        _exec_self()
+        return True
+    holder.reexec()
+    return True
+
+
 def main():
     # PID 1 redirects our stdout to a logfile, which makes it block-buffered:
     # diagnostics sit in an 8K buffer and are invisible until the process exits.
@@ -3605,9 +4107,11 @@ def main():
     # kept referenced for the life of the loop: they hold the connections
     extra = own_extra_names(lambda: dbus.SystemBus(private=True), uid)
 
-    GLib.timeout_add(VT_POLL_MS, registry.poll)
-    print(f"login1-stub: watching {ACTIVE_VT_PATH} and {SESSIONS_DIR} every "
-          f"{VT_POLL_MS}ms (active VT {read_active_vt()}, "
+    driver = EventDriver(registry)
+    how = (f"on change (inotify+vt+child, reconcile {RECONCILE_S:g} s)"
+           if driver.start() == 'event' else f"every {VT_POLL_MS}ms (legacy)")
+    print(f"login1-stub: watching {ACTIVE_VT_PATH} and {SESSIONS_DIR} {how} "
+          f"(active VT {read_active_vt()}, "
           f"{len(registry.sessions)} session(s): "
           f"{' '.join(sorted(registry.sessions)) or 'none'})")
 
@@ -3629,15 +4133,7 @@ def main():
         # those are what the handoff exists to preserve. Re-exec through that
         # session so its release-in-flight check is the one that runs; with no
         # mediation anywhere, any session will do and there is nothing to lose.
-        holder = next((o for o in registry.sessions.values()
-                       if o.vt_fd is not None), None) or registry.primary()
-        if holder is None:
-            print("login1-stub: no session to re-exec through — exec'ing bare",
-                  file=sys.stderr)
-            interp = sys.executable or os.path.realpath('/proc/self/exe')
-            os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
-        holder.reexec()
-        return True
+        return _reexec_via(registry)
 
     unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, hup_handler)
 

@@ -16,6 +16,7 @@ import os
 import sys
 import tempfile
 import subprocess
+import time
 import importlib.util
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -130,6 +131,7 @@ def _bare_registry():
     reg._seat_active_uid = {}; reg._seat_uaccess_fp = {}
     reg._seat_uaccess_nodes = {}; reg._seat_udev_mtime = {}
     reg._seat_uaccess_retry = {}; reg._seat_uaccess_stale = {}
+    reg._seat_enum_at = {}; reg._seat_enum_due = {}
     return reg
 
 
@@ -196,7 +198,12 @@ def test_registry_refires_on_node_readd():
         calls.clear()
         b = node('readd/card1')
         record('c226:1', 'N:readd/card1\nE:ID_SEAT=seat0\nQ:uaccess\n')
-        reg._write_derived()
+        real_clock = L.time.monotonic
+        L.time.monotonic = lambda: real_clock() + 1   # past the 4 Hz enumeration gap
+        try:
+            reg._write_derived()
+        finally:
+            L.time.monotonic = real_clock
         check('readd: re-applies when a new node appears at the same uid',
               any(b in c[0] for c in calls), str(calls))
 
@@ -236,13 +243,55 @@ def test_registry_enumerates_only_on_udev_change():
         check('lazy: enumerates once across 20 quiet cycles',
               n_enum[0] == 1, 'enum count=%d' % n_enum[0])
 
-        # a udev DB change re-enumerates
-        record('c226:9', 'N:lazy/card9\nE:ID_SEAT=seat0\nQ:uaccess\n')
-        reg._write_derived()
+        # a udev DB change re-enumerates (once the 4 Hz gap has passed)
+        real_clock = L.time.monotonic
+        L.time.monotonic = lambda: real_clock() + 1
+        try:
+            record('c226:9', 'N:lazy/card9\nE:ID_SEAT=seat0\nQ:uaccess\n')
+            reg._write_derived()
+        finally:
+            L.time.monotonic = real_clock
         check('lazy: re-enumerates when the udev DB moves',
               n_enum[0] == 2, 'enum count=%d' % n_enum[0])
     finally:
         L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+
+
+def test_registry_enumeration_rate_capped():
+    # Review #659: a udev storm wakes a sync per DB write (up to 50/s); the
+    # full enumeration must stay at the old 4 Hz, with the last one owed.
+    n_enum = [0]
+    real_nodes, real_apply, real_clock = L.uaccess_seat_nodes, L.apply_uaccess_acl, L.time.monotonic
+    def counting_nodes(seat='seat0'):
+        n_enum[0] += 1
+        return [node('cap/card0')]
+    clock = [1000.0]
+    L.uaccess_seat_nodes = counting_nodes
+    L.apply_uaccess_acl = lambda *a: []
+    L.time.monotonic = lambda: clock[0]
+    try:
+        reg = _bare_registry()
+        reg._supervisor_deadline = None
+        _set_active(reg, 1000)
+        reg._write_derived()
+        for i in range(25):                    # half a second of storm at 50/s
+            clock[0] += 0.02
+            time.sleep(0.005)              # past the fs timestamp granularity
+            record('c226:%d' % (100 + i), 'N:cap/x%d\nE:ID_SEAT=seat0\nQ:uaccess\n' % i)
+            reg._write_derived()
+        check('cap: storm enumerations held to 4 Hz', n_enum[0] <= 3,
+              'enum count=%d' % n_enum[0])
+        due = reg.next_deadline()
+        check('cap: a deferred enumeration arms a deadline', due is not None and due > clock[0],
+              repr(due))
+        clock[0] = due
+        before = n_enum[0]
+        reg._write_derived()
+        check('cap: the owed enumeration runs at its deadline', n_enum[0] == before + 1
+              and reg.next_deadline() is None, 'enum=%d due=%r' % (n_enum[0], reg.next_deadline()))
+    finally:
+        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.time.monotonic = real_clock
 
 
 def test_apply_reports_failures():
@@ -454,6 +503,7 @@ def main():
     for fn in (test_enumerate, test_apply, test_registry_fires_on_change,
                test_registry_refires_on_node_readd,
                test_registry_enumerates_only_on_udev_change,
+    test_registry_enumeration_rate_capped,
                test_apply_reports_failures, test_registry_revokes_when_no_active,
                test_registry_revokes_vanished_seat, test_registry_retries_failed_nodes,
                test_registry_partial_switch_failure_revokes_both,
