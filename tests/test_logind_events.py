@@ -257,6 +257,304 @@ def test_childpipe_no_steal():
         cp.uninstall(); cp.close()
 
 
+# -- Task 3: EventDriver ------------------------------------------------------
+
+from gi.repository import GLib
+
+SYSVT = '/sys/class/tty/tty0/active'
+HAVE_SYSVT = os.access(SYSVT, os.R_OK)
+
+
+def spin(secs):
+    ctx = GLib.MainContext.default()
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if not ctx.iteration(False):
+            time.sleep(0.002)
+
+
+class FakeReg:
+    def __init__(self):
+        self.polls = 0
+        self.deadline = None
+        self.on_poll = None
+
+    def poll(self):
+        self.polls += 1
+        if self.on_poll:
+            self.on_poll()
+        return True
+
+    def fingerprint(self):
+        return self.polls
+
+    def next_deadline(self):
+        return self.deadline() if callable(self.deadline) else self.deadline
+
+
+def driver(reg=None, vt=None):
+    reg = reg or FakeReg()
+    d = L.EventDriver(reg, vt_path=vt or SYSVT,
+                      dirs=(os.path.join(RUNDIR, 'sessions'), UDEV), linger=LINGER)
+    return reg, d
+
+
+def stop(d):
+    d.enter_legacy('test end')
+    if d._legacy is not None:
+        GLib.source_remove(d._legacy)
+        d._legacy = None
+    spin(0.05)
+
+
+def needs_vt(name):
+    if not HAVE_SYSVT:
+        check(name + ' (skipped: no readable %s)' % SYSVT, True)
+        return False
+    return True
+
+
+def test_session_file_wakes_sync():
+    if not needs_vt('driver: session file wakes a sync'):
+        return
+    clear_sessions()
+    reg, d = driver()
+    try:
+        check('driver: starts event-driven', d.start() == 'event', str(d.mode))
+        spin(0.2)
+        reg.polls = 0
+        write_session(9, os.getpid())
+        spin(0.3)
+        check('driver: session file wakes a sync', 1 <= reg.polls <= 2, str(reg.polls))
+    finally:
+        stop(d); clear_sessions()
+
+
+def test_burst_coalesces():
+    if not needs_vt('driver: burst coalesces'):
+        return
+    reg, d = driver()
+    d.start(); spin(0.2); reg.polls = 0
+    try:
+        for i in range(1000):
+            open(os.path.join(UDEV, 'b%d' % i), 'w').close()
+        spin(0.5)
+        check('driver: 1000 events coalesce to a few syncs', 1 <= reg.polls <= 5, str(reg.polls))
+    finally:
+        stop(d)
+        for n in os.listdir(UDEV):
+            os.unlink(os.path.join(UDEV, n))
+
+
+def test_self_write_converges():
+    if not needs_vt('driver: real registry converges'):
+        return
+    clear_sessions()
+    write_session(10, os.getpid(), ACTIVE=0, STATE='online')
+    reg = L.SessionRegistry(private_bus())
+    n = [0]
+    real = reg.poll
+    def counted():
+        n[0] += 1
+        return real()
+    reg.poll = counted
+    _, d = driver(reg)
+    try:
+        d.start()
+        spin(1.0)
+        settled = n[0]
+        spin(1.0)
+        check('driver: real registry settles after its own writes',
+              settled <= 4 and n[0] == settled and d.mode == 'event',
+              'settled=%d later=%d mode=%s' % (settled, n[0], d.mode))
+    finally:
+        stop(d)
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
+def test_feedback_loop_trips_aggregate():
+    if not needs_vt('driver: feedback loop falls back'):
+        return
+    reg, d = driver()
+    i = [0]
+    def churn():
+        i[0] += 1
+        open(os.path.join(UDEV, 'loop%d' % i[0]), 'w').close()
+    reg.on_poll = churn
+    d.start()
+    try:
+        spin(L.AGG_SECS + 1.5)
+        check('driver: a sync that never converges falls back', d.mode == 'legacy',
+              'mode=%s syncs=%d' % (d.mode, reg.polls))
+        check('driver: a non-converging loop is rate-capped while it lasts',
+              reg.polls <= 1000 / L.SYNC_GAP_MS * (L.AGG_SECS + 1.5) + 10, str(reg.polls))
+    finally:
+        reg.on_poll = None
+        stop(d)
+        for n in os.listdir(UDEV):
+            os.unlink(os.path.join(UDEV, n))
+
+
+def test_spin_guard():
+    if not needs_vt('driver: empty readiness falls back'):
+        return
+    reg, d = driver()
+    d.start(); spin(0.1)
+    r, w = os.pipe()
+    os.write(w, b'x')       # readable forever, never drained
+    class Empty:
+        fd = r
+        def drain(self, max_bytes=0):
+            return []
+        def close(self):
+            pass
+    real = d._ino
+    d._ino = Empty()
+    GLib.source_remove(d._sources['inotify'])
+    d._sources['inotify'] = GLib.io_add_watch(r, GLib.PRIORITY_DEFAULT, GLib.IO_IN, d._on_inotify)
+    try:
+        spin(1.2)
+        check('driver: empty readiness falls back', d.mode == 'legacy', str(d.mode))
+    finally:
+        real.close(); stop(d); os.close(r); os.close(w)
+
+
+def test_enter_legacy_idempotent():
+    if not needs_vt('driver: enter_legacy idempotent'):
+        return
+    import io
+    reg, d = driver()
+    d.start(); spin(0.05)
+    fds = [d._ino.fd, d._vt.fd, d._child.fd]
+    old, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        d.enter_legacy('one'); first = d._legacy
+        d.enter_legacy('two')
+        log = sys.stderr.getvalue()
+    finally:
+        sys.stderr = old
+    closed = []
+    for fd in fds:
+        try:
+            os.fstat(fd); closed.append(False)
+        except OSError:
+            closed.append(True)
+    check('driver: legacy timer armed once', first is not None and d._legacy == first)
+    check('driver: fallback logged once', log.count('event sources off') == 1, log)
+    check('driver: event fds closed', all(closed), str(closed))
+    check('driver: no event sources left', not d._sources and d._idle is None
+          and d._deadline is None and d._reconcile is None)
+    stop(d)
+
+
+def test_deadline_never_zero():
+    if not needs_vt('driver: past deadline is clamped'):
+        return
+    reg, d = driver()
+    reg.deadline = lambda: time.monotonic() - 1
+    d.start()
+    try:
+        spin(2.0)
+        check('driver: a past deadline re-arms at >=250 ms', reg.polls <= 2 / 0.25 + 2,
+              str(reg.polls))
+    finally:
+        reg.deadline = None; stop(d)
+
+
+def test_essential_dir_replaced():
+    if not needs_vt('driver: replaced dir re-watched'):
+        return
+    clear_sessions()
+    reg, d = driver()
+    d.start(); spin(0.1)
+    sdir = os.path.join(RUNDIR, 'sessions')
+    try:
+        os.rmdir(sdir); os.mkdir(sdir)
+        spin(0.2); reg.polls = 0
+        write_session(11, os.getpid())
+        spin(0.3)
+        check('driver: replaced sessions dir is re-watched',
+              d.mode == 'event' and reg.polls >= 1, 'mode=%s polls=%d' % (d.mode, reg.polls))
+    finally:
+        stop(d); clear_sessions()
+
+
+def test_no_sysfs_vt_starts_legacy():
+    reg, d = driver(vt=VTFILE)
+    check('driver: no sysfs VT starts legacy', d.start() == 'legacy')
+    stop(d)
+
+
+def test_storm_does_not_starve():
+    if not needs_vt('driver: storm does not starve'):
+        return
+    import threading
+    reg, d = driver()
+    d.start(); spin(0.1)
+    ticks = [0]
+    def tick():
+        ticks[0] += 1
+        return True
+    marker = GLib.timeout_add(10, tick)
+    halt = threading.Event()
+    def storm():
+        i = 0
+        while not halt.is_set():
+            open(os.path.join(UDEV, 's%d' % (i % 500)), 'w').close()
+            i += 1
+    t = threading.Thread(target=storm); t.start()
+    try:
+        spin(1.0)
+    finally:
+        halt.set(); t.join()
+        GLib.source_remove(marker)
+    check('driver: an inotify storm does not starve the loop', ticks[0] >= 20, str(ticks[0]))
+    check('driver: a busy (non-empty) storm is not a spin', d.mode == 'event', str(d.mode))
+    check('driver: storm syncs are rate-capped', reg.polls <= 1000 / L.SYNC_GAP_MS + 5, str(reg.polls))
+    stop(d)
+    for n in os.listdir(UDEV):
+        os.unlink(os.path.join(UDEV, n))
+
+
+def test_vt_ack_under_mediation():
+    if not needs_vt('driver: vt ack under mediation'):
+        return
+    reg, d = driver()
+    d.start(); spin(0.05)
+    class Spy:
+        acks = 0
+        fd = None
+        def ack(self):
+            Spy.acks += 1
+            return 'tty2'
+        def close(self):
+            pass
+    real, d._vt = d._vt, Spy()
+    try:
+        keep = d._on_vt(None, GLib.IO_PRI | GLib.IO_ERR)
+        check('driver: vt notify acked first, source kept (IO_ERR is not fatal)',
+              Spy.acks == 1 and keep is True and d.mode == 'event')
+    finally:
+        d._vt = real; stop(d)
+
+
+def test_child_wakes_sync():
+    if not needs_vt('driver: child exit wakes a sync'):
+        return
+    reg, d = driver()
+    d.start(); spin(0.1); reg.polls = 0
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    try:
+        spin(0.3)
+        check('driver: child exit wakes a sync', reg.polls >= 1, str(reg.polls))
+    finally:
+        os.waitpid(pid, 0); stop(d)
+
+
 TESTS = [
     test_reconcile_grace_deadline,
     test_reconcile_backoff_deadline,
@@ -270,6 +568,18 @@ TESTS = [
     test_vt_is_sysfs,
     test_childpipe_wakes,
     test_childpipe_no_steal,
+    test_session_file_wakes_sync,
+    test_burst_coalesces,
+    test_self_write_converges,
+    test_feedback_loop_trips_aggregate,
+    test_spin_guard,
+    test_enter_legacy_idempotent,
+    test_deadline_never_zero,
+    test_essential_dir_replaced,
+    test_no_sysfs_vt_starts_legacy,
+    test_storm_does_not_starve,
+    test_vt_ack_under_mediation,
+    test_child_wakes_sync,
 ]
 
 

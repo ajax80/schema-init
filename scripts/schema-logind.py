@@ -1785,6 +1785,10 @@ class SessionRegistry:
     def get(self, sid):
         return self.sessions.get(str(sid))
 
+    def fingerprint(self):
+        return (tuple(sorted(self._sigs.items())), self._last_vt,
+                tuple(sorted(self._derived.items())))
+
     def next_deadline(self):
         due = [t for _, t in self._seat_uaccess_retry.values()]
         if self._supervisor_deadline is not None:
@@ -2312,6 +2316,242 @@ class ChildPipe:
             if fd is not None:
                 os.close(fd)
                 setattr(self, attr, None)
+
+
+RECONCILE_S = float(os.environ.get('SCHEMA_LOGIND_RECONCILE_S', '10'))
+SPIN_LIMIT = int(os.environ.get('SCHEMA_LOGIND_SPIN_LIMIT', '50'))
+AGG_LIMIT = 20          # syncs in one second ...
+AGG_SECS = 5            # ... for this many seconds running = not converging
+MIN_DEADLINE_MS = 250   # never faster than the old tick, whatever the deadline says
+SYNC_GAP_MS = 20        # event-triggered syncs at most 50/s: bounded work under a storm or a loop
+REPORT_S = 3600
+_DIR_MASK = (InotifyWatch.IN_CREATE | InotifyWatch.IN_DELETE | InotifyWatch.IN_MOVED_TO
+             | InotifyWatch.IN_MOVED_FROM | InotifyWatch.IN_CLOSE_WRITE
+             | InotifyWatch.IN_DELETE_SELF | InotifyWatch.IN_MOVE_SELF
+             | InotifyWatch.IN_ONLYDIR)
+_GONE = InotifyWatch.IN_DELETE_SELF | InotifyWatch.IN_MOVE_SELF | InotifyWatch.IN_IGNORED
+
+
+class EventDriver:
+    """Wakes registry.poll() on change instead of every 250 ms (#644).
+
+    Events only say "look again"; poll() stays the one reconciler and the 10 s
+    safety net stays the authority (leader death has no event by design). Any
+    source that misbehaves drops the whole daemon back to the old 250 ms tick
+    via enter_legacy(), the only teardown path, until the next re-exec.
+    """
+
+    def __init__(self, registry, vt_path=None, dirs=None, linger=None):
+        self.registry = registry
+        self.vt_path = vt_path or ACTIVE_VT_PATH
+        self.dirs = tuple(dirs or (SESSIONS_DIR, UDEV_DATA_DIR))
+        self.linger = linger or LINGER_DIR
+        self.mode = None
+        self.counters = {'syncs': 0, 'noop_syncs': 0, 'poll_ms': 0.0}
+        self._sources = {}
+        self._idle = self._deadline = self._reconcile = self._legacy = None
+        self._ino = self._vt = self._child = None
+        self._wd = {}           # wd -> (role, path); role essential|linger|parent
+        self._spin = {}         # source -> (window start, count)
+        self._agg = [0.0, 0, 0]  # window start, syncs in it, hot windows in a row
+        self._reported = time.monotonic()
+        self._last_sync = 0.0
+
+    def start(self):
+        if not VtNotify.is_sysfs(self.vt_path):
+            self.enter_legacy('no sysfs VT at %s' % self.vt_path)
+            return self.mode
+        try:
+            self._ino = InotifyWatch()
+            for d in self.dirs:
+                self._watch(d, 'essential')
+            parent = os.path.dirname(self.linger)
+            wd = self._ino.add(parent, InotifyWatch.IN_CREATE | InotifyWatch.IN_MOVED_TO
+                               | InotifyWatch.IN_ONLYDIR)
+            if wd is not None:
+                self._wd[wd] = ('parent', parent)
+            self._watch_linger()
+            self._vt = VtNotify(self.vt_path)
+            self._vt.ack()
+            self._child = ChildPipe()
+            self._child.install()
+        except OSError as e:
+            self.enter_legacy('event setup failed: %s' % e)
+            return self.mode
+        self.mode = 'event'
+        self._sources['inotify'] = GLib.io_add_watch(
+            self._ino.fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_inotify)
+        # IO_IN never: a sysfs attribute is always readable
+        self._sources['vt'] = GLib.io_add_watch(
+            self._vt.fd, GLib.PRIORITY_DEFAULT, GLib.IO_PRI | GLib.IO_ERR, self._on_vt)
+        self._sources['child'] = GLib.io_add_watch(
+            self._child.fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_child)
+        self._reconcile = GLib.timeout_add(int(RECONCILE_S * 1000), self._on_reconcile)
+        self.request_sync()
+        return self.mode
+
+    def _watch(self, path, role):
+        wd = self._ino.add(path, _DIR_MASK)
+        if wd is None:
+            raise OSError(errno.ENOENT, 'cannot watch %s' % path)
+        self._wd[wd] = (role, path)
+
+    def _watch_linger(self):
+        if self._ino is None or any(r == 'linger' for r, _ in self._wd.values()):
+            return
+        wd = self._ino.add(self.linger, _DIR_MASK)
+        if wd is not None:
+            self._wd[wd] = ('linger', self.linger)
+
+    # -- wake sources ---------------------------------------------------------
+
+    def _spinning(self, name):
+        now = time.monotonic()
+        start, n = self._spin.get(name, (now, 0))
+        if now - start >= 1.0:
+            start, n = now, 0
+        self._spin[name] = (start, n + 1)
+        if n + 1 > SPIN_LIMIT:
+            self.enter_legacy('%s spinning' % name)
+            return True
+        return False
+
+    def _count(self, name):
+        self.counters['src:' + name] = self.counters.get('src:' + name, 0) + 1
+
+    def _on_inotify(self, fd, cond):
+        if self.mode != 'event':
+            return False
+        self._count('inotify')
+        events = self._ino.drain()
+        if not events:
+            return not self._spinning('inotify')
+        for wd, mask, name in events:
+            role, path = self._wd.get(wd, (None, None))
+            if role == 'parent':
+                if name == os.path.basename(self.linger):
+                    self._watch_linger()
+            elif role and mask & _GONE:
+                del self._wd[wd]
+                if role == 'essential':
+                    try:
+                        self._watch(path, 'essential')
+                    except OSError as e:
+                        self.enter_legacy('lost watch on %s: %s' % (path, e))
+                        return False
+        self.request_sync()
+        return True
+
+    def _on_vt(self, fd, cond):
+        if self.mode != 'event':
+            return False
+        self._count('vt')
+        # ack before anything can return early: an unread sysfs notification
+        # stays pending and re-dispatches forever. POLLERR comes with every
+        # sysfs_notify, so IO_ERR alone is not a failure; a failed read is.
+        try:
+            self._vt.ack()
+        except OSError as e:
+            self.enter_legacy('vt read failed: %s' % e)
+            return False
+        if self._spinning('vt'):
+            return False
+        self.request_sync()
+        return True
+
+    def _on_child(self, fd, cond):
+        if self.mode != 'event':
+            return False
+        self._count('child')
+        if not self._child.drain():
+            return not self._spinning('child')
+        self.request_sync()
+        return True
+
+    def _on_reconcile(self):
+        self._count('reconcile')
+        self._watch_linger()
+        self.sync_now()
+        if self.mode == 'event' and time.monotonic() - self._reported >= REPORT_S:
+            self._reported = time.monotonic()
+            print('login1-stub: event counters %s' % self._report())
+        return self.mode == 'event'
+
+    def _on_deadline(self):
+        self._deadline = None
+        self._count('deadline')
+        self.sync_now()
+        return False
+
+    # -- the one reconciler ---------------------------------------------------
+
+    def request_sync(self):
+        if self.mode != 'event' or self._idle is not None:
+            return
+        wait = SYNC_GAP_MS - (time.monotonic() - self._last_sync) * 1000
+        self._idle = (GLib.idle_add(self._run_idle) if wait <= 0
+                      else GLib.timeout_add(int(wait) + 1, self._run_idle))
+
+    def _run_idle(self):
+        self._idle = None
+        self.sync_now()
+        return False
+
+    def sync_now(self):
+        before = self.registry.fingerprint()
+        t = time.monotonic()
+        self.registry.poll()
+        now = self._last_sync = time.monotonic()
+        self.counters['syncs'] += 1
+        self.counters['poll_ms'] += (now - t) * 1000
+        if self.registry.fingerprint() == before:
+            self.counters['noop_syncs'] += 1
+        if self.mode != 'event':
+            return
+        if now - self._agg[0] >= 1.0:
+            self._agg[2] = self._agg[2] + 1 if self._agg[1] > AGG_LIMIT else 0
+            self._agg[0], self._agg[1] = now, 0
+        self._agg[1] += 1
+        if self._agg[2] >= AGG_SECS:
+            self.enter_legacy('sync not converging')
+            return
+        self._arm_deadline()
+
+    def _arm_deadline(self):
+        if self._deadline is not None:
+            GLib.source_remove(self._deadline)
+            self._deadline = None
+        due = self.registry.next_deadline()
+        if due is None:
+            return
+        ms = max(MIN_DEADLINE_MS, int((due - time.monotonic()) * 1000) + 1)
+        self._deadline = GLib.timeout_add(ms, self._on_deadline)
+
+    # -- fallback -------------------------------------------------------------
+
+    def _report(self):
+        return ' '.join('%s=%s' % (k, round(v, 1) if isinstance(v, float) else v)
+                        for k, v in sorted(self.counters.items()))
+
+    def enter_legacy(self, reason):
+        if self.mode == 'legacy':
+            return
+        self.mode = 'legacy'
+        for sid in list(self._sources.values()) + [self._idle, self._deadline, self._reconcile]:
+            if sid is not None:
+                GLib.source_remove(sid)
+        self._sources.clear()
+        self._idle = self._deadline = self._reconcile = None
+        if self._child is not None:
+            self._child.uninstall()
+        for w in (self._ino, self._vt, self._child):
+            if w is not None:
+                w.close()
+        self._ino = self._vt = self._child = None
+        self._wd.clear()
+        self._legacy = GLib.timeout_add(VT_POLL_MS, self.registry.poll)
+        print('login1-stub: event sources off (%s) — %d ms tick; %s'
+              % (reason, VT_POLL_MS, self._report()), file=sys.stderr)
 
 
 USER_GRACE_S = 30
