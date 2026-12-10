@@ -23,6 +23,33 @@ REQUIRED_V = {
 }
 SAME = ["init", "init_sha", "kernel", "selinux", "cmdline"]
 SAME_V2 = CONFIG
+
+
+# Configuration values as compared. A tmpfs size= or nr_inodes= taken as a
+# share of RAM moves a little between boots of one machine (MemTotal does),
+# so those match within 1%. seclabel only says SELinux labels the mount: it is
+# ignored when the two records' SELinux states differ (that is recorded
+# already), and compared when they agree. Messages show the raw values.
+def cfg_same(ra, rb, k):
+    a, b = ra.get(k), rb.get(k)
+    if a == b or not (k.startswith("mnt_") and a and b and ":" in a and ":" in b):
+        return a == b
+    def parse(v, r, other):
+        fs, _, opts = v.partition(":")
+        flags, nums = [], {}
+        for o in opts.split(","):
+            if o == "seclabel" and r.get("selinux") != other.get("selinux"):
+                continue
+            m = re.fullmatch(r"(size|nr_inodes)=(\d+)([kmg]?)", o)
+            if m:
+                nums[m.group(1)] = int(m.group(2)) * {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[m.group(3)]
+            else:
+                flags.append(o)
+        return fs, flags, nums
+    fa, xa, na = parse(a, ra, rb)
+    fb, xb, nb = parse(b, rb, ra)
+    return (fa, xa) == (fb, xb) and na.keys() == nb.keys() and \
+        all(abs(na[n] - nb[n]) <= max(na[n], nb[n]) // 100 for n in na)
 METRICS = ["ready_wayland", "ready_shell", "ready_frame", "earliest_surviving_pid1_child", "kwin", "plasmashell",
            "stack_procs", "stack_threads", "stack_pss_kb", "pid1_pss_kb", "all_pss_kb",
            "unavail_kib", "slab_kib", "journal_kib", "user_procs", "load1",
@@ -186,7 +213,7 @@ for settle, by_side in recs.items():
             boot_ids[key] = tag
         for k in SAME + (SAME_V2 if v2 else []):
             vals = {r.get(k) for r in rs}
-            if len(vals) > 1:
+            if rs and not all(cfg_same(rs[0], r, k) for r in rs):
                 errors.append(f"side {side}: {k} differs between boots: {sorted(map(str, vals))}")
 
 def fmt(x):
@@ -216,7 +243,7 @@ if v2:
         if by_side["A"] and by_side["B"]:
             a0, b0 = by_side["A"][0], by_side["B"][0]
             for k in CONFIG:
-                if a0.get(k) != b0.get(k):
+                if not cfg_same(a0, b0, k):
                     config_notes.append(f"{k}: A={a0.get(k)} B={b0.get(k)}")
     config_notes = list(dict.fromkeys(config_notes))
 
