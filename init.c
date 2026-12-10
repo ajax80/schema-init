@@ -876,12 +876,15 @@ static void read_small(const char *path, char *buf, size_t sz) {
 }
 
 /* The kernel warps the clock only on the first settimeofday() carrying a
- * timezone, and systemd's initrd leaves that call to the real root. Skip it
- * with an RTC in local time (dual-boot with Windows, or a box stock systemd
+ * timezone. systemd's initrd makes it only if its own /etc/adjtime says
+ * LOCAL, so on most boots it is ours; when the initrd already made it this
+ * call just sets sys_tz. Skip it with an RTC in local time (dual-boot with Windows, or a box stock systemd
  * set up that way) and the clock runs hours off until NTP steps it; that
  * step crosses calendar timers' trigger times and fires them mid-boot. The
  * call also makes the kernel's 11-minute sync write the RTC in local time.
- * With a UTC RTC a zero offset seals the warp so nothing later can do it. */
+ * With a UTC RTC a zero offset seals the warp so nothing later can do it.
+ * Like systemd, the offset is the boot's: across a DST change the RTC
+ * drifts an hour until the next boot. */
 static void rtc_timewarp(void) {
     char buf[256];
     struct timezone tz = { 0, 0 };
@@ -890,7 +893,8 @@ static void rtc_timewarp(void) {
         tzset();
         tz.tz_minuteswest = rtc_minuteswest(time(NULL));
     }
-    settimeofday(NULL, &tz);
+    if (settimeofday(NULL, &tz) < 0)
+        fprintf(stderr, "schema-init: RTC timescale not applied: %s\n", strerror(errno));
 }
 
 /* the box's configured console font: vconsole.conf FONT=, Debian FONTFACE= */
