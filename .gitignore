@@ -39,6 +39,7 @@ debian/changelog
 build/
 fonts/schema-10x20.psfu.gz
 tests/livetest/bench-ready
+tests/livetest/pressure-hog
 tests/livetest/xdg-shell-protocol.c
 tests/livetest/xdg-shell-client-protocol.h
 tests/livetest/presentation-time-protocol.c
