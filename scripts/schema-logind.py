@@ -381,8 +381,9 @@ SESSION_UNREGISTER = os.environ.get(
 UDEV_DATA_DIR = os.environ.get('SCHEMA_LOGIND_UDEV_DATA', '/run/udev/data')
 DEV_DIR = os.environ.get('SCHEMA_LOGIND_DEV_DIR', '/dev')
 _UDEV_DB_RE = re.compile(r'([cb])(\d+):(\d+)')
-# A node setfacl failed on is retried, but no sooner than this: derive runs at
-# 4 Hz and a persistent failure must not become a setfacl spawn loop.
+# A node setfacl failed on is retried, but no sooner than this: derive runs on
+# every sync (up to 50/s under events, 4 Hz in legacy) and a persistent failure
+# must not become a setfacl spawn loop.
 UACCESS_RETRY_S = 5.0
 
 # --- per-user supervisor (schema-user) --------------------------------------
@@ -822,7 +823,7 @@ class SessionRecord:
     Those fallbacks are LAZY and cached. get_session_leader() and
     get_desktop_name() each walk all of /proc, and this object is rebuilt on
     every scan — resolving them eagerly would put two full /proc scans per
-    session on a 4 Hz timer, which is the shape of both prior CPU-spin
+    session on every sync (4 Hz in legacy mode), which is the shape of both prior CPU-spin
     incidents. Nothing here touches /proc until D-Bus actually asks for a
     property that needs it.
     """
@@ -1008,7 +1009,7 @@ def scan_session_files():
             # allocates by creating an EMPTY file (the shell's O_EXCL) and
             # only then renames the real content over it, so this is the
             # normal half-built moment of a login in progress — not a
-            # session, and not something to put on the bus for 250 ms.
+            # session, and not something to put on the bus even briefly.
             continue
         records[name] = SessionRecord(name, data)
 
@@ -1754,10 +1755,10 @@ class SessionRegistry:
     The login path owns the directory; this owns the bus objects and the
     derived seat/user files. Neither side hardcodes an id.
 
-    Watch mechanism is the existing 250 ms VT poll, deliberately: an added
-    Gio.FileMonitor or raw inotify fd would be a new long-lived descriptor in
-    a GLib loop, and that is the exact shape of both prior CPU-spin incidents
-    (the pidfd leak and the half-open peer wedge). A readdir of a directory
+    Watch mechanism is EventDriver (#644): one inotify fd for the whole
+    directory, never an fd per session. Per-session descriptors in a GLib loop
+    are the exact shape of both prior CPU-spin incidents (the pidfd leak and
+    the half-open peer wedge); a fixed handful behind a spin guard is not. A readdir of a directory
     holding single-digit entries at 4 Hz costs nothing, and SessionRecord
     keeps every /proc-walking fallback lazy so a scan stays pure file I/O.
     """
@@ -1797,8 +1798,8 @@ class SessionRegistry:
 
     # A lookup that misses re-reads the directory before answering when it
     # holds an entry the registry doesn't: a compositor asks for its session a
-    # few ms after the login script's rename, inside the 250 ms poll, and the
-    # last poll's answer was NoSuchSession. Only then: polkit asks for pids in
+    # few ms after the login script's rename, before the event-triggered sync
+    # has run, and the last sync's answer was NoSuchSession. Only then: polkit asks for pids in
     # no session at all, and those cost one listdir. The seat and other reads
     # are covered by the login script asking once (GetSession) before it
     # starts the desktop -- see schema-plasma-autologin.sh.
@@ -2103,7 +2104,7 @@ class SessionRegistry:
             failed = apply_uaccess_acl(targets, active_uid, sorted(revoke))
         except Exception as e:
             # e.g. setfacl not installed: gate it like a failure, or this
-            # re-execs and logs every 4 Hz cycle.
+            # re-execs and logs on every sync.
             print(f"login1-stub: uaccess re-scan failed on {seat_id}: {e}",
                   file=sys.stderr)
             self._seat_uaccess_retry[seat_id] = (active_uid,
@@ -2130,9 +2131,9 @@ class SessionRegistry:
             self._seat_uaccess_fp[seat_id] = fp
 
     def _write_if_changed(self, path, content):
-        # Compared against what we last wrote rather than re-read: this runs at
-        # 4 Hz and the point is to touch the filesystem only when something
-        # actually moved.
+        # Compared against what we last wrote rather than re-read: this runs on
+        # every sync and the point is to touch the filesystem only when
+        # something actually moved.
         if self._derived.get(path) == content:
             return
         tmp = path + '.tmp'
@@ -2151,7 +2152,8 @@ class SessionRegistry:
     # -- VT ------------------------------------------------------------------
 
     def poll(self):
-        """The one 250 ms timer: reconcile the directory, then the active VT."""
+        """The one reconciler: the directory, then the active VT. EventDriver
+        calls it on change and every RECONCILE_S; legacy mode every 250 ms."""
         self.sync()
 
         # A session that holds VT_PROCESS mediation is authoritative and the
@@ -2332,14 +2334,12 @@ _DIR_MASK = (InotifyWatch.IN_CREATE | InotifyWatch.IN_DELETE | InotifyWatch.IN_M
 _GONE = InotifyWatch.IN_DELETE_SELF | InotifyWatch.IN_MOVE_SELF | InotifyWatch.IN_IGNORED
 
 
+# Wakes registry.poll() on change instead of every 250 ms (#644). Events only
+# say "look again"; poll() stays the one reconciler and the 10 s safety net
+# stays the authority (leader death has no event by design). Any source that
+# misbehaves drops the whole daemon back to the old 250 ms tick via
+# enter_legacy(), the only teardown path, until the next re-exec.
 class EventDriver:
-    """Wakes registry.poll() on change instead of every 250 ms (#644).
-
-    Events only say "look again"; poll() stays the one reconciler and the 10 s
-    safety net stays the authority (leader death has no event by design). Any
-    source that misbehaves drops the whole daemon back to the old 250 ms tick
-    via enter_legacy(), the only teardown path, until the next re-exec.
-    """
 
     def __init__(self, registry, vt_path=None, dirs=None, linger=None):
         self.registry = registry
@@ -2562,9 +2562,10 @@ USER_CRASH_WINDOW_S = 300
 
 
 # One schema-user per user with a session or a linger file. Driven from
-# SessionRegistry.sync() on the existing 250 ms tick, for the same reason the
-# registry is: no child watch, no pidfd, nothing new held open in the GLib
-# loop. Liveness is a waitpid(WNOHANG) per tick for our own children; an
+# SessionRegistry.sync(), for the same reason the registry is: no child watch,
+# no pidfd, nothing per-child held open in the GLib loop. SIGCHLD (via
+# EventDriver's self-pipe) and the deadline reconcile() returns only say when
+# to look. Liveness is a waitpid(WNOHANG) per sync for our own children; an
 # instance adopted from an earlier logind is checked by its /proc start ticks
 # instead, which also guards every signal against a recycled pid.
 class UserSupervisors:
@@ -3219,7 +3220,7 @@ class Login1Manager(dbus.service.Object):
         # "session over". We deliberately do not watch it — one long-lived fd
         # per session inside the GLib loop is the shape of both prior CPU-spin
         # incidents here. Sessions are reaped by the LEADER-alive check on the
-        # existing 250 ms sync instead, so this only has to be a valid fd the
+        # 10 s safety-net sync instead (and at every lookup), so this only has to be a valid fd the
         # caller can hold and close. Our copy is closed because UnixFd dups for
         # the wire; not closing it is exactly the leak just fixed in Inhibit().
         fd = os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC)
@@ -3934,6 +3935,17 @@ class VarlinkServer:
             return {'error': 'io.systemd.Error.NoSuchMethod', 'parameters': {'method': method}}
 
 
+# Event fds are not closed first: CLOEXEC drops them on success, and a failed
+# exec has to return to a daemon whose watches still work.
+def _exec_self():
+    interp = sys.executable or os.path.realpath('/proc/self/exe')
+    try:
+        os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
+    except OSError as e:
+        print(f"login1-stub: re-exec FAILED ({e}) — continuing on old code",
+              file=sys.stderr)
+
+
 def main():
     # PID 1 redirects our stdout to a logfile, which makes it block-buffered:
     # diagnostics sit in an 8K buffer and are invisible until the process exits.
@@ -4009,9 +4021,11 @@ def main():
     # kept referenced for the life of the loop: they hold the connections
     extra = own_extra_names(lambda: dbus.SystemBus(private=True), uid)
 
-    GLib.timeout_add(VT_POLL_MS, registry.poll)
-    print(f"login1-stub: watching {ACTIVE_VT_PATH} and {SESSIONS_DIR} every "
-          f"{VT_POLL_MS}ms (active VT {read_active_vt()}, "
+    driver = EventDriver(registry)
+    how = (f"on change (inotify+vt+child, reconcile {RECONCILE_S:g} s)"
+           if driver.start() == 'event' else f"every {VT_POLL_MS}ms (legacy)")
+    print(f"login1-stub: watching {ACTIVE_VT_PATH} and {SESSIONS_DIR} {how} "
+          f"(active VT {read_active_vt()}, "
           f"{len(registry.sessions)} session(s): "
           f"{' '.join(sorted(registry.sessions)) or 'none'})")
 
@@ -4038,8 +4052,7 @@ def main():
         if holder is None:
             print("login1-stub: no session to re-exec through — exec'ing bare",
                   file=sys.stderr)
-            interp = sys.executable or os.path.realpath('/proc/self/exe')
-            os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
+            _exec_self()
         holder.reexec()
         return True
 

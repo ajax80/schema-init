@@ -195,3 +195,16 @@ above, each tagged where it lands.
 - Updating the comments that say "the existing 250 ms tick" (lines ~1754, 1786, 1903, 2176,
   2816) so they describe the new mechanism. Keep the CPU-spin warnings: they still explain why
   nothing here is per-session.
+
+## Build notes (12-10, during implementation)
+
+- **Sync rate cap.** `request_sync` waits out `SYNC_GAP_MS = 20` after the previous sync, so
+  event-triggered syncs are capped at 50/s. Without the cap, a loop that never converged ran
+  about 6000 syncs/s for the 5 s before the aggregate guard tripped (31k syncs). With it, the
+  same loop ran 237 syncs and an inotify storm about 48/s. The deadline and reconcile timers are
+  already ≥250 ms apart, so they bypass the gap.
+- **The spin guard counts *empty* readiness** for inotify and the child pipe: a dispatch that
+  finds nothing to read, which is exactly the shape of both earlier incidents. A busy udev storm
+  drains real events and never trips it. Every VT dispatch counts.
+- **The VT callback is just ack + `request_sync()`.** `poll()` reads the VT again and keeps the
+  only mediation check, so there is no separate `poll_vt` path.

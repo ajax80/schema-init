@@ -555,6 +555,52 @@ def test_child_wakes_sync():
         os.waitpid(pid, 0); stop(d)
 
 
+# -- Task 4: wiring -----------------------------------------------------------
+
+def test_main_uses_driver():
+    import inspect
+    src = inspect.getsource(L.main)
+    check('main: no unconditional 250 ms tick',
+          'timeout_add(VT_POLL_MS, registry.poll)' not in src)
+    check('main: runs on EventDriver', 'EventDriver(registry)' in src)
+
+
+def test_exec_fds_cloexec():
+    if not needs_vt('wiring: event fds are CLOEXEC'):
+        return
+    import fcntl
+    reg, d = driver()
+    d.start()
+    try:
+        fds = [d._ino.fd, d._vt.fd, d._child.fd, d._child._w]
+        check('wiring: every event fd is CLOEXEC',
+              all(fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC for fd in fds))
+    finally:
+        stop(d)
+
+
+def test_failed_exec_keeps_watches():
+    if not needs_vt('wiring: failed exec keeps watches'):
+        return
+    clear_sessions()
+    reg, d = driver()
+    d.start(); spin(0.1)
+    real = os.execv
+    def boom(*a):
+        raise OSError(2, 'no such interpreter')
+    os.execv = boom
+    try:
+        L._exec_self()
+        reg.polls = 0
+        write_session(12, os.getpid())
+        spin(0.3)
+        check('wiring: a failed bare exec leaves the daemon event-driven',
+              d.mode == 'event' and reg.polls >= 1, 'mode=%s polls=%d' % (d.mode, reg.polls))
+    finally:
+        os.execv = real
+        stop(d); clear_sessions()
+
+
 TESTS = [
     test_reconcile_grace_deadline,
     test_reconcile_backoff_deadline,
@@ -580,6 +626,9 @@ TESTS = [
     test_storm_does_not_starve,
     test_vt_ack_under_mediation,
     test_child_wakes_sync,
+    test_main_uses_driver,
+    test_exec_fds_cloexec,
+    test_failed_exec_keeps_watches,
 ]
 
 
