@@ -85,9 +85,12 @@ VT-only path calls `on_vt_changed` and then `request_sync()`.
 
 **Self-writes converge.** `Login1Session` writes its own session file (around line 1286) and
 the sync unlinks reaped ones, so inotify fires on logind's own writes. `_write_if_changed`, and
-the session writer's equivalent, write only when the content changed, so a self-triggered sync
-finds nothing to do and the loop stops after one extra pass. The builder must confirm that the
-session-file writer does skip unchanged content, and add that if it does not.
+the session writer's equivalent, must write only when the content changed, so a self-triggered sync
+finds nothing to do and the loop stops after one extra pass. `_write_if_changed` already skips
+unchanged content. The session-file writer currently renames unconditionally. **My call:** add
+an "unchanged → return" check before its tmp write. Without it, an inotify-triggered sync that
+called the writer again would loop. Its `.tmp` rename also wakes inotify, but `request_sync`
+coalesces that wake and the scan ignores the non-alnum name.
 
 **Spin guard.** Every source gets a dispatch counter. If one source dispatches more than
 `SPIN_LIMIT` times (50) inside one second, the guard removes that source, closes its fd once,
