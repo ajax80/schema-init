@@ -2182,6 +2182,138 @@ class SessionRegistry:
                 }, [])
 
 
+# -- event sources (#644) -----------------------------------------------------
+# A fixed handful of fds for the whole daemon, never one per session or
+# process: per-object fds in the GLib loop were the shape of both prior CPU-spin
+# incidents. These classes hold an fd and know how to read it; EventDriver owns
+# the GLib side and the only teardown path.
+
+class InotifyWatch:
+    IN_MODIFY = 0x2
+    IN_CLOSE_WRITE = 0x8
+    IN_MOVED_FROM = 0x40
+    IN_MOVED_TO = 0x80
+    IN_CREATE = 0x100
+    IN_DELETE = 0x200
+    IN_DELETE_SELF = 0x400
+    IN_MOVE_SELF = 0x800
+    IN_Q_OVERFLOW = 0x4000
+    IN_IGNORED = 0x8000
+    IN_ONLYDIR = 0x1000000
+    _EV = struct.Struct('iIII')
+
+    def __init__(self):
+        import ctypes
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        fd = self._libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+        self.fd = fd
+
+    def add(self, path, mask):
+        wd = self._libc.inotify_add_watch(self.fd, os.fsencode(path), mask)
+        return wd if wd >= 0 else None
+
+    def drain(self, max_bytes=4 * 65536):
+        out, total = [], 0
+        while total < max_bytes:
+            # the kernel only hands out whole events: the buffer must fit one
+            # with a NAME_MAX name
+            try:
+                buf = os.read(self.fd, max(min(65536, max_bytes - total), 16 + 256))
+            except BlockingIOError:
+                break
+            if not buf:
+                break
+            total += len(buf)
+            off = 0
+            while off + self._EV.size <= len(buf):
+                wd, mask, _cookie, ln = self._EV.unpack_from(buf, off)
+                off += self._EV.size
+                name = buf[off:off + ln].split(b'\0', 1)[0].decode(errors='replace')
+                off += ln
+                out.append((wd, mask, name))
+        return out
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+class VtNotify:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+
+    # The seek+read is also what re-arms sysfs_notify: an unread notification
+    # stays pending and the watch dispatches forever.
+    def ack(self):
+        os.lseek(self.fd, 0, os.SEEK_SET)
+        return os.read(self.fd, 64).decode(errors='replace').strip()
+
+    @staticmethod
+    def is_sysfs(path):
+        try:
+            real = os.path.realpath(path)
+            with open('/proc/self/mountinfo') as f:
+                mounts = []
+                for line in f:
+                    left, _, right = line.partition(' - ')
+                    mounts.append((left.split()[4], right.split()[0]))
+        except (OSError, IndexError):
+            return False
+        best, fstype = '', None
+        for mnt, fs in mounts:
+            if (real == mnt or real.startswith(mnt.rstrip('/') + '/')) and len(mnt) >= len(best):
+                best, fstype = mnt, fs
+        return fstype == 'sysfs'
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+# GLib cannot watch SIGCHLD (g_unix_signal_source_new asserts on it, glib
+# 2.88), so a self-pipe carries it. The handler never waits on anything:
+# waitpid(-1) would steal the status subprocess.run is waiting for.
+class ChildPipe:
+    def __init__(self):
+        self.fd, self._w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+
+    def _on_signal(self, signum, frame):
+        try:
+            os.write(self._w, b'x')
+        except (BlockingIOError, OSError):
+            pass
+
+    def install(self):
+        signal.signal(signal.SIGCHLD, self._on_signal)
+
+    def uninstall(self):
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+
+    def drain(self):
+        n = 0
+        while True:
+            try:
+                b = os.read(self.fd, 512)
+            except BlockingIOError:
+                break
+            if not b:
+                break
+            n += len(b)
+        return n
+
+    def close(self):
+        for attr in ('fd', '_w'):
+            fd = getattr(self, attr)
+            if fd is not None:
+                os.close(fd)
+                setattr(self, attr, None)
+
+
 USER_GRACE_S = 30
 USER_STOP_TIMEOUT_S = 20
 USER_BACKOFF_S = (1, 2, 4, 8, 16, 32, 60)

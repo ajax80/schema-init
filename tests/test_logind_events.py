@@ -154,12 +154,122 @@ def test_resolve_dead_leader():
     clear_sessions()
 
 
+# -- Task 2: watchers ---------------------------------------------------------
+
+def _names(events):
+    return {(m, n) for _, m, n in events}
+
+
+def test_inotify_create_rename():
+    d = tempfile.mkdtemp(dir=TMP)
+    w = L.InotifyWatch()
+    try:
+        wd = w.add(d, L.InotifyWatch.IN_CREATE | L.InotifyWatch.IN_MOVED_TO)
+        open(os.path.join(d, '.3.tmp'), 'w').close()
+        os.rename(os.path.join(d, '.3.tmp'), os.path.join(d, '3'))
+        ev = w.drain()
+        check('inotify: create seen',
+              any(m & L.InotifyWatch.IN_CREATE and n == '.3.tmp' for _, m, n in ev), repr(ev))
+        check('inotify: rename-over seen',
+              any(m & L.InotifyWatch.IN_MOVED_TO and n == '3' and x == wd for x, m, n in ev),
+              repr(ev))
+        check('inotify: drained queue is empty', w.drain() == [])
+    finally:
+        w.close(); w.close()
+
+
+def test_inotify_bounded():
+    d = tempfile.mkdtemp(dir=TMP)
+    w = L.InotifyWatch()
+    try:
+        w.add(d, L.InotifyWatch.IN_CREATE)
+        for i in range(2000):
+            open(os.path.join(d, 'f%d' % i), 'w').close()
+        first = w.drain(max_bytes=4096)
+        second = w.drain(max_bytes=4096)
+        check('inotify: one drain is bounded', 0 < len(first) <= 4096 // 16, str(len(first)))
+        check('inotify: the rest waits for the next drain', len(second) > 0)
+    finally:
+        w.close()
+
+
+def test_inotify_dir_removed():
+    d = tempfile.mkdtemp(dir=TMP)
+    w = L.InotifyWatch()
+    try:
+        wd = w.add(d, L.InotifyWatch.IN_CREATE)
+        os.rmdir(d)
+        ev = w.drain()
+        gone = L.InotifyWatch.IN_DELETE_SELF | L.InotifyWatch.IN_IGNORED
+        check('inotify: removed dir reported', any(x == wd and m & gone for x, m, _ in ev),
+              repr(ev))
+        check('inotify: add on a missing dir is None', w.add(d, L.InotifyWatch.IN_CREATE) is None)
+    finally:
+        w.close()
+
+
+def test_vt_ack_reads_regular_file():
+    f = os.path.join(TMP, 'vt-ack')
+    with open(f, 'w') as fh:
+        fh.write('tty3\n')
+    v = L.VtNotify(f)
+    try:
+        first = v.ack()
+        with open(f, 'r+') as fh:
+            fh.write('tty4\n')
+        check('vt: ack reads and seeks', (first, v.ack()) == ('tty3', 'tty4'))
+    finally:
+        v.close(); v.close()
+
+
+def test_vt_is_sysfs():
+    real = '/sys/class/tty/tty0/active'
+    if os.path.exists(real):
+        check('vt: tty0/active is sysfs', L.VtNotify.is_sysfs(real))
+    check('vt: a tmp file is not sysfs', not L.VtNotify.is_sysfs(VTFILE))
+
+
+def test_childpipe_wakes():
+    import select
+    cp = L.ChildPipe()
+    cp.install()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            os._exit(3)
+        r, _, _ = select.select([cp.fd], [], [], 1.0)
+        n = cp.drain()
+        got, status = os.waitpid(pid, 0)
+        check('childpipe: SIGCHLD wakes the pipe', bool(r) and n >= 1, str(n))
+        check('childpipe: our child is still ours to reap',
+              got == pid and os.WEXITSTATUS(status) == 3)
+    finally:
+        cp.uninstall(); cp.close(); cp.close()
+
+
+def test_childpipe_no_steal():
+    cp = L.ChildPipe()
+    cp.install()
+    try:
+        rc = subprocess.run(['sh', '-c', 'exit 7']).returncode
+        check('childpipe: subprocess.run keeps its status', rc == 7, str(rc))
+    finally:
+        cp.uninstall(); cp.close()
+
+
 TESTS = [
     test_reconcile_grace_deadline,
     test_reconcile_backoff_deadline,
     test_reconcile_idle_none,
     test_write_back_unchanged_skips,
     test_resolve_dead_leader,
+    test_inotify_create_rename,
+    test_inotify_bounded,
+    test_inotify_dir_removed,
+    test_vt_ack_reads_regular_file,
+    test_vt_is_sysfs,
+    test_childpipe_wakes,
+    test_childpipe_no_steal,
 ]
 
 
