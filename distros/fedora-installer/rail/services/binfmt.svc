@@ -1,0 +1,11 @@
+name=binfmt
+exec=/usr/libexec/schema-init/schema-binfmt-apply
+oneshot=1
+needs_root=1
+critical=0
+no_new_privs=1
+private_tmp=1
+protect_system=full
+dep=mount-fstab
+protect_home=1
+syscall_deny=0

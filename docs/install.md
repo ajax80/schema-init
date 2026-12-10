@@ -246,7 +246,7 @@ sudo schema-ctl reexec
 
 ## Filesystem setup
 
-schema-init does not parse `/etc/fstab`. On boot it mounts the pseudo-filesystems directly:
+PID 1 does not parse `/etc/fstab`. On boot it mounts the pseudo-filesystems directly, skipping any the initramfs already mounted (switch_root moves them over), as systemd does:
 
 | Mount | Type | Notes |
 |-------|------|-------|
@@ -271,6 +271,25 @@ After mounting `/dev`, schema-init creates four symlinks that devtmpfs does not 
 Without these, bash process substitution (`< <(...)`) and any `/dev/stdin`-style redirect fail — a gap that surfaces in ordinary shell scripts long before it surfaces anywhere in the init itself.
 
 schema-init also creates `/run/log/schema-init/` at boot. Each service's stdout and stderr are redirected there automatically (see Logs).
+
+`mount-fstab.svc` (`schema-mount-fstab`) then applies `/etc/fstab`, including what systemd's remount-fs, the fstab tmpfs lines and `tmp.mount` apply under stock systemd:
+
+- `/` is remounted with its fstab options (`compress=zstd:1`, `noatime`, ...), and so is any listed pseudo filesystem that is already mounted. A remount the kernel refuses is logged and leaves the mount as it was.
+- tmpfs, ramfs, hugetlbfs and mqueue entries are mounted.
+- With no fstab `/tmp`, `/tmp` gets the distribution's `tmp.mount` (Fedora: a tmpfs) when that unit is linked into `local-fs.target.wants` and not masked.
+
+## The machine's policy stays the owner's
+
+Replacing the init does not change the distribution's or the administrator's operating-system policy. Where schema-init does the job of a systemd component, it reads that component's configuration:
+
+| systemd component | schema-init | Reads |
+|---|---|---|
+| systemd-sysctl | `sysctl.svc` | `sysctl.d` (same precedence: an earlier directory overrides a later one by file name) |
+| systemd-remount-fs, fstab, `tmp.mount` | `mount-fstab.svc` | `/etc/fstab`, `tmp.mount` |
+| zram-generator | `zram.svc` | `zram-generator.conf` and its drop-ins; `systemd.zram=0` |
+| systemd-binfmt | `binfmt.svc` | `binfmt.d` |
+
+schema-init sets no VM sysctls of its own. Its aggressive zram tuning for low-memory machines is an opt-in example: `/usr/share/schema-init/examples/99-schema-zram-aggressive.conf`, copied to `/etc/sysctl.d/` if you want it.
 
 If your system needs additional mounts (data partitions, network filesystems), run them as `oneshot` services before your other services depend on them.
 

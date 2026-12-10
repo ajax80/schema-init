@@ -352,6 +352,23 @@ static void watchdog_pet(void) {
 
 /* ── PID 1 essentials ───────────────────────────────────────────────── */
 
+/* A different device than its parent: something already mounted here. */
+static int is_mountpoint(const char *path) {
+    char up[PATH_MAX];
+    struct stat a, b;
+    snprintf(up, sizeof up, "%s/..", path);
+    return stat(path, &a) == 0 && stat(up, &b) == 0 && a.st_dev != b.st_dev;
+}
+
+/* As systemd's mount_setup: an API filesystem the initramfs already mounted
+ * (and switch_root moved over) is kept, not stacked over. A second tmpfs on
+ * /run hid dracut's /run (its /run/initramfs shutdown hook included). */
+static void mount_api(const char *src, const char *tgt, const char *type,
+                      unsigned long flags, const char *data) {
+    if (is_mountpoint(tgt)) return;
+    mount(src, tgt, type, flags, data);
+}
+
 static void mount_pseudo(void) {
     /* only attempt mounts when we are PID 1 */
     if (getpid() != 1) return;
@@ -359,9 +376,9 @@ static void mount_pseudo(void) {
     /* kernel mounts rootfs ro for fsck; remount rw before anything else */
     mount(NULL, "/", NULL, MS_REMOUNT, NULL);
 
-    mount("proc",    "/proc", "proc",     MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL);
-    mount("sysfs",   "/sys",  "sysfs",    MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL);
-    mount("devtmpfs","/dev",  "devtmpfs", MS_NOSUID|MS_STRICTATIME,     NULL);
+    mount_api("proc",    "/proc", "proc",     MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL);
+    mount_api("sysfs",   "/sys",  "sysfs",    MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL);
+    mount_api("devtmpfs","/dev",  "devtmpfs", MS_NOSUID|MS_STRICTATIME,     NULL);
     /* devtmpfs doesn't create these; userspace init must. Without them bash
      * process substitution and /dev/std{in,out,err} fail. */
     symlink("/proc/self/fd",   "/dev/fd");
@@ -369,12 +386,12 @@ static void mount_pseudo(void) {
     symlink("/proc/self/fd/1", "/dev/stdout");
     symlink("/proc/self/fd/2", "/dev/stderr");
     mkdir("/dev/pts", 0755);
-    mount("devpts",  "/dev/pts", "devpts", MS_NOSUID|MS_NOEXEC,        "gid=5,mode=620,ptmxmode=666");
+    mount_api("devpts",  "/dev/pts", "devpts", MS_NOSUID|MS_NOEXEC,        "gid=5,mode=620,ptmxmode=666");
     mkdir("/dev/shm", 01777);
-    mount("tmpfs",   "/dev/shm", "tmpfs", MS_NOSUID|MS_NODEV,          "mode=1777,nr_inodes=1m");
-    mount("tmpfs",   "/run",  "tmpfs",    MS_NOSUID|MS_NODEV,           "mode=0755,size=20%,nr_inodes=800k");
-    mount("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_RELATIME, NULL);
-    mount("pstore",  "/sys/fs/pstore", "pstore",  MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL);
+    mount_api("tmpfs",   "/dev/shm", "tmpfs", MS_NOSUID|MS_NODEV,          "mode=1777,nr_inodes=1m");
+    mount_api("tmpfs",   "/run",  "tmpfs",    MS_NOSUID|MS_NODEV,           "mode=0755,size=20%,nr_inodes=800k");
+    mount_api("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_RELATIME, NULL);
+    mount_api("pstore",  "/sys/fs/pstore", "pstore",  MS_NOSUID|MS_NODEV|MS_NOEXEC, NULL);
     int cg_fd = open("/sys/fs/cgroup/cgroup.subtree_control", O_WRONLY);
     if (cg_fd >= 0) {
         write(cg_fd, "+cpu +memory +cpuset +pids +io", 30);
