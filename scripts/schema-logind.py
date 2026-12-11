@@ -342,7 +342,11 @@ VT_RELEASE_ACK_MS = 500
 DRM_IOCTL_SET_MASTER = 0x641E
 DRM_IOCTL_DROP_MASTER = 0x641F
 # master-only ioctl: EACCES = not master, EINVAL (magic 0) = master (libdrm drmIsMaster)
-DRM_IOCTL_AUTH_MAGIC = 0x40046402
+# DRM_IOCTL_MODE_ATOMIC is DRM_MASTER-gated: a TEST_ONLY commit of nothing has
+# no effect, and the gate's EACCES is the one reliable "not master" answer.
+# AUTH_MAGIC is not: on 6.19 it succeeds on a fd that isn't master.
+DRM_IOCTL_MODE_ATOMIC = 0xC03864BC
+DRM_MODE_ATOMIC_TEST_ONLY = 0x0100
 EVIOCREVOKE = 0x40044591
 INPUT_MAJOR = 13
 SESSION_IFACE = 'org.freedesktop.login1.Session'
@@ -1471,13 +1475,15 @@ def evdev_revoke(fd):
 
 
 def drm_is_master(fd):
+    req = bytearray(struct.pack('IIQQQQQQ', DRM_MODE_ATOMIC_TEST_ONLY, 0, 0, 0, 0, 0, 0, 0))
     try:
-        fcntl.ioctl(fd, DRM_IOCTL_AUTH_MAGIC, struct.pack('I', 0))
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_ATOMIC, req)
         return True
     except OSError as e:
         if e.errno == errno.EACCES:
             return False
-        if e.errno == errno.EINVAL:
+        # past the master gate: the handler's own refusal of an empty commit
+        if e.errno in (errno.EINVAL, errno.EOPNOTSUPP):
             return True
         return None
 

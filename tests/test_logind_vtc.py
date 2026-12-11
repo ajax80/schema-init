@@ -193,6 +193,29 @@ def test_is_master_classification():
         os.close(fd)
 
 
+AUTH_MAGIC = 0x40046402
+
+
+def test_is_master_ignores_auth_magic():
+    fd = os.open('/dev/null', os.O_RDWR)
+    seen = []
+
+    # kernel 6.19: AUTH_MAGIC succeeds on a fd that is not master; only a
+    # DRM_MASTER-gated ioctl tells (seen in the VT matrix guest)
+    def ioctl(f, req, arg=0):
+        seen.append(req)
+        if req == AUTH_MAGIC:
+            return 0
+        raise OSError(errno.EACCES, 'not master')
+    try:
+        with Patch(L.fcntl, ioctl=ioctl):
+            got = L.drm_is_master(fd)
+        check('is_master: decided by a master-only ioctl, not AUTH_MAGIC',
+              got is False and AUTH_MAGIC not in seen, repr((got, seen)))
+    finally:
+        os.close(fd)
+
+
 def _null_open(major, minor):
     return os.open('/dev/null', os.O_RDWR), L.OK
 
@@ -1596,7 +1619,7 @@ def test_master_obligation_resolves_when_not_master():
         def ioctl(fd, req, arg=0):
             if req == L.DRM_IOCTL_DROP_MASTER:
                 raise OSError(errno.EINVAL, 'not master')
-            if req == L.DRM_IOCTL_AUTH_MAGIC:
+            if req == L.DRM_IOCTL_MODE_ATOMIC:
                 raise OSError(errno.EACCES, 'not master')
             return 0
         with Patch(L.fcntl, ioctl=ioctl):
@@ -1719,6 +1742,7 @@ TESTS = [
     test_outcomes_report_errno,
     test_fault_file_injects,
     test_is_master_classification,
+    test_is_master_ignores_auth_magic,
     test_take_device_inactive_verified,
     test_take_device_inactive_evdev_revoke_fails,
     test_inactive_evdev_no_fd_leak,

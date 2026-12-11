@@ -149,7 +149,7 @@ class Kernel:
                 raise OSError(errno.EINVAL, 'not master')
             self.master = None
             return 0
-        if req == L.DRM_IOCTL_AUTH_MAGIC:
+        if req == L.DRM_IOCTL_MODE_ATOMIC:
             if self.master == o:
                 raise OSError(errno.EINVAL, 'magic 0')
             raise OSError(errno.EACCES, 'not master')
