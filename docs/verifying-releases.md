@@ -16,15 +16,15 @@ You need the [GitHub CLI](https://cli.github.com/) (`gh`) for the attestation ch
 Each release from v0.4.38 on carries `schema-init-<version>.tar.gz`, the three debs (`amd64`, `arm64`, `armhf`), an SBOM and a `.buildinfo` for each deb, and `SHA256SUMS` over every file on the release.
 
 ```sh
-gh release download v0.4.38 -R ajax80/schema-init
+gh release download v0.4.39 -R ajax80/schema-init
 sha256sum -c SHA256SUMS                       # every file matches the list
-gh attestation verify schema-init-0.4.38.tar.gz -R ajax80/schema-init
-gh attestation verify schema-init_0.4.38-1_arm64.deb -R ajax80/schema-init
+gh attestation verify schema-init-0.4.39.tar.gz -R ajax80/schema-init
+gh attestation verify schema-init_0.4.39-1_arm64.deb -R ajax80/schema-init
 ```
 
-A passing `gh attestation verify` means the file was built by a workflow in `ajax80/schema-init`. Add `--source-ref refs/tags/v0.4.38` to also require that it was built from that tag. Its output names the workflow (`deb.yml` for the debs, `release.yml` for the tarball and `SHA256SUMS`) and the commit.
+A passing `gh attestation verify` means the file was built by a workflow in `ajax80/schema-init`. Add `--source-ref refs/tags/v0.4.39` to also require that it was built from that tag. Its output names the workflow (`deb.yml` for the debs, `release.yml` for the tarball and `SHA256SUMS`) and the commit.
 
-- **The tarball** is `git archive` of the tag, gzipped with `gzip -n`, so you can rebuild it from a clone and compare: `git archive --format=tar --prefix=schema-init-0.4.38/ v0.4.38 | gzip -n -9 | sha256sum`. A different `gzip` version can compress differently. If the hash differs, compare the uncompressed tar instead: `gunzip -c schema-init-0.4.38.tar.gz | sha256sum`.
+- **The tarball** is `git archive` of the tag, gzipped with `gzip -n`, so you can rebuild it from a clone and compare: `git archive --format=tar --prefix=schema-init-0.4.39/ v0.4.39 | gzip -n -9 | sha256sum`. A different `gzip` version can compress differently. If the hash differs, compare the uncompressed tar instead: `gunzip -c schema-init-0.4.39.tar.gz | sha256sum`.
 - **The debs** are the ones `deb.yml` built and tested at the tag, the same bytes the stable apt channel serves. They aren't rebuilt for the release.
 
 ## The SBOM
@@ -37,7 +37,7 @@ A passing `gh attestation verify` means the file was built by a workflow in `aja
 Each SBOM is also attested against its deb, so you can check that it describes that file:
 
 ```sh
-gh attestation verify schema-init_0.4.38-1_arm64.deb -R ajax80/schema-init \
+gh attestation verify schema-init_0.4.39-1_arm64.deb -R ajax80/schema-init \
     --predicate-type https://spdx.dev/Document/v2.3
 ```
 
