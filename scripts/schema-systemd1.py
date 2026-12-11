@@ -537,7 +537,12 @@ class Systemd1Unit(dbus.service.Object):
 
     def update_state(self, status_dict):
         prev_active = getattr(self, 'active_state', None)
-        self._read_can_reload()
+        # PID 1's loaded config; the .svc on disk may say otherwise until the
+        # unit is stopped. A PID 1 that predates the key leaves the file read.
+        if 'can_reload' in status_dict and self.short_name != 'dbus':
+            self.can_reload = bool(status_dict['can_reload'])
+        else:
+            self._read_can_reload()
         self.pid = status_dict.get('pid', 0)
         self.raw_state = status_dict.get('state', 'UNKNOWN')
         self.restarts = status_dict.get('restarts', 0)
@@ -1113,7 +1118,7 @@ class Systemd1Manager(dbus.service.Object):
         if _is_bus_unit(name):
             _reload_dbus(lambda: reply(self._trigger_job_signals(name)), error)
             return
-        self.poll_and_update()
+        self.poll_and_update(force=True)     # can_reload as PID 1 holds it now
         unit = self.units.get(name)
         if unit is None:
             raise dbus.exceptions.DBusException(
@@ -1139,7 +1144,7 @@ class Systemd1Manager(dbus.service.Object):
     # `reload <svc>`, which re-read its config instead); like the systemctl
     # shim, never on "already reloading" or other errors
     def _reload_or_restart(self, name):
-        self.poll_and_update()
+        self.poll_and_update(force=True)     # can_reload as PID 1 holds it now
         unit = self.units.get(name)
         if unit is not None and unit.can_reload and unit.pid:
             out = schema_ctl('reload', svc_name(name))
