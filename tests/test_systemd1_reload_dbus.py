@@ -19,6 +19,8 @@ def check(name, ok):
 class Unit:
     def __init__(self, pid, can_reload):
         self.pid, self.can_reload = pid, can_reload
+    def _read_can_reload(self):
+        return self.can_reload
 
 
 class Mgr:
@@ -148,6 +150,20 @@ for body, drop, want in (("exec_reload=/bin/true\n", "", True), ("reload_signal=
     w = m.Systemd1Unit.__new__(m.Systemd1Unit)
     w.short_name = "x"
     check("CanReload for %r + drop-in %r is %s" % (body.strip(), drop.strip(), want), m.Systemd1Unit._read_can_reload(w) is want)
+
+# the same unit object sees a later edit (it used to cache the first answer forever)
+open(os.path.join(d, "x.svc"), "w").write("name=x\n")
+open(os.path.join(d, "x.conf"), "w").write("")
+w = m.Systemd1Unit.__new__(m.Systemd1Unit)
+w.short_name = "x"
+first = m.Systemd1Unit._read_can_reload(w)
+open(os.path.join(d, "x.svc"), "w").write("name=x\nreload_signal=HUP\n")
+check("CanReload follows an edit that adds reload_signal=",
+      first is False and m.Systemd1Unit._read_can_reload(w) is True)
+os.unlink(os.path.join(d, "x.conf"))
+open(os.path.join(d, "x.svc"), "w").write("name=x\nreload_signal=HUP\n")
+open(os.path.join(d, "x.conf"), "w").write("reload_signal=\n")
+check("CanReload follows a drop-in that clears it", m.Systemd1Unit._read_can_reload(w) is False)
 
 u = m.Systemd1Unit.__new__(m.Systemd1Unit)
 u.short_name = "dbus"
