@@ -48,8 +48,8 @@ There's no SBOM for the RPMs or the ISO yet.
 From v0.4.38 the installer ISO is built in CI. `iso.yml` runs [`distros/fedora-installer/build-iso.sh`](../distros/fedora-installer/README.md) on the tag, in a `fedora:44` container, over the Fedora 44 netinst pinned by its SHA-256. It checks the result with `check-iso.sh`, attests it, and keeps it. That ISO is the one the release test installs before the release is published, and the one `release.yml` attaches. If iso.yml ran more than once at the tag, `release.yml` refuses to guess: the ISO that was installed gets attached by hand, and that one is pinned.
 
 ```sh
-gh attestation verify schema-netinst44-installer-v0.4.38-<commit>.iso -R ajax80/schema-init \
-    --source-ref refs/tags/v0.4.38
+gh attestation verify schema-netinst44-installer-v0.4.39-<commit>.iso -R ajax80/schema-init \
+    --source-ref refs/tags/v0.4.39
 ```
 
 The output names `iso.yml` and the commit. Someone with write access to the repository could change the workflow itself, and the attestation would show that changed workflow. The ISO isn't checked for reproducibility. To check what went into it, build your own from the tag with `build-iso.sh` and compare what it installs.
