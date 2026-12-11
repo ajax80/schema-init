@@ -397,6 +397,7 @@ def seat_auth(nodes):
 
 def test_revoke_failure_is_obligation():
     nodes = mknodes('oblig', 3)
+    subprocess.run(['setfacl', '-m', 'u:1001:rw'] + nodes, check=True)   # 1001 holds them
     auth = seat_auth(nodes)
     with FakeSetfacl(fail=[nodes[1]]):
         failed = auth.revoke_uid(1001, time.monotonic() + 1.0)
@@ -1488,6 +1489,7 @@ def _handoff_rig():
     b.live = set()
     r.co.vt_owner = {2: '110'}
     r.co.obligations.add_acl_revoke(1002, r.card)
+    subprocess.run(['setfacl', '-m', 'u:1002:rw', r.card], check=True)   # the entry it owes
     return r, a, b
 
 
@@ -1657,6 +1659,24 @@ def test_unadopted_vt_fd_keeps_shared_vt_mediated():
         r.close()
 
 
+def test_failed_revoke_without_entry_owes_nothing():
+    node = os.path.join(TMP, 'aclnode')
+    open(node, 'w').close()
+    other = os.getuid() + 4242
+    subprocess.run(['setfacl', '-m', 'u:%d:rw' % other, node], check=True)
+    auth = L.SeatAuth('seat0')
+    auth.nodes = lambda: [node]
+    with Patch(L, setfacl_batch=lambda op, uid, nodes, dl: list(nodes)):
+        auth.revoke_uid(other + 1, time.monotonic() + 1)     # no entry for this uid
+        auth.revoke_uid(other, time.monotonic() + 1)         # has one
+    owed = auth.obligations.acl_revokes()
+    check('revoke: a failed revoke owes only where the uid has an ACL entry (VT matrix case 14)',
+          owed == {(other, node)}, repr(owed))
+    check('acl: entry lookup reads the node\'s POSIX ACL',
+          L.acl_has_uid(node, other) is True and L.acl_has_uid(node, other + 1) is False
+          and L.acl_has_uid(node + '.missing', other) is None)
+
+
 def test_target_versions_parse():
     check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
           L.target_handoff_versions(_target({1, 2})) == {1, 2}
@@ -1807,6 +1827,7 @@ TESTS = [
     test_deactivate_drops_master_on_unready_drm,
     test_master_obligation_resolves_when_not_master,
     test_unadopted_vt_fd_keeps_shared_vt_mediated,
+    test_failed_revoke_without_entry_owes_nothing,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,

@@ -700,6 +700,20 @@ def _setfacl(args, deadline):
         return False
 
 
+# Does `node`'s access ACL have an entry for `uid`? None when it can't be read:
+# callers treat that as "may have one" and fail closed.
+def acl_has_uid(node, uid):
+    try:
+        raw = os.getxattr(node, 'system.posix_acl_access')
+    except OSError as e:
+        return False if e.errno == errno.ENODATA else None
+    for off in range(4, len(raw) - 7, 8):
+        tag, _perm, ident = struct.unpack_from('<HHI', raw, off)
+        if tag == 0x02 and ident == uid:        # ACL_USER
+            return True
+    return False
+
+
 # One ACL step = one absolute deadline: every subprocess gets only what's left,
 # so a hung or slow setfacl can't hold a VT switch past the budget. A failed
 # batch falls back to per-node calls to name exactly the nodes that failed;
@@ -835,7 +849,7 @@ class Obligations:
             for u, nodes in by_uid.items():
                 bad = set(setfacl_batch('revoke', u, sorted(nodes), deadline))
                 for n in nodes:
-                    if n not in bad:
+                    if n not in bad or acl_has_uid(n, u) is False:
                         self._acl.discard((u, n))
                         if auth is not None:
                             auth.granted.get(u, set()).discard(n)
@@ -942,7 +956,9 @@ class SeatAuth:
                          | self.granted.get(uid, set()))
         failed = setfacl_batch('revoke', uid, targets, deadline)
         for n in targets:
-            if n in failed:
+            # a uid with no entry has nothing to revoke: a failure there is
+            # not an obligation, or it would withhold the node from everyone
+            if n in failed and acl_has_uid(n, uid) is not False:
                 self.obligations.add_acl_revoke(uid, n)
             else:
                 self.obligations.resolve_acl_revoke(uid, n)
