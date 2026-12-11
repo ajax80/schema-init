@@ -16,15 +16,15 @@ You need the [GitHub CLI](https://cli.github.com/) (`gh`) for the attestation ch
 Each release from v0.4.38 on carries `schema-init-<version>.tar.gz`, the three debs (`amd64`, `arm64`, `armhf`), an SBOM and a `.buildinfo` for each deb, and `SHA256SUMS` over every file on the release.
 
 ```sh
-gh release download v0.4.38 -R ajax80/schema-init
+gh release download v0.4.39 -R ajax80/schema-init
 sha256sum -c SHA256SUMS                       # every file matches the list
-gh attestation verify schema-init-0.4.38.tar.gz -R ajax80/schema-init
-gh attestation verify schema-init_0.4.38-1_arm64.deb -R ajax80/schema-init
+gh attestation verify schema-init-0.4.39.tar.gz -R ajax80/schema-init
+gh attestation verify schema-init_0.4.39-1_arm64.deb -R ajax80/schema-init
 ```
 
-A passing `gh attestation verify` means the file was built by a workflow in `ajax80/schema-init`. Add `--source-ref refs/tags/v0.4.38` to also require that it was built from that tag. Its output names the workflow (`deb.yml` for the debs, `release.yml` for the tarball and `SHA256SUMS`) and the commit.
+A passing `gh attestation verify` means the file was built by a workflow in `ajax80/schema-init`. Add `--source-ref refs/tags/v0.4.39` to also require that it was built from that tag. Its output names the workflow (`deb.yml` for the debs, `release.yml` for the tarball and `SHA256SUMS`) and the commit.
 
-- **The tarball** is `git archive` of the tag, gzipped with `gzip -n`, so you can rebuild it from a clone and compare: `git archive --format=tar --prefix=schema-init-0.4.38/ v0.4.38 | gzip -n -9 | sha256sum`. A different `gzip` version can compress differently. If the hash differs, compare the uncompressed tar instead: `gunzip -c schema-init-0.4.38.tar.gz | sha256sum`.
+- **The tarball** is `git archive` of the tag, gzipped with `gzip -n`, so you can rebuild it from a clone and compare: `git archive --format=tar --prefix=schema-init-0.4.39/ v0.4.39 | gzip -n -9 | sha256sum`. A different `gzip` version can compress differently. If the hash differs, compare the uncompressed tar instead: `gunzip -c schema-init-0.4.39.tar.gz | sha256sum`.
 - **The debs** are the ones `deb.yml` built and tested at the tag, the same bytes the stable apt channel serves. They aren't rebuilt for the release.
 
 ## The SBOM
@@ -37,7 +37,7 @@ A passing `gh attestation verify` means the file was built by a workflow in `aja
 Each SBOM is also attested against its deb, so you can check that it describes that file:
 
 ```sh
-gh attestation verify schema-init_0.4.38-1_arm64.deb -R ajax80/schema-init \
+gh attestation verify schema-init_0.4.39-1_arm64.deb -R ajax80/schema-init \
     --predicate-type https://spdx.dev/Document/v2.3
 ```
 
@@ -48,8 +48,8 @@ There's no SBOM for the RPMs or the ISO yet.
 From v0.4.38 the installer ISO is built in CI. `iso.yml` runs [`distros/fedora-installer/build-iso.sh`](../distros/fedora-installer/README.md) on the tag, in a `fedora:44` container, over the Fedora 44 netinst pinned by its SHA-256. It checks the result with `check-iso.sh`, attests it, and keeps it. That ISO is the one the release test installs before the release is published, and the one `release.yml` attaches. If iso.yml ran more than once at the tag, `release.yml` refuses to guess: the ISO that was installed gets attached by hand, and that one is pinned.
 
 ```sh
-gh attestation verify schema-netinst44-installer-v0.4.38-<commit>.iso -R ajax80/schema-init \
-    --source-ref refs/tags/v0.4.38
+gh attestation verify schema-netinst44-installer-v0.4.39-<commit>.iso -R ajax80/schema-init \
+    --source-ref refs/tags/v0.4.39
 ```
 
 The output names `iso.yml` and the commit. Someone with write access to the repository could change the workflow itself, and the attestation would show that changed workflow. The ISO isn't checked for reproducibility. To check what went into it, build your own from the tag with `build-iso.sh` and compare what it installs.

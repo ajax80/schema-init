@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.38
+Version:        0.4.39
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -597,6 +597,35 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Thu Dec 10 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.39-1
+- Idle wake-ups (#644): the init stack now idles at stock systemd's rate
+  (DBox A/B: 2.10 vs 2.21 ctxt/s; was 6.15 vs 2.14):
+- schema-logind is event-driven: inotify on the session, udev and linger
+  dirs, POLLPRI on the active VT, a SIGCHLD self-pipe and one deadline
+  timer replace the 250 ms poll; a 10 s reconcile stays the safety net,
+  and any misbehaving source drops back to the old tick (#659)
+- PID 1 FUTEX_WAKEs the shm seq after each change; schema-systemd1 sleeps
+  on it and spawns schema-ctl status only when seq moved, with a 30 s full
+  poll as a net (#662, #664)
+- status --json reports can_reload from the config PID 1 loaded, and
+  systemd1's CanReload follows it instead of caching the file once (#663)
+- Memory survival policy: a stall counts only when memory is short, a
+  separate memory latch with hysteresis and a 30 s minimum hold, and only
+  PID 1's own reclaim window is trusted (#651, #652)
+- Config parity with the stock boot: fstab options on /, tmp.mount, no
+  stacked /run, zram from zram-generator.conf, binfmt.d (#653); /tmp is
+  mounted before sysprep lays it out (#656)
+- init: apply the RTC timescale from /etc/adjtime at boot, so a
+  LOCAL-clock machine no longer starts hours off and fires calendar timers
+  on chronyd's step (#657)
+- session: run system XDG autostart entries, export kwin's real X display
+  (not the Xwayland init display), no polling in the session runner or
+  plasma watchdog (#641, #648, #650, #661)
+- selinux: the relabel mark ships in the core package (#642)
+- schema-analyze records desktop-session milestones per boot (#660)
+- bench: A/B boot bench hardened, desktop readiness probe, record v2,
+  boot-entry preflight (#645, #646, #649, #654, #655, #658)
+
 * Mon Dec 07 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.38-1
 - Security hardening from an external adversarial review (11-30 deep pass
   and its follow-ups), each fix mutation-tested and run on hardware:
