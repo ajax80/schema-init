@@ -6,7 +6,10 @@ import time
 import subprocess
 import json
 import re
+import ctypes
+import errno
 import gc
+import threading
 import mmap
 import struct
 import resource
@@ -72,6 +75,78 @@ class ShmSeq:
             self.mm.close()
             self.mm = None
         return None
+
+
+# PID 1 FUTEX_WAKEs seq after each bump, so a thread can sleep on it and the
+# loop need not tick each second. Until a wake is seen (a PID 1 that predates
+# it never sends one) the thread re-reads seq each second, as the tick did.
+SEQ_WAIT_S = FULL_POLL_S
+SWEEP_S = 5          # the fd/conn sweeps when woken by events, not a 1 s tick
+_FUTEX_WAIT = 0      # shared (not FUTEX_PRIVATE_FLAG): the waker is PID 1
+
+
+class _Timespec(ctypes.Structure):
+    _fields_ = [('tv_sec', ctypes.c_long), ('tv_nsec', ctypes.c_long)]
+
+
+class SeqWaiter:
+    def __init__(self, notify_fd, path=None):
+        self.notify_fd = notify_fd
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        libc.syscall.restype = ctypes.c_long
+        # without argtypes ctypes passes ints as C int and cuts the address
+        libc.syscall.argtypes = [ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32,
+                                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        self.libc = libc
+        self.nr = {'x86_64': 202, 'aarch64': 98, 'armv7l': 240, 'armv6l': 240}.get(os.uname().machine)
+        if self.nr is None:
+            raise OSError('no futex syscall number for ' + os.uname().machine)
+        fd = os.open(path or SHM_PATH, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            addr = libc.mmap(None, 8, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+        finally:
+            os.close(fd)
+        if addr in (None, ctypes.c_void_p(-1).value):
+            raise OSError(ctypes.get_errno(), 'mmap shm')
+        self.magic = ctypes.c_uint32.from_address(addr)
+        self.seq = ctypes.c_uint32.from_address(addr + 4)
+        self.seq_addr = addr + 4
+        if self.magic.value != SHM_MAGIC:
+            raise OSError('shm layout %#x' % self.magic.value)
+        self.proven = False
+
+    def _wait(self, val, secs):
+        ts = _Timespec(int(secs), int((secs - int(secs)) * 1e9))
+        r = self.libc.syscall(self.nr, self.seq_addr, _FUTEX_WAIT, val,
+                              ctypes.addressof(ts), None, 0)
+        return 0 if r == 0 else ctypes.get_errno()
+
+    def _notify(self):
+        try:
+            os.write(self.notify_fd, b'.')
+        except BlockingIOError:
+            pass                    # a wake is already pending
+
+    def run(self):
+        seen = self.seq.value
+        while self.magic.value == SHM_MAGIC:
+            err = self._wait(seen, SEQ_WAIT_S if self.proven else 1.0)
+            now = self.seq.value
+            if now == seen:
+                continue            # timeout, EINTR or a spurious wake
+            if err == 0:
+                self.proven = True
+            elif err == errno.ETIMEDOUT:
+                self.proven = False  # moved with no wake: PID 1 does not send them
+            seen = now
+            self._notify()
+        self._notify()              # layout changed under us: the loop takes over
+
+    def start(self):
+        threading.Thread(target=self.run, name='seq-waiter', daemon=True).start()
 
 
 # Unit names reach schema_ctl() from D-Bus callers (any local client on the
@@ -620,6 +695,7 @@ class Systemd1Manager(dbus.service.Object):
         self._poll_cache_sec = 0.8
         self._shm = ShmSeq()
         self._seen_seq = None
+        self._kick = None
         self._priv_server = None
         # Overlay on PID 1's environment for SetEnvironment/UnsetEnvironment.
         # schema-init is the real spawner and we cannot mutate /proc/1/environ,
@@ -708,6 +784,25 @@ class Systemd1Manager(dbus.service.Object):
                 unit.remove_from_connection()
 
         return True
+
+    # seq moved: poll now, or when the read-path cache lets us, so a change
+    # landing inside _poll_cache_sec is not dropped
+    def _on_seq(self, fd, cond):
+        try:
+            os.read(fd, 64)
+        except BlockingIOError:
+            pass
+        wait = self._poll_cache_sec - (time.monotonic() - self._last_poll)
+        if wait <= 0:
+            self.poll_and_update()
+        elif self._kick is None:
+            self._kick = GLib.timeout_add(int(wait * 1000) + 1, self._kicked)
+        return True
+
+    def _kicked(self):
+        self._kick = None
+        self.poll_and_update()
+        return False
 
     def tick(self):
         self.poll_and_update()
@@ -1292,8 +1387,21 @@ def main():
 
     loop = GLib.MainLoop()
 
-    # 1 s tick; it spawns schema-ctl only when PID 1's seq moved (or FULL_POLL_S)
-    GLib.timeout_add(1000, manager.tick)
+    # The tick spawns schema-ctl only when PID 1's seq moved (or FULL_POLL_S).
+    # With a seq waiter it only sweeps, every SWEEP_S; without one it is the
+    # 1 s poll it always was.
+    tick_ms = 1000
+    rfd, wfd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        SeqWaiter(wfd).start()
+        GLib.io_add_watch(rfd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, manager._on_seq)
+        tick_ms = SWEEP_S * 1000
+        print("systemd1: waiting on PID 1's shm seq")
+    except (OSError, AttributeError) as e:
+        os.close(rfd)
+        os.close(wfd)
+        print(f"systemd1: no seq waiter ({e}); 1 s poll", file=sys.stderr)
+    GLib.timeout_add(tick_ms, manager.tick)
 
     def shutdown_handler(sig, frame):
         print(f"systemd1: Received signal {sig}, shutting down...")

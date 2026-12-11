@@ -40,6 +40,8 @@
 #include <grp.h>
 #include <sys/inotify.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <linux/watchdog.h>
 #include <dirent.h>
 #include <mntent.h>
@@ -2143,7 +2145,13 @@ static void shm_update(void) {
     }
     if (shm_ptr->group_count != grp_count) { shm_ptr->group_count = grp_count; changed = 1; }
     if (shm_ptr->system_state != last_sys) { last_sys = shm_ptr->system_state; changed = 1; }
-    if (changed) shm_ptr->seq++;
+    if (changed) {
+        shm_ptr->seq++;
+        /* Readers block in FUTEX_WAIT on seq instead of polling it (#644);
+         * a shared futex on the shm file, so a wake with no waiter is one
+         * cheap syscall. */
+        syscall(SYS_futex, &shm_ptr->seq, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    }
 }
 
 /* ── runtime control socket ─────────────────────────────────────────── */

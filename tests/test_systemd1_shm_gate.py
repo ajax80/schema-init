@@ -105,5 +105,46 @@ m.subprocess.run = fake_run
 step(mgr)
 check('failed read: next tick polls again with seq still', spawns[0] == 3, str(spawns[0]))
 
+# -- SeqWaiter: sleeps on seq as a futex, woken by PID 1's FUTEX_WAKE -------
+import ctypes, mmap, threading, time as _t
+real_mono = __import__('time').perf_counter
+
+def waiter_case(wake):
+    path = os.path.join(TMP, 'w%d' % wake)
+    with open(path, 'wb') as f:
+        f.write(struct.pack('<II', m.SHM_MAGIC, 1) + b'\0' * 56)
+    rfd, wfd = os.pipe2(os.O_NONBLOCK)
+    w = m.SeqWaiter(wfd, path)
+    w.start()
+    rw = open(path, 'r+b'); mm = mmap.mmap(rw.fileno(), 8)
+    buf = (ctypes.c_char * 8).from_buffer(mm)
+    lat = []
+    for seq in (2, 3, 4):
+        real_sleep(0.3)
+        struct.pack_into('<I', mm, 4, seq)
+        t = real_mono()
+        if wake:
+            w.libc.syscall(w.nr, ctypes.addressof(buf) + 4, 1, 0x7fffffff, None, None, 0)
+        while real_mono() - t < 3:
+            try:
+                if os.read(rfd, 64):
+                    break
+            except BlockingIOError:
+                real_sleep(0.005)
+        lat.append(real_mono() - t)
+    struct.pack_into('<I', mm, 0, 0)        # layout gone: the thread must exit
+    w.libc.syscall(w.nr, ctypes.addressof(buf) + 4, 1, 0x7fffffff, None, None, 0)
+    real_sleep(0.1)
+    del buf; mm.close(); rw.close()
+    return w, lat
+
+real_sleep = __import__('time').sleep
+w, lat = waiter_case(True)
+check('waiter: PID 1 wake notifies at once', max(lat) < 0.1, '%r' % lat)
+check('waiter: a seen wake proves PID 1 sends them', w.proven)
+w, lat = waiter_case(False)
+check('waiter: no wakes (older PID 1) still notices within ~1 s', max(lat) < 1.6, '%r' % lat)
+check('waiter: never proven without a wake', not w.proven)
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
