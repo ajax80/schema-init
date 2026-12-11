@@ -713,12 +713,24 @@ def setfacl_batch(op, uid, nodes, deadline):
     return failed
 
 
+FAST_RETRY_MS = 100
+FAST_RETRY_WINDOW_S = 5.0
+
+
 class Obligations:
-    """A seat's security obligations: kept until verified resolved, across
-    generations, session end and re-exec. Never dropped to make progress."""
+    """A seat's security obligations and its pending work.
+
+    Obligations (a revoke that did not land) are kept until verified
+    resolved, across generations, session end and re-exec: never dropped to
+    make progress. Pending work (a grant, SET_MASTER, reopen or resume still
+    owed to the incoming session) is bound to the generation that wanted it
+    and dropped as soon as ownership moves on."""
 
     def __init__(self):
-        self._acl = set()       # (uid, node): a revoke that did not land
+        self._acl = set()       # (uid, node)
+        self._evdev = {}        # (sid, key) -> fd we own and must revoke, or None (lost)
+        self._master = set()    # (sid, key): DROP_MASTER failed on the session's held fd
+        self._work = []         # {'gen', 'kind', 'sid', 'target'}
 
     def add_acl_revoke(self, uid, node):
         self._acl.add((uid, node))
@@ -729,8 +741,115 @@ class Obligations:
     def acl_revokes(self):
         return set(self._acl)
 
+    # The obligation takes ownership of the fd: the session forgets it (its
+    # device becomes None) so a retake or session end can't close it before
+    # the revoke lands.
+    def add_evdev_revoke(self, sid, key, fd):
+        old = self._evdev.get((sid, tuple(key)))
+        if old is not None and old != fd:
+            try:
+                os.close(old)
+            except OSError:
+                pass
+        self._evdev[(sid, tuple(key))] = fd
+
+    def add_drop_master(self, sid, key):
+        self._master.add((sid, tuple(key)))
+
+    def resolve_master_for(self, sid):
+        self._master = {m for m in self._master if m[0] != sid}
+
+    def add_work(self, gen, kind, sid, target):
+        self._work.append({'gen': gen, 'kind': kind, 'sid': sid, 'target': target})
+
+    def drop_stale_work(self, gen):
+        self._work = [w for w in self._work if w['gen'] >= gen]
+
+    def drop_work_for(self, sid):
+        self._work = [w for w in self._work if w['sid'] != sid]
+
+    def work(self):
+        return list(self._work)
+
+    def security(self):
+        out = [{'kind': 'acl_revoke', 'uid': u, 'node': n} for u, n in sorted(self._acl)]
+        out += [{'kind': 'evdev_revoke', 'sid': sid, 'key': list(k), 'fd': fd}
+                for (sid, k), fd in sorted(self._evdev.items())]
+        out += [{'kind': 'drop_master', 'sid': sid, 'key': list(k)}
+                for sid, k in sorted(self._master)]
+        return out
+
+    def conflicts_device(self, sid, uid, key, node):
+        key = tuple(key)
+        if any(u != uid and n == node for u, n in self._acl):
+            return True
+        if any(s != sid and k == key for s, k in self._evdev):
+            return True
+        return any(s != sid and k == key for s, k in self._master)
+
     def empty(self):
-        return not self._acl
+        return not (self._acl or self._evdev or self._master)
+
+    def retry(self, lookup, auth):
+        """Retry every security obligation once; `lookup(sid)` is the live
+        session or None. Returns True while anything is left."""
+        by_uid = {}
+        for u, n in self._acl:
+            if not os.path.exists(n):
+                self._acl.discard((u, n))
+            else:
+                by_uid.setdefault(u, []).append(n)
+        if by_uid:
+            deadline = time.monotonic() + ACL_STEP_BUDGET_S
+            for u, nodes in by_uid.items():
+                bad = set(setfacl_batch('revoke', u, sorted(nodes), deadline))
+                for n in nodes:
+                    if n not in bad:
+                        self._acl.discard((u, n))
+                        if auth is not None:
+                            auth.granted.get(u, set()).discard(n)
+        for (sid, key), fd in list(self._evdev.items()):
+            if fd is None:
+                # lost across a re-exec: nothing left to revoke with, so it
+                # stands until the session whose client held it is gone
+                if lookup(sid) is None:
+                    del self._evdev[(sid, key)]
+                continue
+            if evdev_revoke(fd).ok:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                del self._evdev[(sid, key)]
+        for sid, key in list(self._master):
+            sess = lookup(sid)
+            fd = sess.devices.get(key) if sess is not None else None
+            if fd is None or drm_drop_master(fd).ok:
+                self._master.discard((sid, key))
+        return not self.empty()
+
+    def to_json(self):
+        return self.security()
+
+    @classmethod
+    def from_json(cls, blob, fd_check=None):
+        fd_check = fd_check or fd_matches_device
+        ob = cls()
+        for d in blob or ():
+            kind = d.get('kind')
+            if kind == 'acl_revoke':
+                ob._acl.add((int(d['uid']), d['node']))
+            elif kind == 'evdev_revoke':
+                key = tuple(int(x) for x in d['key'])
+                fd = d.get('fd')
+                if fd is not None and fd_check(fd, *key):
+                    os.set_inheritable(fd, False)
+                else:
+                    fd = None
+                ob._evdev[(str(d['sid']), key)] = fd
+            elif kind == 'drop_master':
+                ob._master.add((str(d['sid']), tuple(int(x) for x in d['key'])))
+        return ob
 
 
 class SeatAuth:
@@ -2102,6 +2221,8 @@ class SessionRegistry:
         self._derived = {}      # path -> last content written
         self._last_vt = None
         self.auth = {}               # seat_id -> SeatAuth
+        self._recovery_timer = None
+        self._recovery_started = 0.0
         self.supervisors = None      # UserSupervisors, attached by main()
         self._supervisor_deadline = None   # monotonic, from the last reconcile
         # A sync outside the reconciler (a lookup, a D-Bus call). EventDriver
@@ -2410,6 +2531,39 @@ class SessionRegistry:
     def _grant_on_acquire(self, obj, fg):
         if obj.record.seat and obj.vtnr and fg == obj.vtnr:
             self._reconcile_uaccess(obj.record.seat, obj.record.uid, force=True)
+
+    # -- recovery: obligations and pending work ------------------------------
+
+    def recovery_owed(self):
+        return any(not a.obligations.empty() or a.obligations.work()
+                   for a in self.auth.values())
+
+    def retry_recovery(self):
+        for auth in list(self.auth.values()):
+            try:
+                auth.obligations.retry(self.get, auth)
+            except Exception as e:
+                print(f"login1-stub: recovery retry failed on {auth.seat_id}: {e!r}",
+                      file=sys.stderr)
+        for c in getattr(self, 'coordinators', {}).values():
+            c.retry_work()
+        return self.recovery_owed()
+
+    # Fast retries (FAST_RETRY_MS) for FAST_RETRY_WINDOW_S after a failure,
+    # then only the existing RECONCILE_S safety net: no timer at all while
+    # nothing is owed (#644's idle cost).
+    def schedule_recovery(self):
+        if self._recovery_timer is not None or not self.recovery_owed():
+            return
+        self._recovery_started = time.monotonic()
+        self._recovery_timer = GLib.timeout_add(FAST_RETRY_MS, self._fast_retry)
+
+    def _fast_retry(self):
+        owed = self.retry_recovery()
+        if owed and time.monotonic() - self._recovery_started < FAST_RETRY_WINDOW_S:
+            return True
+        self._recovery_timer = None
+        return False
 
     def _reconcile_uaccess(self, seat_id, active_uid, force=False):
         auth = self.auth.get(seat_id)
@@ -2823,6 +2977,11 @@ class EventDriver:
             self.sync_now()
         except Exception as e:
             print('login1-stub: reconcile failed: %r' % e, file=sys.stderr)
+        try:
+            if self.registry.recovery_owed():
+                self.registry.retry_recovery()
+        except Exception as e:
+            print('login1-stub: recovery failed: %r' % e, file=sys.stderr)
         if self.mode == 'event' and time.monotonic() - self._reported >= REPORT_S:
             self._reported = time.monotonic()
             print('login1-stub: event counters %s' % self._report())

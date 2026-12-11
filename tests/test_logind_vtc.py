@@ -424,6 +424,152 @@ def test_vanished_node_resolves_obligation():
           and any(nodes[0] in c for c in grants), repr(grants))
 
 
+
+# -- Task 3: obligations and recovery ----------------------------------------
+
+def test_obligation_survives_gen_and_session_end():
+    reg, obj = one_session('41')
+    try:
+        auth = reg.auth.setdefault('seat0', L.SeatAuth('seat0'))
+        n = mknodes('surv', 1)[0]
+        auth.obligations.add_acl_revoke(1001, n)
+        auth.obligations.add_work(4, 'grant', '41', n)
+        auth.obligations.drop_stale_work(7)
+        clear_sessions()
+        reg.sync()                       # session 41 ends
+        sec = auth.obligations.security()
+        check('obligation: survives generations and session end (case 30)',
+              {'kind': 'acl_revoke', 'uid': 1001, 'node': n} in sec
+              and auth.obligations.work() == [], repr((sec, auth.obligations.work())))
+    finally:
+        teardown(reg)
+
+
+def test_work_dropped_on_gen():
+    ob = L.Obligations()
+    ob.add_work(4, 'grant', '41', '/dev/x')
+    ob.add_work(5, 'resume', '41', [226, 0])
+    ob.drop_stale_work(5)
+    check('work: older generations dropped, current kept',
+          [w['gen'] for w in ob.work()] == [5], repr(ob.work()))
+    ob.drop_work_for('41')
+    check('work: dropped for an ended session', ob.work() == [])
+
+
+def test_evdev_obligation_owns_and_closes_fd():
+    ob = L.Obligations()
+    fd = os.open('/dev/null', os.O_RDWR)
+    ob.add_evdev_revoke('41', (13, 64), fd)
+    faults({'EVIOCREVOKE': 'EIO'})
+    try:
+        ob.retry(lambda sid: None, None)
+        still = not ob.empty() and not fd_closed(fd)
+        faults(None)
+        with Patch(L.fcntl, ioctl=lambda *a: 0):
+            ob.retry(lambda sid: None, None)
+        check('evdev obligation: kept (fd open) while EVIOCREVOKE fails', still)
+        check('evdev obligation: a successful retry revokes, closes our fd and resolves',
+              ob.empty() and fd_closed(fd), repr(ob.security()))
+    finally:
+        faults(None)
+
+
+def test_drop_master_obligation_resolves_when_session_gone():
+    ob = L.Obligations()
+    ob.add_drop_master('41', (226, 0))
+    sess = type('S', (), {})()
+    sess.devices = {(226, 0): 99999}
+    faults({'DROP_MASTER': 'EIO'})
+    try:
+        ob.retry(lambda sid: sess, None)
+        kept = not ob.empty()
+        ob.retry(lambda sid: None, None)
+        check('drop_master obligation: kept while the session holds the fd and the ioctl fails',
+              kept)
+        check('drop_master obligation: resolved once the session (and its fd) is gone', ob.empty())
+    finally:
+        faults(None)
+
+
+def test_conflicts_device():
+    ob = L.Obligations()
+    ob.add_acl_revoke(1001, '/dev/dri/card0')
+    ob.add_evdev_revoke('41', (13, 64), os.open('/dev/null', os.O_RDWR))
+    ob.add_drop_master('41', (226, 0))
+    c = [ob.conflicts_device('42', 1002, (226, 0), '/dev/dri/card0'),
+         ob.conflicts_device('42', 1002, (13, 64), '/dev/input/event0'),
+         ob.conflicts_device('42', 1001, (226, 1), '/dev/dri/card0'),
+         ob.conflicts_device('41', 1001, (13, 64), '/dev/input/event0'),
+         ob.conflicts_device('42', 1002, (13, 65), '/dev/input/event1')]
+    check('gate: other uid revoke, other session evdev/master conflict; own and unrelated do not',
+          c == [True, True, False, False, False], repr(c))
+
+
+def _sources():
+    ctx = GLib.MainContext.default()
+    return ctx
+
+
+def test_recovery_after_fast_window():
+    reg, obj = one_session('43')
+    clock = [1000.0]
+    fd = os.open('/dev/null', os.O_RDWR)
+    try:
+        auth = reg.auth.setdefault('seat0', L.SeatAuth('seat0'))
+        auth.obligations.add_evdev_revoke('43', (13, 64), fd)
+        faults({'EVIOCREVOKE': 'EIO'})
+        with Patch(L.time, monotonic=lambda: clock[0]):
+            reg.schedule_recovery()
+            tid = reg._recovery_timer
+            armed = tid is not None
+            while reg._recovery_timer is not None and clock[0] < 1010:
+                clock[0] += L.FAST_RETRY_MS / 1000
+                if not reg._fast_retry():
+                    reg._recovery_timer = None
+            stopped = reg._recovery_timer is None and clock[0] < 1000 + L.FAST_RETRY_WINDOW_S + 1
+            if tid:
+                GLib.source_remove(tid)
+            clock[0] = 1008.0
+            faults(None)
+            with Patch(L.fcntl, ioctl=lambda *a: 0):
+                reg.retry_recovery()           # what EventDriver._on_reconcile calls
+        check('recovery: fast retry armed, then stops after the window', armed and stopped,
+              'clock=%.1f' % clock[0])
+        check('recovery: the safety-net tick recovers at ~8 s (case 26)',
+              auth.obligations.empty() and fd_closed(fd))
+    finally:
+        faults(None)
+        teardown(reg)
+
+
+def test_no_timer_when_clean():
+    reg, obj = one_session('44')
+    try:
+        reg.schedule_recovery()
+        check('recovery: nothing owed, no timer', reg._recovery_timer is None)
+    finally:
+        teardown(reg)
+
+
+def test_obligations_json_roundtrip():
+    ob = L.Obligations()
+    good = os.open('/dev/null', os.O_RDWR)
+    ob.add_acl_revoke(1001, '/dev/dri/card0')
+    ob.add_evdev_revoke('41', (1, 3), good)
+    ob.add_evdev_revoke('42', (13, 66), 99998)
+    ob.add_drop_master('41', (226, 0))
+    blob = json.loads(json.dumps(ob.to_json()))
+    back = L.Obligations.from_json(blob)
+    sec = back.security()
+    kinds = sorted((d['kind'], d.get('sid')) for d in sec)
+    ev = [d for d in sec if d['kind'] == 'evdev_revoke']
+    check('obligations: JSON round trip keeps every record',
+          kinds == [('acl_revoke', None), ('drop_master', '41'),
+                    ('evdev_revoke', '41'), ('evdev_revoke', '42')], repr(kinds))
+    check('obligations: an fd that is not the claimed device is kept fd-less, never fstat(None)',
+          sorted((d['sid'], d['fd'] is None) for d in ev) == [('41', False), ('42', True)], repr(ev))
+
+
 TESTS = [
     test_outcomes_report_errno,
     test_fault_file_injects,
@@ -439,6 +585,14 @@ TESTS = [
     test_grant_withholds_conflicting_node,
     test_reconcile_never_chooses_uid,
     test_vanished_node_resolves_obligation,
+    test_obligation_survives_gen_and_session_end,
+    test_work_dropped_on_gen,
+    test_evdev_obligation_owns_and_closes_fd,
+    test_drop_master_obligation_resolves_when_session_gone,
+    test_conflicts_device,
+    test_recovery_after_fast_window,
+    test_no_timer_when_clean,
+    test_obligations_json_roundtrip,
 ]
 
 
