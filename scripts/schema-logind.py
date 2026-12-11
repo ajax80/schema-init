@@ -1783,8 +1783,8 @@ class SessionRegistry:
         self._seat_enum_due = {}     # seat_id -> monotonic a deferred enumeration is owed at
         self.supervisors = None      # UserSupervisors, attached by main()
         self._supervisor_deadline = None   # monotonic, from the last reconcile
-        # A lookup's own sync; EventDriver routes it through sync_now so a
-        # deadline that sync leaves owed gets its timer.
+        # A sync outside the reconciler (a lookup, a D-Bus call). EventDriver
+        # swaps in one that also arms the deadline that sync may leave owed.
         self.resync = self.sync
 
     # -- lookup --------------------------------------------------------------
@@ -2410,7 +2410,7 @@ class EventDriver:
             self.enter_legacy('event setup failed: %s' % e)
             return self.mode
         self.mode = 'event'
-        self.registry.resync = self.sync_now
+        self.registry.resync = self.resync
         self._sources['inotify'] = GLib.io_add_watch(
             self._ino.fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_inotify)
         # IO_IN never: a sysfs attribute is always readable
@@ -2570,6 +2570,13 @@ class EventDriver:
         wait = SYNC_GAP_MS - (time.monotonic() - self._last_sync) * 1000
         self._idle = (GLib.idle_add(self._run_idle) if wait <= 0
                       else GLib.timeout_add(int(wait) + 1, self._run_idle))
+
+    # Not sync_now: a D-Bus caller must not read the VT, emit from inside its
+    # call, or count toward the convergence trip.
+    def resync(self):
+        self.registry.sync()
+        if self.mode == 'event':
+            self._arm_deadline()
 
     def _run_idle(self):
         self._idle = None
@@ -3063,7 +3070,7 @@ class Login1Manager(dbus.service.Object):
                 str(e), name='org.freedesktop.DBus.Error.InvalidArgs')
         print(f"login1-stub: SetUserLinger({target}, {bool(enable)})")
         if self.registry:
-            self.registry.sync()
+            self.registry.resync()
 
     @dbus.service.method('org.freedesktop.login1.Manager', in_signature='st', out_signature='')
     def ScheduleShutdown(self, shutdown_type, usec):
@@ -3303,7 +3310,7 @@ class Login1Manager(dbus.service.Object):
 
         print(f"login1-stub: CreateSession -> {sid} uid={uid} vtnr={vtnr} "
               f"service={service} class={class_} leader={pid}")
-        self.registry.sync()
+        self.registry.resync()
         return self._session_reply(sid, uid, seat_id, vtnr, False)
 
     def _session_reply(self, sid, uid, seat_id, vtnr, existing):
@@ -3343,7 +3350,7 @@ class Login1Manager(dbus.service.Object):
             print("login1-stub: schema-session-unregister failed: %s" % e,
                   file=sys.stderr)
         if reg:
-            reg.sync()
+            reg.resync()
 
     @dbus.service.method('org.freedesktop.login1.Manager', in_signature='u', out_signature='o')
     def GetSessionByPID(self, pid):

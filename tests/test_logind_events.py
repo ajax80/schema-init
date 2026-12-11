@@ -851,8 +851,11 @@ def test_resolve_resync_arms_deadline():
         # a retry the lookup's sync leaves owed must get a timer, as an event sync's does
         reg.next_deadline = lambda: time.monotonic() + 5
         leader.kill(); leader.wait()
+        syncs = d.counters['syncs']
         reg.find('12')
         check('minor: a lookup-triggered sync re-arms the deadline', d._deadline is not None)
+        check('minor: a lookup sync is not a reconcile (no VT read, no convergence count)',
+              d.counters['syncs'] == syncs, str(d.counters['syncs'] - syncs))
     finally:
         stop(d)
         for o in list(reg.sessions.values()):
