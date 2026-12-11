@@ -1,0 +1,14 @@
+#!/bin/sh
+# The matrix's setfacl, first on logind's PATH: logs every call, sleeps if
+# /run/vtc/setfacl-sleep says so, and fails the nodes /run/vtc/setfacl-fail
+# lists ("m NODE" fails grants, "x NODE" revokes, NODE * for all); the rest are applied.
+O=/run/vtc
+echo "$*" >> $O/setfacl.log
+[ -f $O/setfacl-sleep ] && sleep "$(cat $O/setfacl-sleep)"
+op=${1#-}; spec=$2; shift 2
+rc=0; good=""
+for n in "$@"; do
+    if [ -f $O/setfacl-fail ] && grep -qx -e "$op $n" -e "$op \*" $O/setfacl-fail; then rc=1; else good="$good $n"; fi
+done
+if [ -n "$good" ]; then /usr/sbin/setfacl -"$op" "$spec" $good || rc=1; fi
+exit $rc
