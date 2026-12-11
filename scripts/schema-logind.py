@@ -1375,7 +1375,7 @@ class Login1Session(dbus.service.Object):
             # same ACL-before-resume order as _on_vt_acquire (Charles VT-03)
             if self.before_resume is not None:
                 try:
-                    self.before_resume()
+                    self.before_resume(new_vt)
                 except Exception as e:
                     print(f"login1-stub: seat ACL before resume failed: {e!r}", file=sys.stderr)
             for (major, minor), fd in self.devices.items():
@@ -1551,8 +1551,10 @@ class Login1Session(dbus.service.Object):
         # every acquire. Only the session whose VT is now in front may ack,
         # take DRM master, resume or go active; a background one doing so
         # could win master before the real owner (Charles VT-01).
+        # Unknown (0): proceed, as before this check; refusing would leave the
+        # real owner black with nothing to retry it.
         fg = foreground_vt(self.vt_fd)
-        if fg != self.vtnr:
+        if fg and fg != self.vtnr:
             return True
         print(f"login1-stub: VT acquired — resuming {len(self.devices)} device(s)")
         self._reldisp(VT_ACKACQ)
@@ -1562,7 +1564,7 @@ class Login1Session(dbus.service.Object):
         # (the kernel console shows through). The sync would grant it too late.
         if self.before_resume is not None:
             try:
-                self.before_resume()
+                self.before_resume(fg)
             except Exception as e:
                 print(f"login1-stub: seat ACL before resume failed: {e!r}", file=sys.stderr)
         for (major, minor), fd in self.devices.items():
@@ -2050,7 +2052,7 @@ class SessionRegistry:
                 adopt = handoff if (handoff or {}).get(
                     'sid', LEGACY_SESSION_ID) == sid else None
                 obj = Login1Session(self.bus, rec, adopt, reexec=handoff is not None)
-                obj.before_resume = lambda o=obj: self._grant_on_acquire(o)
+                obj.before_resume = lambda fg, o=obj: self._grant_on_acquire(o, fg)
                 self.sessions[sid] = obj
                 self._sigs[sid] = rec.signature()
                 if self.manager:
@@ -2149,10 +2151,10 @@ class SessionRegistry:
                 body.append('DISPLAY=%s' % display)
             self._write_if_changed(USERS_DIR + '/%d' % uid, '\n'.join(body) + '\n')
 
-    def _grant_on_acquire(self, obj):
-        # SIGUSR2 reaches every mediated session's handler (one process, one
-        # signal), so only the session whose VT is actually in front grants.
-        if obj.record.seat and obj.vtnr and read_active_vt() == obj.vtnr:
+    # fg: the foreground VT the caller already decided on, so the resume and
+    # the grant can't disagree; 0 (unknown) grants nothing.
+    def _grant_on_acquire(self, obj, fg):
+        if obj.record.seat and obj.vtnr and fg == obj.vtnr:
             self._reconcile_uaccess(obj.record.seat, obj.record.uid, force=True)
 
     def _reconcile_uaccess(self, seat_id, active_uid, force=False):

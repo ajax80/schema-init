@@ -1048,7 +1048,7 @@ def test_background_acquire_touches_nothing():
     obj._drm_master = lambda *a, **k: calls.append('master')
     obj.ResumeDevice = lambda *a: calls.append('resume')
     obj._set_active = lambda a: calls.append('active=%s' % a)
-    obj.before_resume = lambda: calls.append('acl')
+    obj.before_resume = lambda fg: calls.append('acl')
     rfd = os.open('/dev/null', os.O_RDWR)
     obj.devices, obj.vt_fd = {(226, 1): rfd}, rfd
     real = L.read_active_vt
@@ -1060,6 +1060,11 @@ def test_background_acquire_touches_nothing():
         obj._on_vt_acquire()
         check('VT-01: the foreground session acks, grants, takes master, resumes, goes active',
               calls == ['ack', 'acl', 'master', 'resume', 'active=True'], repr(calls))
+        del calls[:]
+        L.read_active_vt = lambda: 0
+        obj._on_vt_acquire()
+        check('VT-01: an unreadable foreground still resumes (never leave the owner black)',
+              'resume' in calls and 'active=True' in calls, repr(calls))
     finally:
         L.read_active_vt = real
         obj.devices, obj.vt_fd = {}, None
@@ -1077,7 +1082,7 @@ def test_unmediated_resume_grants_first():
     reg.sync()
     obj = reg.sessions['19']
     order = []
-    obj.before_resume = lambda: order.append('acl')
+    obj.before_resume = lambda fg: order.append('acl')
     obj._drm_master = lambda *a, **k: None
     obj.ResumeDevice = lambda *a: order.append('resume')
     rfd = os.open('/dev/null', os.O_RDWR)
@@ -1123,7 +1128,28 @@ def test_seat_active_needs_the_front_vt():
         clear_sessions()
 
 
+
+def test_grant_uses_the_callers_foreground():
+    reg = L.SessionRegistry(private_bus())
+    got = []
+    reg._reconcile_uaccess = lambda seat, uid, **k: got.append(uid)
+    o = type('S', (), {})()
+    o.record = type('R', (), {'seat': 'seat0', 'uid': UID})()
+    o.vtnr = 1
+    real = L.read_active_vt
+    try:
+        L.read_active_vt = lambda: 0          # sysfs disagrees: must not matter
+        reg._grant_on_acquire(o, 1)
+        reg._grant_on_acquire(o, 2)
+        reg._grant_on_acquire(o, 0)
+        check('grant follows the foreground the resume decided on, unknown grants nothing',
+              got == [UID], repr(got))
+    finally:
+        L.read_active_vt = real
+
+
 TESTS = [
+    test_grant_uses_the_callers_foreground,
     test_background_acquire_touches_nothing,
     test_unmediated_resume_grants_first,
     test_seat_active_needs_the_front_vt,
