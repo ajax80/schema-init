@@ -25,6 +25,7 @@ import socket
 import pwd
 import glob
 import errno
+import collections
 
 def read_file_line(path):
     try:
@@ -340,6 +341,10 @@ VT_ACKACQ = 2
 VT_RELEASE_ACK_MS = 500
 DRM_IOCTL_SET_MASTER = 0x641E
 DRM_IOCTL_DROP_MASTER = 0x641F
+# master-only ioctl: EACCES = not master, EINVAL (magic 0) = master (libdrm drmIsMaster)
+DRM_IOCTL_AUTH_MAGIC = 0x40046402
+EVIOCREVOKE = 0x40044591
+INPUT_MAJOR = 13
 SESSION_IFACE = 'org.freedesktop.login1.Session'
 SEAT_IFACE = 'org.freedesktop.login1.Seat'
 MANAGER_IFACE = 'org.freedesktop.login1.Manager'
@@ -1103,6 +1108,75 @@ def vt_activate(vtnr):
         os.close(fd)
 
 
+Outcome = collections.namedtuple('Outcome', 'ok errno')
+OK = Outcome(True, 0)
+FAULTS_ENV = 'SCHEMA_LOGIND_FAULTS'
+
+
+# Test hook for the VM rig and unit tests: an errno to inject for a named
+# primitive. Re-read on every call so a rig can flip it live; production never
+# sets the env var.
+def fault(name):
+    path = os.environ.get(FAULTS_ENV)
+    if not path:
+        return 0
+    try:
+        with open(path) as f:
+            val = json.load(f).get(name)
+    except (OSError, ValueError, AttributeError):
+        return 0
+    if not val:
+        return 0
+    return getattr(errno, str(val), 0) or (int(val) if str(val).isdigit() else errno.EIO)
+
+
+def _ioctl_outcome(name, fd, req, arg=0):
+    err = fault(name)
+    if err:
+        return Outcome(False, err)
+    try:
+        fcntl.ioctl(fd, req, arg)
+        return OK
+    except OSError as e:
+        return Outcome(False, e.errno or errno.EIO)
+
+
+def drm_set_master(fd):
+    return _ioctl_outcome('SET_MASTER', fd, DRM_IOCTL_SET_MASTER)
+
+
+def drm_drop_master(fd):
+    return _ioctl_outcome('DROP_MASTER', fd, DRM_IOCTL_DROP_MASTER)
+
+
+def evdev_revoke(fd):
+    return _ioctl_outcome('EVIOCREVOKE', fd, EVIOCREVOKE)
+
+
+def drm_is_master(fd):
+    try:
+        fcntl.ioctl(fd, DRM_IOCTL_AUTH_MAGIC, struct.pack('I', 0))
+        return True
+    except OSError as e:
+        if e.errno == errno.EACCES:
+            return False
+        if e.errno == errno.EINVAL:
+            return True
+        return None
+
+
+def open_device(major, minor):
+    if major == INPUT_MAJOR:
+        err = fault('REOPEN')
+        if err:
+            return None, Outcome(False, err)
+    try:
+        return os.open(f"/dev/char/{major}:{minor}",
+                       os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK), OK
+    except OSError as e:
+        return None, Outcome(False, e.errno or errno.EIO)
+
+
 class Login1Session(dbus.service.Object):
     def __init__(self, bus, record, handoff=None, reexec=False):
         self.before_resume = None   # set by the registry: seat ACLs for this session
@@ -1110,7 +1184,10 @@ class Login1Session(dbus.service.Object):
         self.sid = record.sid
         self.path = session_path_for(self.sid)
         dbus.service.Object.__init__(self, bus, self.path)
+        # (major, minor) -> fd, or None: revoked and closed, still taken, reopened at acquire
         self.devices = {}
+        self.isolation_failed = set()
+        self.coordinator = None     # VTTransitionCoordinator, set by the registry
         # Unique bus name of the session's controller (TakeControl). Only it
         # gets device fds, as with real logind: with Yama ptrace_scope=1 a
         # same-uid process can't read the compositor's input, and handing it
@@ -1271,15 +1348,16 @@ class Login1Session(dbus.service.Object):
 
     def _drm_master(self, major, fd, acquire):
         """Drop or reacquire DRM master on a taken device. No-op for non-DRM."""
-        if major != DRM_MAJOR:
-            return
-        req = DRM_IOCTL_SET_MASTER if acquire else DRM_IOCTL_DROP_MASTER
-        try:
-            fcntl.ioctl(fd, req, 0)
-            print(f"login1-stub: {'SET' if acquire else 'DROP'}_MASTER ok on fd={fd}")
-        except Exception as e:
-            print(f"login1-stub: {'SET' if acquire else 'DROP'}_MASTER failed on "
-                  f"fd={fd}: {e}", file=sys.stderr)
+        if major != DRM_MAJOR or fd is None:
+            return OK
+        r = drm_set_master(fd) if acquire else drm_drop_master(fd)
+        word = 'SET' if acquire else 'DROP'
+        if r.ok:
+            print(f"login1-stub: {word}_MASTER ok on fd={fd}")
+        else:
+            print(f"login1-stub: {word}_MASTER failed on fd={fd}: {os.strerror(r.errno)}",
+                  file=sys.stderr)
+        return r
 
     def _set_active(self, active):
         if self.active == active:
@@ -1343,6 +1421,8 @@ class Login1Session(dbus.service.Object):
         except Exception:
             pass
         for fd in list(self.devices.values()):
+            if fd is None:
+                continue
             try:
                 os.close(fd)
             except OSError:
@@ -1730,23 +1810,57 @@ class Login1Session(dbus.service.Object):
         key = (major, minor)
         if key in self.devices:
             print(f"login1-stub: Device {major}:{minor} already taken, closing existing")
-            try:
-                os.close(self.devices.pop(key))
-            except Exception:
-                pass
+            old = self.devices.pop(key)
+            if old is not None:
+                try:
+                    os.close(old)
+                except OSError:
+                    pass
 
-        device_path = f"/dev/char/{major}:{minor}"
-        try:
-            fd = os.open(device_path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
-            self.devices[key] = fd
-            print(f"login1-stub: Opened {device_path} as fd={fd}")
-            return dbus.types.UnixFd(fd), dbus.Boolean(False)
-        except Exception as e:
-            print(f"login1-stub: Failed to open {device_path}: {e}", file=sys.stderr)
+        if self.coordinator is not None and self.coordinator.device_should_start_inactive(self):
+            return dbus.types.UnixFd(self.take_device_inactive(key)), dbus.Boolean(True)
+        fd, r = open_device(major, minor)
+        if not r.ok:
+            print(f"login1-stub: Failed to open {major}:{minor}: {os.strerror(r.errno)}",
+                  file=sys.stderr)
             raise dbus.exceptions.DBusException(
-                f"Failed to open device {device_path}: {e}",
-                name='org.freedesktop.login1.FailedToOpenDevice'
-            )
+                f"Failed to open device {major}:{minor}: {os.strerror(r.errno)}",
+                name='org.freedesktop.login1.FailedToOpenDevice')
+        self.devices[key] = fd
+        print(f"login1-stub: Opened {major}:{minor} as fd={fd}")
+        return dbus.types.UnixFd(fd), dbus.Boolean(False)
+
+    # KWin uses TakeDevice's fd at once, so a session that isn't the active
+    # owner can't be given a deferred open: it gets a live fd only once that
+    # fd is verifiably inert (not DRM master / evdev revoked), else nothing.
+    def take_device_inactive(self, key):
+        major, minor = key
+        fd, r = open_device(major, minor)
+        if not r.ok:
+            raise dbus.exceptions.DBusException(
+                f"Failed to open device {major}:{minor}: {os.strerror(r.errno)}",
+                name='org.freedesktop.login1.FailedToOpenDevice')
+        if major == DRM_MAJOR:
+            inert = drm_drop_master(fd).ok or drm_is_master(fd) is False
+        elif major == INPUT_MAJOR:
+            inert = evdev_revoke(fd).ok
+        else:
+            inert = True
+        if not inert:
+            os.close(fd)
+            print(f"login1-stub: {major}:{minor} could not be made inactive — refused",
+                  file=sys.stderr)
+            raise dbus.exceptions.DBusException(
+                f"Device {major}:{minor} could not be deactivated",
+                name='org.freedesktop.login1.DeviceIsTaken')
+        if major == INPUT_MAJOR:
+            # a revoked evdev fd is dead for good: hand it out, keep a None
+            # placeholder so acquire reopens a live one
+            self.devices[key] = None
+        else:
+            self.devices[key] = fd
+        print(f"login1-stub: {major}:{minor} handed out inactive (fd={fd})")
+        return fd
 
     @dbus.service.method('org.freedesktop.login1.Session', in_signature='uu', out_signature='', sender_keyword='sender')
     def ReleaseDevice(self, major, minor, sender=None):
@@ -1755,6 +1869,7 @@ class Login1Session(dbus.service.Object):
         print(f"login1-stub: Session.ReleaseDevice({major}, {minor}) requested")
         key = (major, minor)
         fd = self.devices.pop(key, None)
+        self.isolation_failed.discard(key)
         if fd is not None:
             try:
                 os.close(fd)
