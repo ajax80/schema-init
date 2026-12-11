@@ -85,26 +85,37 @@ def test_enumerate():
 
 # -- setfacl apply -----------------------------------------------------------
 
+def _apply(nodes, new, revoke=()):
+    deadline = time.monotonic() + 5
+    failed = []
+    for u in revoke:
+        if u != new:
+            failed += L.setfacl_batch('revoke', u, nodes, deadline)
+    if new is not None:
+        failed += L.setfacl_batch('grant', new, nodes, deadline)
+    return sorted(set(failed))
+
+
 def test_apply():
     a = node('apply/a'); b = node('apply/b')
     for p in (a, b):
         subprocess.run(['setfacl', '-b', p], check=True)
-    L.apply_uaccess_acl([a, b], uid)
+    _apply([a, b], uid)
     check('apply: new uid granted rw', all(f'user:{uid}:rw' in getfacl(p) for p in (a, b)))
 
     # a later login by uid+1 revokes the old, grants the new
-    L.apply_uaccess_acl([a, b], uid + 1, [uid])
+    _apply([a, b], uid + 1, [uid])
     check('apply: new login granted', all(f'user:{uid + 1}:rw' in getfacl(p) for p in (a, b)))
     check('apply: prior login revoked', all(f'user:{uid}:rw' not in getfacl(p) for p in (a, b)))
 
     # revoke-only: no active user left on the seat
-    L.apply_uaccess_acl([a, b], None, [uid + 1])
+    _apply([a, b], None, [uid + 1])
     check('apply: revoke-only drops the old uid',
           all(f'user:{uid + 1}:' not in getfacl(p) for p in (a, b)))
-    L.apply_uaccess_acl([a, b], uid + 1)
+    _apply([a, b], uid + 1)
 
     # idempotent re-apply of the same uid is a no-op that still holds
-    L.apply_uaccess_acl([a, b], uid + 1, [uid + 1])
+    _apply([a, b], uid + 1, [uid + 1])
     check('apply: idempotent', all(f'user:{uid + 1}:rw' in getfacl(p) for p in (a, b)))
 
 
@@ -129,18 +140,16 @@ def _set_active(reg, active_uid, sid='1', seat='seat0'):
 def _bare_registry():
     reg = L.SessionRegistry.__new__(L.SessionRegistry)
     reg.sessions = {}; reg._derived = {}
-    reg._seat_active_uid = {}; reg._seat_uaccess_fp = {}
-    reg._seat_uaccess_nodes = {}; reg._seat_udev_mtime = {}
-    reg._seat_uaccess_retry = {}; reg._seat_uaccess_stale = {}
-    reg._seat_enum_at = {}; reg._seat_enum_due = {}
+    reg.auth = {}
     return reg
 
 
-def _recorder(calls, key=tuple):
-    def apply(nodes, new, old):
-        calls.append((key(nodes), new, tuple(old)))
-        return []
-    return apply
+# Records each setfacl step as (op, uid, nodes); nodes in `fail` fail.
+def _recorder(calls, fail=(), key=lambda n: tuple(sorted(n))):
+    def batch(op, u, nodes, deadline):
+        calls.append((op, u, key(nodes)))
+        return [n for n in nodes if n in fail]
+    return batch
 
 
 def _logout(reg):
@@ -151,17 +160,17 @@ def _logout(reg):
 
 def test_registry_fires_on_change():
     calls = []
-    real_nodes, real_apply = L.uaccess_seat_nodes, L.apply_uaccess_acl
+    real_nodes, real_batch = L.uaccess_seat_nodes, L.setfacl_batch
     fake = node('fake0')
     L.uaccess_seat_nodes = lambda seat='seat0': [fake]
-    L.apply_uaccess_acl = _recorder(calls)
+    L.setfacl_batch = _recorder(calls)
     try:
         reg = _bare_registry()
 
         _set_active(reg, 1000)
         reg._write_derived()
         check('registry: fires on first active uid',
-              calls == [((fake,), 1000, ())], str(calls))
+              calls == [('grant', 1000, (fake,))], str(calls))
 
         calls.clear()
         reg._write_derived()
@@ -170,10 +179,10 @@ def test_registry_fires_on_change():
         calls.clear()
         _set_active(reg, 1001)
         reg._write_derived()
-        check('registry: re-fires with old uid on change',
-              calls == [((fake,), 1001, (1000,))], str(calls))
+        check('registry: on change, the old uid is revoked before the new one is granted',
+              calls == [('revoke', 1000, (fake,)), ('grant', 1001, (fake,))], str(calls))
     finally:
-        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.uaccess_seat_nodes, L.setfacl_batch = real_nodes, real_batch
 
 
 def test_registry_refires_on_node_readd():
@@ -183,8 +192,8 @@ def test_registry_refires_on_node_readd():
     # ACL-less until a reboot or schema-doctor. Reconcile must re-apply when
     # the live node set moves, not just when the uid does.
     calls = []
-    real_apply = L.apply_uaccess_acl
-    L.apply_uaccess_acl = _recorder(calls, lambda n: tuple(sorted(n)))
+    real_batch = L.setfacl_batch
+    L.setfacl_batch = _recorder(calls)
     try:
         a = node('readd/card0')
         record('c226:0', 'N:readd/card0\nE:ID_SEAT=seat0\nQ:uaccess\n')
@@ -193,7 +202,7 @@ def test_registry_refires_on_node_readd():
         _set_active(reg, 1000)
         reg._write_derived()
         check('readd: first apply grants the node present at login',
-              any(a in c[0] and c[1] == 1000 for c in calls), str(calls))
+              any(a in c[2] and c[1] == 1000 for c in calls), str(calls))
 
         # a new uaccess node appears AFTER the latch, same active uid
         calls.clear()
@@ -206,7 +215,7 @@ def test_registry_refires_on_node_readd():
         finally:
             L.time.monotonic = real_clock
         check('readd: re-applies when a new node appears at the same uid',
-              any(b in c[0] for c in calls), str(calls))
+              any(b in c[2] for c in calls), str(calls))
 
         # the SAME node re-created (new inode/mtime), same active uid
         calls.clear()
@@ -214,7 +223,7 @@ def test_registry_refires_on_node_readd():
         node('readd/card0')
         reg._write_derived()
         check('readd: re-applies when an existing node is re-created',
-              any(a in c[0] for c in calls), str(calls))
+              any(a in c[2] for c in calls), str(calls))
 
         # steady state: nothing moved, no re-fire (still cheap at 4 Hz)
         calls.clear()
@@ -222,19 +231,19 @@ def test_registry_refires_on_node_readd():
         check('readd: no re-fire when the node set is unchanged',
               calls == [], str(calls))
     finally:
-        L.apply_uaccess_acl = real_apply
+        L.setfacl_batch = real_batch
 
 
 def test_registry_enumerates_only_on_udev_change():
     # The enumeration can fall through to an os.walk of /dev, so it must NOT
     # run on every 4 Hz derive cycle — only when the udev DB actually moves.
     n_enum = [0]
-    real_nodes, real_apply = L.uaccess_seat_nodes, L.apply_uaccess_acl
+    real_nodes, real_batch = L.uaccess_seat_nodes, L.setfacl_batch
     def counting_nodes(seat='seat0'):
         n_enum[0] += 1
         return [node('lazy/card0')]
     L.uaccess_seat_nodes = counting_nodes
-    L.apply_uaccess_acl = lambda *a: []
+    L.setfacl_batch = lambda *a: []
     try:
         reg = _bare_registry()
 
@@ -255,20 +264,20 @@ def test_registry_enumerates_only_on_udev_change():
         check('lazy: re-enumerates when the udev DB moves',
               n_enum[0] == 2, 'enum count=%d' % n_enum[0])
     finally:
-        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.uaccess_seat_nodes, L.setfacl_batch = real_nodes, real_batch
 
 
 def test_registry_enumeration_rate_capped():
     # Review #659: a udev storm wakes a sync per DB write (up to 50/s); the
     # full enumeration must stay at the old 4 Hz, with the last one owed.
     n_enum = [0]
-    real_nodes, real_apply, real_clock = L.uaccess_seat_nodes, L.apply_uaccess_acl, L.time.monotonic
+    real_nodes, real_batch, real_clock = L.uaccess_seat_nodes, L.setfacl_batch, L.time.monotonic
     def counting_nodes(seat='seat0'):
         n_enum[0] += 1
         return [node('cap/card0')]
     clock = [1000.0]
     L.uaccess_seat_nodes = counting_nodes
-    L.apply_uaccess_acl = lambda *a: []
+    L.setfacl_batch = lambda *a: []
     L.time.monotonic = lambda: clock[0]
     try:
         reg = _bare_registry()
@@ -291,7 +300,7 @@ def test_registry_enumeration_rate_capped():
         check('cap: the owed enumeration runs at its deadline', n_enum[0] == before + 1
               and reg.next_deadline() is None, 'enum=%d due=%r' % (n_enum[0], reg.next_deadline()))
     finally:
-        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.uaccess_seat_nodes, L.setfacl_batch = real_nodes, real_batch
         L.time.monotonic = real_clock
 
 
@@ -300,7 +309,7 @@ def test_apply_reports_failures():
     # granted and never retried. The apply must say which nodes failed.
     ok = node('fail/ok')
     gone = os.path.join(DEV, 'fail/vanished')
-    failed = L.apply_uaccess_acl([ok, gone], uid)
+    failed = _apply([ok, gone], uid)
     check('failures: vanished node reported', list(failed) == [gone], str(failed))
 
 
@@ -321,8 +330,7 @@ def test_registry_revokes_when_no_active():
         reg._write_derived()
         check('noactive: revoked after logout', f'user:{uid + 7}:' not in getfacl(n),
               getfacl(n))
-        check('noactive: cache cleared', 'seat0' not in reg._seat_active_uid
-              and 'seat0' not in reg._seat_uaccess_fp, str(reg._seat_active_uid))
+        check('noactive: seat forgotten', 'seat0' not in reg.auth, str(reg.auth))
 
         # the same uid logging back in is a fresh grant, not a cached no-op
         _set_active(reg, uid + 7)
@@ -338,9 +346,9 @@ def test_registry_revokes_vanished_seat():
     # seats() only lists seats that have sessions (plus seat0), so a seat whose
     # last session ends drops out of the loop entirely; it must still be revoked.
     calls = []
-    real_nodes, real_apply = L.uaccess_seat_nodes, L.apply_uaccess_acl
+    real_nodes, real_batch = L.uaccess_seat_nodes, L.setfacl_batch
     L.uaccess_seat_nodes = lambda seat='seat0': [node('vseat/' + seat)]
-    L.apply_uaccess_acl = _recorder(calls)
+    L.setfacl_batch = _recorder(calls)
     try:
         reg = _bare_registry()
         _set_active(reg, 1000, seat='seat1')
@@ -349,11 +357,11 @@ def test_registry_revokes_vanished_seat():
         _logout(reg)
         reg._write_derived()
         check('vseat: seat1 revoked after its last session ends',
-              any(c[1] is None and c[2] == (1000,) and any('seat1' in p for p in c[0])
+              any(c[0] == 'revoke' and c[1] == 1000 and any('seat1' in p for p in c[2])
                   for c in calls), str(calls))
-        check('vseat: seat1 cache cleared', 'seat1' not in reg._seat_active_uid)
+        check('vseat: seat1 forgotten', 'seat1' not in reg.auth)
     finally:
-        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.uaccess_seat_nodes, L.setfacl_batch = real_nodes, real_batch
 
 
 def test_registry_retries_failed_nodes():
@@ -362,13 +370,10 @@ def test_registry_retries_failed_nodes():
     # retries are gated by UACCESS_RETRY_S.
     calls, fail = [], set()
     now = [1000.0]
-    real_nodes, real_apply, real_clock = L.uaccess_seat_nodes, L.apply_uaccess_acl, L.time.monotonic
+    real_nodes, real_batch, real_clock = L.uaccess_seat_nodes, L.setfacl_batch, L.time.monotonic
     a, b = node('retry/a'), node('retry/b')
     L.uaccess_seat_nodes = lambda seat='seat0': [a, b]
-    def apply(nodes, new, old):
-        calls.append((tuple(sorted(nodes)), new, tuple(old)))
-        return [x for x in nodes if x in fail]
-    L.apply_uaccess_acl = apply
+    L.setfacl_batch = _recorder(calls, fail)
     L.time.monotonic = lambda: now[0]
     try:
         reg = _bare_registry()
@@ -383,7 +388,7 @@ def test_registry_retries_failed_nodes():
         fail.clear()
         reg._write_derived()
         check('retry: failed node retried after the gate',
-              any(b in c[0] and c[1] == 1000 for c in calls), str(calls))
+              any(b in c[2] and c[1] == 1000 for c in calls), str(calls))
 
         calls.clear()
         now[0] += L.UACCESS_RETRY_S + 0.1
@@ -398,55 +403,54 @@ def test_registry_retries_failed_nodes():
         _set_active(reg, 1002)
         reg._write_derived()
         check('retry: uid switch bypasses the gate',
-              any(c[1] == 1002 for c in calls), str(calls))
+              any(c[0] == 'grant' and c[1] == 1002 for c in calls), str(calls))
     finally:
-        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.uaccess_seat_nodes, L.setfacl_batch = real_nodes, real_batch
         L.time.monotonic = real_clock
 
 
 def test_registry_partial_switch_failure_revokes_both():
-    # A->B switch where setfacl fails on one node: B already holds the nodes
-    # that took. If B leaves (or C arrives) before the retry, B must be revoked
-    # too, not just A — real setfacl, one node made to fail by vanishing.
+    # A->B switch where A's revoke fails on one node: that node is withheld
+    # from B (invariant 2) and A's revoke stays owed. When B leaves, both are
+    # gone — real setfacl, one revoke made to fail once.
     real_nodes = L.uaccess_seat_nodes
     a, b = node('partial/a'), node('partial/b')
     for p_ in (a, b):
         subprocess.run(['setfacl', '-b', p_], check=True)
     L.uaccess_seat_nodes = lambda seat='seat0': [a, b]
     A, B = uid + 11, uid + 12
-    real_apply = L.apply_uaccess_acl
-    def flaky(nodes, new, revoke):
-        # b fails this one time (as if it vanished mid-scan), a takes
-        flaky.n += 1
-        if flaky.n == 2:
-            return real_apply([n for n in nodes if n != b], new, revoke) + [b]
-        return real_apply(nodes, new, revoke)
-    flaky.n = 0
-    L.apply_uaccess_acl = flaky
+    real_batch = L.setfacl_batch
+    def flaky(op, u, nodes, deadline):
+        if op == 'revoke' and u == A and not flaky.done:
+            flaky.done = True
+            return real_batch(op, u, [n for n in nodes if n != b], deadline) + \
+                ([b] if b in nodes else [])
+        return real_batch(op, u, nodes, deadline)
+    flaky.done = False
+    L.setfacl_batch = flaky
     try:
         reg = _bare_registry()
         _set_active(reg, A)
         reg._write_derived()                     # A granted on a, b
         _set_active(reg, B)
-        reg._write_derived()                     # B on a; b failed, A still on b
+        reg._write_derived()                     # A's revoke on b failed: b withheld from B
+        check('partial: B never granted the node A still holds',
+              f'user:{B}:' not in getfacl(b) and f'user:{A}:rw' in getfacl(b), getfacl(b))
         _logout(reg)
         reg._write_derived()
         for who, n_ in ((A, a), (A, b), (B, a), (B, b)):
             check('partial: uid %d gone from %s after logout' % (who, os.path.basename(n_)),
                   f'user:{who}:' not in getfacl(n_), getfacl(n_))
     finally:
-        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.uaccess_seat_nodes, L.setfacl_batch = real_nodes, real_batch
 
 
 def test_registry_first_login_partial_failure_then_logout():
     calls, fail = [], set()
-    real_nodes, real_apply = L.uaccess_seat_nodes, L.apply_uaccess_acl
+    real_nodes, real_batch = L.uaccess_seat_nodes, L.setfacl_batch
     a, b = node('first/a'), node('first/b')
     L.uaccess_seat_nodes = lambda seat='seat0': [a, b]
-    def apply(nodes, new, old):
-        calls.append((tuple(sorted(nodes)), new, tuple(old)))
-        return [x for x in nodes if x in fail]
-    L.apply_uaccess_acl = apply
+    L.setfacl_batch = _recorder(calls, fail)
     try:
         reg = _bare_registry()
         fail.add(b)
@@ -456,20 +460,20 @@ def test_registry_first_login_partial_failure_then_logout():
         _logout(reg)
         reg._write_derived()
         check('first: logout revokes the uid that partially took',
-              any(c[1] is None and 1000 in c[2] and a in c[0] for c in calls), str(calls))
+              any(c[0] == 'revoke' and c[1] == 1000 and a in c[2] for c in calls), str(calls))
     finally:
-        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.uaccess_seat_nodes, L.setfacl_batch = real_nodes, real_batch
 
 
 def test_registry_exception_is_gated():
-    # setfacl missing raises from subprocess.run; that must not retry at 4 Hz.
+    # an unexpected error in the step must not retry at 4 Hz either
     n_calls = [0]
-    real_nodes, real_apply = L.uaccess_seat_nodes, L.apply_uaccess_acl
+    real_nodes, real_batch = L.uaccess_seat_nodes, L.setfacl_batch
     L.uaccess_seat_nodes = lambda seat='seat0': [node('exc/a')]
     def boom(*a):
         n_calls[0] += 1
         raise FileNotFoundError('setfacl')
-    L.apply_uaccess_acl = boom
+    L.setfacl_batch = boom
     try:
         reg = _bare_registry()
         _set_active(reg, 1000)
@@ -478,7 +482,7 @@ def test_registry_exception_is_gated():
         check('exception: gated, not retried every cycle', n_calls[0] == 1,
               'calls=%d' % n_calls[0])
     finally:
-        L.uaccess_seat_nodes, L.apply_uaccess_acl = real_nodes, real_apply
+        L.uaccess_seat_nodes, L.setfacl_batch = real_nodes, real_batch
 
 
 def test_fresh_registry_grants_ungranted_node():

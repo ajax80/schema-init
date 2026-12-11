@@ -681,25 +681,171 @@ def uaccess_seat_nodes(seat_id='seat0'):
     return out
 
 
-def apply_uaccess_acl(nodes, new_uid, revoke=()):
-    """Grant the active user rw on each node and revoke the previous user's —
-    the setfacl half of devnode_acl_all. Non-fatal per node: a device that
-    vanished mid-scan must not abort the rest."""
-    # new_uid None = revoke-only (nobody active). Failed nodes are returned so
-    # the caller retries them instead of caching them as granted.
+ACL_STEP_BUDGET_S = 1.0
+ACL_CHUNK = 64      # nodes per setfacl call, far under ARG_MAX
+
+
+def _setfacl(args, deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False
+    try:
+        return subprocess.run(['setfacl'] + args, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=left).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# One ACL step = one absolute deadline: every subprocess gets only what's left,
+# so a hung or slow setfacl can't hold a VT switch past the budget. A failed
+# batch falls back to per-node calls to name exactly the nodes that failed;
+# whatever the budget doesn't reach counts as failed.
+def setfacl_batch(op, uid, nodes, deadline):
+    spec = ['-m', 'u:%d:rw' % uid] if op == 'grant' else ['-x', 'u:%d' % uid]
     failed = []
-    for n in nodes:
-        rc = 0
-        if new_uid is not None:
-            rc |= subprocess.run(['setfacl', '-m', 'u:%d:rw' % new_uid, n],
-                                 stderr=subprocess.DEVNULL).returncode
-        for u in revoke:
-            if u != new_uid:
-                rc |= subprocess.run(['setfacl', '-x', 'u:%d' % u, n],
-                                     stderr=subprocess.DEVNULL).returncode
-        if rc:
-            failed.append(n)
+    for i in range(0, len(nodes), ACL_CHUNK):
+        chunk = nodes[i:i + ACL_CHUNK]
+        if _setfacl(spec + chunk, deadline):
+            continue
+        for n in chunk:
+            if not _setfacl(spec + [n], deadline):
+                failed.append(n)
     return failed
+
+
+class Obligations:
+    """A seat's security obligations: kept until verified resolved, across
+    generations, session end and re-exec. Never dropped to make progress."""
+
+    def __init__(self):
+        self._acl = set()       # (uid, node): a revoke that did not land
+
+    def add_acl_revoke(self, uid, node):
+        self._acl.add((uid, node))
+
+    def resolve_acl_revoke(self, uid, node):
+        self._acl.discard((uid, node))
+
+    def acl_revokes(self):
+        return set(self._acl)
+
+    def empty(self):
+        return not self._acl
+
+
+class SeatAuth:
+    """Ordered, bounded uaccess ACL steps for one seat. It never picks the
+    user: the caller says who owns the seat (the coordinator)."""
+
+    def __init__(self, seat_id):
+        self.seat_id = seat_id
+        self.obligations = Obligations()
+        self.granted = {}       # uid -> nodes whose grant landed
+        self.owner = None       # uid the seat's nodes were last granted to
+        self.fp = {}            # node -> (ino, mtime_ns) as last granted
+        self.retry = None       # (uid, monotonic) earliest retry after a failed step
+        self._nodes = None
+        self._udev_mtime = None
+        self.enum_at = 0
+        self.enum_due = None
+
+    # Every udev DB write wakes a sync (up to 50/s in a storm); a full
+    # enumeration can fall through to an os.walk of /dev, so it is held to
+    # the old 4 Hz and the deadline owes the last one.
+    def nodes(self):
+        try:
+            udev_mtime = os.stat(UDEV_DATA_DIR).st_mtime_ns
+        except OSError:
+            udev_mtime = None
+        now = time.monotonic()
+        if self._nodes is None:
+            stale = True
+        elif udev_mtime != self._udev_mtime:
+            due = self.enum_at + UACCESS_ENUM_GAP_S
+            stale = now >= due
+            if not stale:
+                self.enum_due = due
+        else:
+            stale = False
+        if stale:
+            self._nodes = uaccess_seat_nodes(self.seat_id)
+            self._udev_mtime = udev_mtime
+            self.enum_at = now
+            self.enum_due = None
+        return self._nodes
+
+    def next_deadline(self):
+        due = [t for t in (self.enum_due, self.retry and self.retry[1]) if t]
+        return min(due) if due else None
+
+    def withheld_for(self, uid):
+        return {n for u, n in self.obligations.acl_revokes() if u != uid}
+
+    def revoke_uid(self, uid, deadline, nodes=None):
+        targets = sorted(set(self.nodes() if nodes is None else nodes)
+                         | self.granted.get(uid, set()))
+        failed = setfacl_batch('revoke', uid, targets, deadline)
+        for n in targets:
+            if n in failed:
+                self.obligations.add_acl_revoke(uid, n)
+            else:
+                self.obligations.resolve_acl_revoke(uid, n)
+                self.granted.get(uid, set()).discard(n)
+        if not self.granted.get(uid):
+            self.granted.pop(uid, None)
+        return failed
+
+    def grant_uid(self, uid, deadline, withhold=(), nodes=None):
+        targets = [n for n in (self.nodes() if nodes is None else nodes)
+                   if n not in withhold]
+        failed = setfacl_batch('grant', uid, targets, deadline)
+        landed = self.granted.setdefault(uid, set())
+        landed.update(n for n in targets if n not in failed)
+        return failed
+
+    def _resolve_vanished(self):
+        for u, n in self.obligations.acl_revokes():
+            if not os.path.exists(n):
+                self.obligations.resolve_acl_revoke(u, n)
+
+    def reconcile(self, active_uid, force=False):
+        """Bring the seat's ACLs to `active_uid` (None: nobody): revoke every
+        other uid first, then grant; on the same uid, only nodes that appeared
+        or were re-created (nvidia re-mknod, late coldplug, replug)."""
+        nodes = self.nodes()
+        self._resolve_vanished()
+        fp = _uaccess_fingerprint(nodes)
+        others = ({self.owner} | set(self.granted)
+                  | {u for u, _ in self.obligations.acl_revokes()}) - {None, active_uid}
+        if self.owner == active_uid and self.fp == fp and not others:
+            # a kept retry would hold a past deadline and a 4 Hz timer forever
+            self.retry = None
+            return
+        # force: a VT acquire about to resume a compositor that open()s the
+        # card itself; waiting out the gate would leave it GPU-less
+        if not force and self.retry and self.retry[0] == active_uid \
+                and time.monotonic() < self.retry[1]:
+            return
+        deadline = time.monotonic() + ACL_STEP_BUDGET_S
+        failed = []
+        for u in sorted(others):
+            failed += self.revoke_uid(u, deadline)
+        if active_uid is not None:
+            if self.owner != active_uid or others:
+                targets = list(fp)
+            else:
+                targets = [n for n, sig in fp.items() if self.fp.get(n) != sig]
+            bad = self.grant_uid(active_uid, deadline, self.withheld_for(active_uid), targets)
+            failed += bad
+            fp = {n: sig for n, sig in fp.items()
+                  if n not in bad and n not in self.withheld_for(active_uid)}
+        self.retry = (active_uid, time.monotonic() + UACCESS_RETRY_S) if failed else None
+        self.owner = active_uid
+        self.fp = fp if active_uid is not None else {}
+
+    def idle(self):
+        return (self.owner is None and not self.granted and self.retry is None
+                and self.obligations.empty())
 
 
 def _uaccess_fingerprint(nodes):
@@ -1818,7 +1964,7 @@ class Login1Session(dbus.service.Object):
                     pass
 
         if self.coordinator is not None and self.coordinator.device_should_start_inactive(self):
-            return dbus.types.UnixFd(self.take_device_inactive(key)), dbus.Boolean(True)
+            return self.take_device_inactive(key), dbus.Boolean(True)
         fd, r = open_device(major, minor)
         if not r.ok:
             print(f"login1-stub: Failed to open {major}:{minor}: {os.strerror(r.errno)}",
@@ -1853,14 +1999,16 @@ class Login1Session(dbus.service.Object):
             raise dbus.exceptions.DBusException(
                 f"Device {major}:{minor} could not be deactivated",
                 name='org.freedesktop.login1.DeviceIsTaken')
+        ufd = dbus.types.UnixFd(fd)     # dups: the caller's copy is independent of ours
         if major == INPUT_MAJOR:
-            # a revoked evdev fd is dead for good: hand it out, keep a None
-            # placeholder so acquire reopens a live one
+            # a revoked evdev fd is dead for good: our copy is closed, and a
+            # None placeholder makes acquire reopen a live one
+            os.close(fd)
             self.devices[key] = None
         else:
             self.devices[key] = fd
-        print(f"login1-stub: {major}:{minor} handed out inactive (fd={fd})")
-        return fd
+        print(f"login1-stub: {major}:{minor} handed out inactive")
+        return ufd
 
     @dbus.service.method('org.freedesktop.login1.Session', in_signature='uu', out_signature='', sender_keyword='sender')
     def ReleaseDevice(self, major, minor, sender=None):
@@ -1953,14 +2101,7 @@ class SessionRegistry:
         self._sigs = {}         # sid -> record signature at last sync
         self._derived = {}      # path -> last content written
         self._last_vt = None
-        self._seat_active_uid = {}   # seat_id -> uid last granted uaccess ACLs
-        self._seat_uaccess_fp = {}   # seat_id -> {path: (ino, mtime_ns)} last granted
-        self._seat_uaccess_nodes = {}  # seat_id -> cached node paths
-        self._seat_udev_mtime = {}   # seat_id -> udev-DB mtime at last enumeration
-        self._seat_uaccess_retry = {}  # seat_id -> (uid, monotonic) earliest retry after a failure
-        self._seat_uaccess_stale = {}  # seat_id -> uids that may still hold ACLs after a failed step
-        self._seat_enum_at = {}      # seat_id -> monotonic of the last udev-DB enumeration
-        self._seat_enum_due = {}     # seat_id -> monotonic a deferred enumeration is owed at
+        self.auth = {}               # seat_id -> SeatAuth
         self.supervisors = None      # UserSupervisors, attached by main()
         self._supervisor_deadline = None   # monotonic, from the last reconcile
         # A sync outside the reconciler (a lookup, a D-Bus call). EventDriver
@@ -1977,8 +2118,7 @@ class SessionRegistry:
                 tuple(sorted(self._derived.items())))
 
     def next_deadline(self):
-        due = [t for _, t in self._seat_uaccess_retry.values()]
-        due += self._seat_enum_due.values()
+        due = [t for t in (a.next_deadline() for a in self.auth.values()) if t]
         if self._supervisor_deadline is not None:
             due.append(self._supervisor_deadline)
         return min(due) if due else None
@@ -2242,8 +2382,7 @@ class SessionRegistry:
             body.append('SESSIONS=%s' % ' '.join(s for s, _ in members))
             body.append('UIDS=%s' % ' '.join(str(u) for u in uids))
             self._write_if_changed(SEATS_DIR + '/' + seat_id, '\n'.join(body) + '\n')
-        for seat_id in [s for s in set(self._seat_active_uid) | set(self._seat_uaccess_stale)
-                        if s not in seats]:
+        for seat_id in [s for s in self.auth if s not in seats]:
             self._reconcile_uaccess(seat_id, None)
 
         for uid in self.uids():
@@ -2273,91 +2412,21 @@ class SessionRegistry:
             self._reconcile_uaccess(obj.record.seat, obj.record.uid, force=True)
 
     def _reconcile_uaccess(self, seat_id, active_uid, force=False):
-        """Re-grant the seat's uaccess devices to whoever is active now.
-
-        Coldplug ran before login, so without this the device sits owned by no
-        one; this is logind's half of the systemd uaccess contract. systemd
-        re-runs uaccess on every device event, so keying only on the active uid
-        misses a node that appears or is re-created afterward (nvidia re-mknod,
-        late coldplug, replug) at the same uid. But re-enumerating the udev DB
-        every cycle can fall through to an os.walk of /dev — the ambient spin
-        this project exists to avoid — so re-enumerate only when the udev DB
-        mtime moves, re-stat the cached node paths cheaply each cycle to catch
-        an in-place re-mknod, and setfacl only the nodes that actually changed.
-        """
+        auth = self.auth.get(seat_id)
+        if auth is None:
+            if active_uid is None:
+                return
+            auth = self.auth[seat_id] = SeatAuth(seat_id)
         try:
-            udev_mtime = os.stat(UDEV_DATA_DIR).st_mtime_ns
-        except OSError:
-            udev_mtime = None
-        # Every udev DB write wakes a sync (up to 50/s in a storm); a full
-        # enumeration is held to the old 4 Hz, and the deadline owes the last one.
-        now = time.monotonic()
-        if seat_id not in self._seat_uaccess_nodes:
-            stale_db = True
-        elif udev_mtime != self._seat_udev_mtime.get(seat_id):
-            due = self._seat_enum_at.get(seat_id, 0) + UACCESS_ENUM_GAP_S
-            stale_db = now >= due
-            if not stale_db:
-                self._seat_enum_due[seat_id] = due
-        else:
-            stale_db = False
-        if stale_db:
-            self._seat_uaccess_nodes[seat_id] = uaccess_seat_nodes(seat_id)
-            self._seat_udev_mtime[seat_id] = udev_mtime
-            self._seat_enum_at[seat_id] = now
-            self._seat_enum_due.pop(seat_id, None)
-        nodes = self._seat_uaccess_nodes[seat_id]
-
-        fp = _uaccess_fingerprint(nodes)
-        old = self._seat_active_uid.get(seat_id)
-        prev = self._seat_uaccess_fp.get(seat_id)
-        stale = self._seat_uaccess_stale.get(seat_id, set())
-        revoke = (stale | {old}) - {None, active_uid}
-        if old == active_uid and prev == fp and not revoke:
-            # Nothing left to do (the failed node may be gone from the DB):
-            # a kept retry would hold a past deadline and a 4 Hz timer forever.
-            self._seat_uaccess_retry.pop(seat_id, None)
-            return
-        if old != active_uid or revoke:
-            targets = list(fp)                    # login / switch / logout / stale: all
-        else:
-            prev = prev or {}
-            targets = [n for n, sig in fp.items() if prev.get(n) != sig]
-        retry = self._seat_uaccess_retry.get(seat_id)
-        # force: a VT acquire about to resume a compositor that open()s the card
-        # itself; waiting out the gate would leave it GPU-less
-        if not force and retry and retry[0] == active_uid and time.monotonic() < retry[1]:
-            return
-        try:
-            failed = apply_uaccess_acl(targets, active_uid, sorted(revoke))
+            auth.reconcile(active_uid, force=force)
         except Exception as e:
-            # e.g. setfacl not installed: gate it like a failure, or this
-            # re-execs and logs on every sync.
-            print(f"login1-stub: uaccess re-scan failed on {seat_id}: {e}",
+            print(f"login1-stub: uaccess reconcile failed on {seat_id}: {e!r}",
                   file=sys.stderr)
-            self._seat_uaccess_retry[seat_id] = (active_uid,
-                                                 time.monotonic() + UACCESS_RETRY_S)
-            return
-        # The step happened, failures or not: active_uid now holds what took,
-        # so it's the uid to revoke later. Revokes that may not have landed
-        # stay in `stale` and failed nodes stay out of fp, so the next pass
-        # (after the gate) repeats exactly the unfinished work.
-        if failed:
-            self._seat_uaccess_retry[seat_id] = (active_uid,
-                                                 time.monotonic() + UACCESS_RETRY_S)
-            self._seat_uaccess_stale[seat_id] = revoke
-            fp = {n: sig for n, sig in fp.items() if n not in failed}
-        else:
-            self._seat_uaccess_retry.pop(seat_id, None)
-            self._seat_uaccess_stale.pop(seat_id, None)
-        if active_uid is None:
-            for cache in (self._seat_active_uid, self._seat_uaccess_fp,
-                          self._seat_uaccess_nodes, self._seat_udev_mtime,
-                          self._seat_enum_at, self._seat_enum_due):
-                cache.pop(seat_id, None)
-        else:
-            self._seat_active_uid[seat_id] = active_uid
-            self._seat_uaccess_fp[seat_id] = fp
+            auth.retry = (active_uid, time.monotonic() + UACCESS_RETRY_S)
+        # nobody active and nothing owed: forget the seat, so a later login
+        # is a fresh full grant
+        if auth.idle():
+            self.auth.pop(seat_id, None)
 
     def _write_if_changed(self, path, content):
         # Compared against what we last wrote rather than re-read: this runs on

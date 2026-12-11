@@ -201,9 +201,11 @@ def test_take_device_inactive_verified():
     reg, obj = one_session()
     try:
         with Patch(L, open_device=_null_open), Patch(L.fcntl, ioctl=lambda *a: 0):
-            fd = obj.take_device_inactive((226, 0))
-        check('inactive TakeDevice: DRM with DROP_MASTER ok returns an fd',
-              isinstance(fd, int) and obj.devices.get((226, 0)) == fd, repr(fd))
+            ufd = obj.take_device_inactive((226, 0))
+        held = obj.devices.get((226, 0))
+        check('inactive TakeDevice: DRM with DROP_MASTER ok returns an fd and keeps ours',
+              isinstance(ufd, dbus.types.UnixFd) and isinstance(held, int), repr(held))
+        os.close(ufd.take())
         opened = []
 
         def track_open(major, minor):
@@ -249,6 +251,20 @@ def test_take_device_inactive_evdev_revoke_fails():
         teardown(reg)
 
 
+def test_inactive_evdev_no_fd_leak():
+    reg, obj = one_session()
+    try:
+        before = len(os.listdir('/proc/self/fd'))
+        with Patch(L, open_device=_null_open), Patch(L.fcntl, ioctl=lambda *a: 0):
+            ufd = obj.take_device_inactive((13, 65))
+        os.close(ufd.take())
+        after = len(os.listdir('/proc/self/fd'))
+        check('inactive TakeDevice: the daemon keeps no copy of a revoked evdev fd',
+              after == before and obj.devices.get((13, 65), 'x') is None, '%d -> %d' % (before, after))
+    finally:
+        teardown(reg)
+
+
 def test_retake_closes_old_fd():
     reg, obj = one_session()
     closed = []
@@ -268,13 +284,161 @@ def test_retake_closes_old_fd():
         teardown(reg)
 
 
+
+# -- Task 2: seat authorization ------------------------------------------------
+
+FAKEBIN = os.path.join(TMP, 'bin')
+SETFACL_LOG = os.path.join(TMP, 'setfacl.log')
+os.makedirs(FAKEBIN, exist_ok=True)
+with open(os.path.join(FAKEBIN, 'setfacl'), 'w') as f:
+    f.write("""#!/bin/sh
+echo "$*" >> "$FAKE_SETFACL_LOG"
+[ -n "$FAKE_SETFACL_SLEEP" ] && sleep "$FAKE_SETFACL_SLEEP"
+rc=0
+for a; do case ":$FAKE_SETFACL_FAIL:" in *":$a:"*) rc=1;; esac; done
+exit $rc
+""")
+os.chmod(os.path.join(FAKEBIN, 'setfacl'), 0o755)
+
+
+class FakeSetfacl:
+    """Put the fake setfacl first on PATH; .calls() lists argv lines."""
+    def __init__(self, fail=(), sleep=None):
+        self.env = {'PATH': FAKEBIN + ':' + os.environ['PATH'],
+                    'FAKE_SETFACL_LOG': SETFACL_LOG,
+                    'FAKE_SETFACL_FAIL': ':'.join(fail),
+                    'FAKE_SETFACL_SLEEP': '' if sleep is None else str(sleep)}
+
+    def __enter__(self):
+        self.old = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+        open(SETFACL_LOG, 'w').close()
+        return self
+
+    def __exit__(self, *a):
+        for k, v in self.old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def calls(self):
+        with open(SETFACL_LOG) as f:
+            return [ln.split() for ln in f.read().splitlines()]
+
+
+def mknodes(prefix, n):
+    out = []
+    for i in range(n):
+        p = os.path.join(DEVDIR, '%s%d' % (prefix, i))
+        open(p, 'w').close()
+        out.append(p)
+    return out
+
+
+def test_setfacl_batched():
+    nodes = mknodes('batch', 10)
+    with FakeSetfacl() as fs:
+        failed = L.setfacl_batch('grant', 1001, nodes, time.monotonic() + 1.0)
+        calls = fs.calls()
+    check('setfacl: ten nodes, one call', failed == [] and len(calls) == 1
+          and calls[0][:2] == ['-m', 'u:1001:rw'] and calls[0][2:] == nodes, repr(calls))
+
+
+def test_setfacl_fallback_per_node():
+    nodes = mknodes('fallback', 10)
+    with FakeSetfacl(fail=[nodes[3]]) as fs:
+        failed = L.setfacl_batch('revoke', 1001, nodes, time.monotonic() + 1.0)
+        calls = fs.calls()
+    check('setfacl: a failed batch falls back per node, naming only the bad one',
+          failed == [nodes[3]] and len(calls) == 11 and calls[0][:2] == ['-x', 'u:1001'],
+          repr((failed, len(calls))))
+
+
+def test_setfacl_deadline_total():
+    nodes = mknodes('deadline', 50)
+    with FakeSetfacl(fail=nodes, sleep=0.1):
+        t0 = time.monotonic()
+        failed = L.setfacl_batch('grant', 1001, nodes, t0 + 1.0)
+        took = time.monotonic() - t0
+    check('setfacl: 50 failing nodes stay inside one 1 s budget (case 27)',
+          took < 1.3 and sorted(failed) == sorted(nodes), 'took %.2fs failed=%d' % (took, len(failed)))
+
+
+def seat_auth(nodes):
+    auth = L.SeatAuth('seat0')
+    auth.nodes = lambda: list(nodes)
+    return auth
+
+
+def test_revoke_failure_is_obligation():
+    nodes = mknodes('oblig', 3)
+    auth = seat_auth(nodes)
+    with FakeSetfacl(fail=[nodes[1]]):
+        failed = auth.revoke_uid(1001, time.monotonic() + 1.0)
+    check('auth: a failed revoke becomes a security obligation (case 6)',
+          failed == [nodes[1]] and auth.obligations.acl_revokes() == {(1001, nodes[1])},
+          repr(auth.obligations.acl_revokes()))
+
+
+def test_grant_withholds_conflicting_node():
+    nodes = mknodes('withhold', 3)
+    auth = seat_auth(nodes)
+    auth.obligations.add_acl_revoke(1001, nodes[0])
+    with FakeSetfacl() as fs:
+        auth.grant_uid(1002, time.monotonic() + 1.0, withhold=auth.withheld_for(1002))
+        touched = [a for c in fs.calls() for a in c[2:]]
+    check('auth: a node with another uid\'s unresolved revoke is never granted (case 14)',
+          nodes[0] not in touched and set(touched) == set(nodes[1:])
+          and auth.granted.get(1002) == set(nodes[1:]), repr(touched))
+
+
+def test_reconcile_never_chooses_uid():
+    nodes = mknodes('nochoose', 2)
+    auth = seat_auth(nodes)
+    with FakeSetfacl() as fs:
+        auth.reconcile(None)
+        calls = fs.calls()
+    check('auth: reconcile with nobody active grants nothing',
+          not any(c[0] == '-m' for c in calls), repr(calls))
+
+
+def test_vanished_node_resolves_obligation():
+    nodes = mknodes('vanish', 2)
+    auth = L.SeatAuth('seat0')
+    live = list(nodes)
+    auth.nodes = lambda: [n for n in live if os.path.exists(n)]
+    auth.obligations.add_acl_revoke(1001, nodes[0])
+    os.unlink(nodes[0])
+    with FakeSetfacl():
+        auth.reconcile(1002)
+    gone = auth.obligations.acl_revokes() == set()
+    open(nodes[0], 'w').close()
+    with FakeSetfacl() as fs:
+        auth.reconcile(1002, force=True)
+        grants = [c for c in fs.calls() if c[0] == '-m']
+    check('auth: an obligation on a vanished node resolves (Review Focus 3)', gone,
+          repr(auth.obligations.acl_revokes()))
+    check('auth: the re-created node goes to the current owner only',
+          grants and all(c[1] == 'u:1002:rw' for c in grants)
+          and any(nodes[0] in c for c in grants), repr(grants))
+
+
 TESTS = [
     test_outcomes_report_errno,
     test_fault_file_injects,
     test_is_master_classification,
     test_take_device_inactive_verified,
     test_take_device_inactive_evdev_revoke_fails,
+    test_inactive_evdev_no_fd_leak,
     test_retake_closes_old_fd,
+    test_setfacl_batched,
+    test_setfacl_fallback_per_node,
+    test_setfacl_deadline_total,
+    test_revoke_failure_is_obligation,
+    test_grant_withholds_conflicting_node,
+    test_reconcile_never_chooses_uid,
+    test_vanished_node_resolves_obligation,
 ]
 
 

@@ -605,17 +605,15 @@ def test_failed_exec_keeps_watches():
 
 def test_stale_uaccess_retry_cleared():
     reg = L.SessionRegistry.__new__(L.SessionRegistry)
-    reg._seat_active_uid = {'seat0': UID}
-    reg._seat_uaccess_fp = {'seat0': {}}
-    reg._seat_uaccess_nodes = {'seat0': []}
-    reg._seat_udev_mtime = {'seat0': os.stat(L.UDEV_DATA_DIR).st_mtime_ns}
-    reg._seat_uaccess_stale = {}
-    reg._seat_enum_at = {}; reg._seat_enum_due = {}
-    reg._seat_uaccess_retry = {'seat0': (UID, time.monotonic() - 1)}
+    auth = L.SeatAuth('seat0')
+    auth.nodes()                           # enumeration cached, nothing owed
+    auth.owner, auth.fp = UID, {}
+    auth.retry = (UID, time.monotonic() - 1)
+    reg.auth = {'seat0': auth}
     reg._supervisor_deadline = None
     reg._reconcile_uaccess('seat0', UID)
     check('review: a retry with no work left is dropped', reg.next_deadline() is None,
-          repr(reg._seat_uaccess_retry))
+          repr(auth.retry))
 
 
 def test_udev_dir_late():
@@ -787,7 +785,7 @@ def test_reconcile_error_clears_deadline():
         def reconcile(self, uids):
             raise RuntimeError('cgroup')
     reg = L.SessionRegistry.__new__(L.SessionRegistry)
-    reg._seat_uaccess_retry = {}; reg._seat_enum_due = {}
+    reg.auth = {}
     reg._supervisor_deadline = time.monotonic() - 5
     reg.supervisors = Boom()
     reg.session_uids = lambda: set()
@@ -949,18 +947,20 @@ def test_acquire_grants_acl_before_resume():
 def test_acquire_grant_skips_retry_gate():
     reg = L.SessionRegistry(private_bus())
     calls = []
-    real = L.apply_uaccess_acl, L.uaccess_seat_nodes
+    real = L.setfacl_batch, L.uaccess_seat_nodes
     L.uaccess_seat_nodes = lambda seat: ['/dev/null']
-    L.apply_uaccess_acl = lambda nodes, uid, revoke=(): calls.append(uid) or []
+    L.setfacl_batch = lambda op, uid, nodes, deadline: calls.append((op, uid)) or []
     try:
-        reg._seat_uaccess_retry['seat0'] = (UID, time.monotonic() + 60)
+        auth = reg.auth['seat0'] = L.SeatAuth('seat0')
+        auth.retry = (UID, time.monotonic() + 60)
         reg._reconcile_uaccess('seat0', UID)
         gated = list(calls)
         reg._reconcile_uaccess('seat0', UID, force=True)
         check('uaccess: a sync waits out the retry gate', gated == [], repr(gated))
-        check('uaccess: a VT acquire grants through the retry gate', calls == [UID], repr(calls))
+        check('uaccess: a VT acquire grants through the retry gate',
+              calls == [('grant', UID)], repr(calls))
     finally:
-        L.apply_uaccess_acl, L.uaccess_seat_nodes = real
+        L.setfacl_batch, L.uaccess_seat_nodes = real
 
 
 def test_seat_active_ignores_backgrounded_tty():
