@@ -1505,12 +1505,14 @@ def test_v2_roundtrip_all_sessions():
         a2, b2 = reg2.sessions['110'], reg2.sessions['111']
         co2 = reg2.coordinators['seat0']
         check('handoff v2: every session keeps its devices, None placeholders included (case 10)',
-              a2.devices.get(NULLKEY) == a.devices[NULLKEY] and EVDEV in a2.devices
-              and a2.devices[EVDEV] is None and b2.devices.get(NULLKEY) == b.devices[NULLKEY],
+              a2.devices.get(NULLKEY) == a.devices[NULLKEY] and EVDEV in b2.devices
+              and b2.devices[EVDEV] is None and b2.devices.get(NULLKEY) == b.devices[NULLKEY]
+              # the active session's placeholder is reopened at once
+              and a2.devices[EVDEV] is not None,
               repr((a2.devices, b2.devices)))
         check('handoff v2: obligations, VT owner and the active session survive (case 34)',
               (1002, r.card) in co2.obligations.acl_revokes() and co2.vt_owner.get(2) == '110'
-              and co2.active is a2 and a2.live == {NULLKEY} and not b2.live,
+              and co2.active is a2 and NULLKEY in a2.live and not b2.live,
               repr((co2.obligations.acl_revokes(), co2.vt_owner, co2.active)))
         for o in list(reg2.sessions.values()):
             o.devices = {}
@@ -1677,6 +1679,36 @@ def test_failed_revoke_without_entry_owes_nothing():
           and L.acl_has_uid(node + '.missing', other) is None)
 
 
+def test_adopted_active_session_paused_device_resumed():
+    r = Rig([('126', 1001, 2)], fg=2)
+    try:
+        r.start('126')
+        o = r.reg.sessions['126']
+        o.live.discard(DRM)                 # withheld when the exec came
+        blob = json.loads(json.dumps(L.handoff_blob(r.reg)))
+        for x in list(r.reg.sessions.values()):
+            x.devices = {}
+            x.vt_fd = None
+            x.shutdown()
+        r.reg.sessions.clear()
+        del r.log[:]
+        reg2 = L.SessionRegistry(private_bus())
+        reg2.coordinators['seat0'].auth.nodes = lambda: [r.card]
+        reg2.coordinators['seat0'].auth.node_for = lambda key: r.card if key[0] == 226 else None
+        with Patch(L, fd_matches_device=lambda fd, M, m: True):
+            reg2.sync(blob)
+        o2 = reg2.sessions['126']
+        o2.ResumeDevice = lambda M, m, fd: r.log.append(('126', 'resume', (int(M), int(m))))
+        reg2.retry_recovery()
+        check('re-exec: the adopted active session\'s paused device is readied (VT matrix case 34)',
+              DRM in o2.live, repr((o2.live, r.log)))
+        for x in list(reg2.sessions.values()):
+            x.devices = {}
+            x.shutdown()
+    finally:
+        r.close()
+
+
 def test_target_versions_parse():
     check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
           L.target_handoff_versions(_target({1, 2})) == {1, 2}
@@ -1828,6 +1860,7 @@ TESTS = [
     test_master_obligation_resolves_when_not_master,
     test_unadopted_vt_fd_keeps_shared_vt_mediated,
     test_failed_revoke_without_entry_owes_nothing,
+    test_adopted_active_session_paused_device_resumed,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,

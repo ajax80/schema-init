@@ -2494,6 +2494,8 @@ class SessionRegistry:
                 co.on_fg_changed(co.read_fg())
                 if not co.is_stable():
                     co._arm_watchdog()
+            else:
+                co.retry_work()
         self.schedule_recovery()
 
     # -- recovery: obligations and pending work ------------------------------
@@ -3066,7 +3068,9 @@ class VTTransitionCoordinator:
         if self.state != 'STABLE' or a is None:
             return
         items = [w for w in self.obligations.work() if w['sid'] == a.sid]
-        if not items:
+        # work isn't carried across a re-exec: a paused device of the active
+        # session is owed readiness whether or not a record says so
+        if not items and set(a.devices) <= a.live:
             return
         self.obligations.drop_work_for(a.sid)
         uid = a.record.uid

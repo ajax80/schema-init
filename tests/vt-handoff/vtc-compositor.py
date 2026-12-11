@@ -76,10 +76,14 @@ class Comp:
         self.n = {'pause': 0, 'resume': 0}
         self.log = open(a.out + '.jsonl', 'a', buffering=1)
         bus = dbus.SystemBus()
-        mgr = dbus.Interface(bus.get_object(BUS, '/org/freedesktop/login1'),
+        # follow the well-known name, as KWin does: a re-exec'd logind keeps the
+        # pid but gets a new unique name
+        mgr = dbus.Interface(bus.get_object(BUS, '/org/freedesktop/login1',
+                                            follow_name_owner_changes=True),
                              'org.freedesktop.login1.Manager')
         path = mgr.GetSession(a.sid)
-        self.sess = dbus.Interface(bus.get_object(BUS, path), 'org.freedesktop.login1.Session')
+        self.sess = dbus.Interface(bus.get_object(BUS, path, follow_name_owner_changes=True),
+                                   'org.freedesktop.login1.Session')
         bus.add_signal_receiver(self.on_pause, 'PauseDevice', 'org.freedesktop.login1.Session',
                                 BUS, path)
         bus.add_signal_receiver(self.on_resume, 'ResumeDevice', 'org.freedesktop.login1.Session',
