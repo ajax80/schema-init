@@ -1071,6 +1071,21 @@ def read_active_vt():
         return 0
 
 
+VT_GETSTATE = 0x5603
+
+
+def foreground_vt(fd=None):
+    """The kernel's foreground VT, via VT_GETSTATE on a tty fd we hold, else
+    sysfs; 0 when neither can be read."""
+    if fd is not None:
+        try:
+            buf = fcntl.ioctl(fd, VT_GETSTATE, b'\0' * 6)
+            return struct.unpack('HHH', buf)[0]
+        except OSError:
+            pass
+    return read_active_vt()
+
+
 def vt_activate(vtnr):
     """Ask the kernel to switch to VT `vtnr`. Returns True on success."""
     try:
@@ -1357,6 +1372,12 @@ class Login1Session(dbus.service.Object):
         else:
             print(f"login1-stub: VT {new_vt} == session VT {vtnr} — resuming "
                   f"{len(self.devices)} device(s)")
+            # same ACL-before-resume order as _on_vt_acquire (Charles VT-03)
+            if self.before_resume is not None:
+                try:
+                    self.before_resume()
+                except Exception as e:
+                    print(f"login1-stub: seat ACL before resume failed: {e!r}", file=sys.stderr)
             for (major, minor), fd in self.devices.items():
                 self._drm_master(major, fd, acquire=True)
                 self.ResumeDevice(dbus.UInt32(major), dbus.UInt32(minor),
@@ -1525,6 +1546,13 @@ class Login1Session(dbus.service.Object):
         # The signal source outlives the session (it is never removed): an
         # ended session must not resume or grant on a later switch.
         if self.vt_fd is None:
+            return True
+        # SIGUSR2 is process-wide: every mediated session's handler runs on
+        # every acquire. Only the session whose VT is now in front may ack,
+        # take DRM master, resume or go active; a background one doing so
+        # could win master before the real owner (Charles VT-01).
+        fg = foreground_vt(self.vt_fd)
+        if fg != self.vtnr:
             return True
         print(f"login1-stub: VT acquired — resuming {len(self.devices)} device(s)")
         self._reldisp(VT_ACKACQ)
@@ -1908,19 +1936,22 @@ class SessionRegistry:
                 if o.record.seat == seat_id]
 
     def active_session_for_seat(self, seat_id):
-        # A mediated session's active flag follows its VT signals. An
+        # A session counts only while its VT is in front (Charles VT-04): an
         # unmediated one (a tty login) is never cleared while poll() defers to
-        # mediation, so it counts only while its VT is in front.
-        fg = None
+        # mediation, and a mediated flag can go stale. Release clears the
+        # flag before the switch, so the departing session never needs the
+        # in-flight exception. Foreground unreadable: a mediated session's
+        # signal-driven flag stands, a tty session's does not, so a stale
+        # flag never grants and one failed read never revokes the desktop.
+        fg = read_active_vt()
         for obj in self.sessions.values():
             if obj.record.seat != seat_id or not obj.active:
                 continue
             vt = obj.vtnr or obj.record.vtnr
-            if obj.vt_fd is None and vt:
-                if fg is None:
-                    fg = read_active_vt()
-                if fg and vt != fg:
-                    continue
+            if vt and fg and vt != fg:
+                continue
+            if vt and not fg and obj.vt_fd is None:
+                continue
             return obj.sid, obj.path
         return '', '/'
 
