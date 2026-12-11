@@ -1394,15 +1394,18 @@ class Login1Session(dbus.service.Object):
             print(f"login1-stub: VT mediation open failed: {e}", file=sys.stderr)
             return
         mode = struct.pack('bbhhh', VT_PROCESS, 0, signal.SIGUSR1, signal.SIGUSR2, 0)
+        # Handlers before VT_PROCESS: with no other session mediating, SIGUSR1/2
+        # are at SIG_DFL, and a switch in between would kill the daemon.
+        self._arm_vt_signals()
         try:
             fcntl.ioctl(fd, VT_SETMODE, mode)
         except Exception as e:
+            self._disarm_vt_signals()
             os.close(fd)
             print(f"login1-stub: VT_SETMODE(VT_PROCESS) failed: {e}", file=sys.stderr)
             return
         self.vt_fd = fd
         self._disarm_vt_flow_control(fd)
-        self._arm_vt_signals()
         print(f"login1-stub: VT {self.vtnr} now mediated (VT_PROCESS)")
 
     def _arm_vt_signals(self):
@@ -1487,6 +1490,8 @@ class Login1Session(dbus.service.Object):
         return False
 
     def _on_vt_release(self, *_):
+        if self.vt_fd is None:      # armed ahead of VT_PROCESS, or an ended session
+            return True
         # The chord can arrive twice: the kernel's own VT handler signals us,
         # and the compositor independently calls Seat.SwitchTo for the same
         # keypress. Re-running the pause would overwrite the pending ack timer

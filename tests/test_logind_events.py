@@ -1011,6 +1011,21 @@ def test_vt_signal_sources_released():
         obj._teardown_vt_mediation()
         check('vt signals: removed once VT_AUTO is back',
               live(third) == [] and obj._vt_sig_srcs == [], repr(live(third)))
+        # setup: handlers must exist before VT_PROCESS, and go if it fails
+        seen = []
+        def ioctl(fd, req, arg):
+            seen.append(len(live(obj._vt_sig_srcs)))
+            raise OSError(25, 'ENOTTY')
+        L.fcntl.ioctl = ioctl
+        real_open = os.open
+        os.open = lambda *a, **k: real_open('/dev/null', os.O_RDWR)
+        try:
+            obj._setup_vt_mediation()
+        finally:
+            os.open = real_open
+        check('vt signals: armed before VT_SETMODE(VT_PROCESS)', seen == [2], repr(seen))
+        check('vt signals: a failed VT_SETMODE leaves none behind',
+              obj._vt_sig_srcs == [] and obj.vt_fd is None)
     finally:
         L.fcntl.ioctl = real_ioctl
         obj._disarm_vt_signals()
