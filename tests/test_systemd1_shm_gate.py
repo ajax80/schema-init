@@ -44,6 +44,12 @@ def manager(path=SHM):
     mgr._poll_cache_sec = 0.8
     mgr._shm = m.ShmSeq(path)
     mgr._seen_seq = None
+    mgr._kick = None
+    mgr._retry = False
+    mgr._waiter = None
+    mgr._tick_src = mgr._tick_ms = None
+    mgr._main = False
+    mgr._priv_server = None
     return mgr
 
 def step(mgr, secs=1.0):
@@ -104,6 +110,70 @@ check('failed read keeps the units', 'foo.service' in mgr.units, repr(mgr.units)
 m.subprocess.run = fake_run
 step(mgr)
 check('failed read: next tick polls again with seq still', spawns[0] == 3, str(spawns[0]))
+
+# -- arm_tick: 1 s only while something needs it ---------------------------
+armed, removed = [], []
+m.GLib.timeout_add = lambda ms, fn, *a: (armed.append(ms), len(armed))[1]
+m.GLib.source_remove = lambda src: removed.append(src)
+class Live:
+    alive = True
+class Srv:
+    conn_mgrs = None
+mgr = manager(); mgr._main = True; mgr._waiter = Live(); mgr._priv_server = Srv()
+mgr.arm_tick()
+check('tick: idle with a live waiter is SWEEP_S', armed[-1] == m.SWEEP_S * 1000, repr(armed))
+Srv.conn_mgrs = {1: object()}
+mgr.arm_tick()
+check('tick: a private peer brings it back to 1 s at once', armed[-1] == 1000 and removed, repr((armed, removed)))
+Srv.conn_mgrs = None
+mgr._tick_src = None; mgr._retry = True; mgr.arm_tick()
+check('tick: a failed read retries at 1 s', armed[-1] == 1000, repr(armed))
+mgr._tick_src = None; mgr._retry = False; mgr._waiter.alive = False; mgr.arm_tick()
+check('tick: a dead waiter falls back to 1 s', armed[-1] == 1000, repr(armed))
+n = len(armed)
+peer = manager(); peer.arm_tick()
+check('tick: a per-peer manager never arms one', len(armed) == n, repr(armed))
+
+# -- SeqWaiter: sleeps on seq as a futex, woken by PID 1's FUTEX_WAKE -------
+import ctypes, mmap, threading, time as _t
+real_mono = __import__('time').perf_counter
+
+def waiter_case(wake):
+    path = os.path.join(TMP, 'w%d' % wake)
+    with open(path, 'wb') as f:
+        f.write(struct.pack('<II', m.SHM_MAGIC, 1) + b'\0' * 56)
+    rfd, wfd = os.pipe2(os.O_NONBLOCK)
+    w = m.SeqWaiter(wfd, path)
+    w.start()
+    rw = open(path, 'r+b'); mm = mmap.mmap(rw.fileno(), 8)
+    buf = (ctypes.c_char * 8).from_buffer(mm)
+    lat = []
+    for seq in (2, 3, 4):
+        real_sleep(0.3)
+        struct.pack_into('<I', mm, 4, seq)
+        t = real_mono()
+        if wake:
+            w.libc.syscall(w.nr, ctypes.addressof(buf) + 4, 1, 0x7fffffff, None, None, 0)
+        while real_mono() - t < 3:
+            try:
+                if os.read(rfd, 64):
+                    break
+            except BlockingIOError:
+                real_sleep(0.005)
+        lat.append(real_mono() - t)
+    struct.pack_into('<I', mm, 0, 0)        # layout gone: the thread must exit
+    w.libc.syscall(w.nr, ctypes.addressof(buf) + 4, 1, 0x7fffffff, None, None, 0)
+    real_sleep(0.1)
+    del buf; mm.close(); rw.close()
+    return w, lat
+
+real_sleep = __import__('time').sleep
+w, lat = waiter_case(True)
+check('waiter: PID 1 wake notifies at once', max(lat) < 0.1, '%r' % lat)
+check('waiter: a seen wake proves PID 1 sends them', w.proven)
+w, lat = waiter_case(False)
+check('waiter: no wakes (older PID 1) still notices within ~1 s', max(lat) < 1.6, '%r' % lat)
+check('waiter: never proven without a wake', not w.proven)
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
