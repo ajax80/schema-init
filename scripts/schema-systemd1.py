@@ -117,6 +117,7 @@ class SeqWaiter:
         if self.magic.value != SHM_MAGIC:
             raise OSError('shm layout %#x' % self.magic.value)
         self.proven = False
+        self.alive = False
 
     def _wait(self, val, secs):
         ts = _Timespec(int(secs), int((secs - int(secs)) * 1e9))
@@ -143,9 +144,11 @@ class SeqWaiter:
                 self.proven = False  # moved with no wake: PID 1 does not send them
             seen = now
             self._notify()
-        self._notify()              # layout changed under us: the loop takes over
+        self.alive = False
+        self._notify()              # layout changed under us: the 1 s tick takes over
 
     def start(self):
+        self.alive = True
         threading.Thread(target=self.run, name='seq-waiter', daemon=True).start()
 
 
@@ -696,6 +699,10 @@ class Systemd1Manager(dbus.service.Object):
         self._shm = ShmSeq()
         self._seen_seq = None
         self._kick = None
+        self._retry = False          # last status read failed: re-read at 1 s
+        self._waiter = None
+        self._tick_src = self._tick_ms = None
+        self._main = False           # per-peer managers never tick; main() sets it
         self._priv_server = None
         # Overlay on PID 1's environment for SetEnvironment/UnsetEnvironment.
         # schema-init is the real spawner and we cannot mutate /proc/1/environ,
@@ -736,7 +743,10 @@ class Systemd1Manager(dbus.service.Object):
             # (NoSuchUnit to every caller) until the next full poll.
             print(f"systemd1: Failed to poll status: {e}", file=sys.stderr)
             self._seen_seq = None
+            self._retry = True
+            self.arm_tick()
             return True
+        self._retry = False
 
         current_names = set()
         for s in services_list:
@@ -792,6 +802,8 @@ class Systemd1Manager(dbus.service.Object):
             os.read(fd, 64)
         except BlockingIOError:
             pass
+        if self._waiter is not None and not self._waiter.alive:
+            self.arm_tick()
         wait = self._poll_cache_sec - (time.monotonic() - self._last_poll)
         if wait <= 0:
             self.poll_and_update()
@@ -805,13 +817,31 @@ class Systemd1Manager(dbus.service.Object):
         return False
 
     def tick(self):
+        self._tick_src = None
         self.poll_and_update()
         # Every tick, spawn or not: action calls spawn schema-ctl too, and a
         # half-closed private peer busy-spins the loop until swept.
         self._reap_dead_pidfds()
         self._reap_dead_conns()
         gc.collect()
-        return True
+        self.arm_tick()
+        return False
+
+    # 1 s while there is something only a tick catches: a private peer that
+    # may half-close (it spins the loop until swept), a failed read to retry,
+    # no live seq waiter. Otherwise SWEEP_S.
+    def arm_tick(self):
+        if not self._main:
+            return
+        srv = self._priv_server
+        fast = (self._waiter is None or not self._waiter.alive or self._retry
+                or bool(srv is not None and srv.conn_mgrs))
+        ms = 1000 if fast else SWEEP_S * 1000
+        if self._tick_src is not None:
+            if ms >= self._tick_ms:
+                return
+            GLib.source_remove(self._tick_src)
+        self._tick_src, self._tick_ms = GLib.timeout_add(ms, self.tick), ms
 
     def _reap_dead_conns(self):
         # A private-socket peer that half-closes (data queued, write side gone)
@@ -1292,6 +1322,7 @@ PRIVATE_SOCKET_PATH = '/run/systemd/private'
 
 class PrivateSocketServer(dbus.server.Server):
     conn_mgrs = None
+    on_peer = None
 
     def connection_added(self, conn):
         if self.conn_mgrs is None:
@@ -1301,6 +1332,8 @@ class PrivateSocketServer(dbus.server.Server):
         except Exception:
             pass
         self.conn_mgrs[id(conn)] = Systemd1Manager(conn)
+        if self.on_peer:
+            self.on_peer()
 
     def connection_removed(self, conn):
         m = (self.conn_mgrs or {}).pop(id(conn), None)
@@ -1368,6 +1401,7 @@ def main():
         sys.exit(1)
 
     manager = Systemd1Manager(bus)
+    manager._main = True
     # Registered AFTER the manager so real units, which register at exact
     # paths, keep winning the dispatch; this only catches what is left.
     unknown_units = UnknownUnitFallback(bus)
@@ -1390,18 +1424,22 @@ def main():
     # The tick spawns schema-ctl only when PID 1's seq moved (or FULL_POLL_S).
     # With a seq waiter it only sweeps, every SWEEP_S; without one it is the
     # 1 s poll it always was.
-    tick_ms = 1000
     rfd, wfd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        SeqWaiter(wfd).start()
+        waiter = SeqWaiter(wfd)
+        # the watch before the thread: a failure here must not leave a thread
+        # writing into a closed (soon reused) fd
         GLib.io_add_watch(rfd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, manager._on_seq)
-        tick_ms = SWEEP_S * 1000
+        waiter.start()
+        manager._waiter = waiter
         print("systemd1: waiting on PID 1's shm seq")
     except (OSError, AttributeError) as e:
         os.close(rfd)
         os.close(wfd)
         print(f"systemd1: no seq waiter ({e}); 1 s poll", file=sys.stderr)
-    GLib.timeout_add(tick_ms, manager.tick)
+    if manager._priv_server is not None:
+        manager._priv_server.on_peer = manager.arm_tick
+    manager.arm_tick()
 
     def shutdown_handler(sig, frame):
         print(f"systemd1: Received signal {sig}, shutting down...")

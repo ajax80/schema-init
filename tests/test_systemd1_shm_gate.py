@@ -44,6 +44,12 @@ def manager(path=SHM):
     mgr._poll_cache_sec = 0.8
     mgr._shm = m.ShmSeq(path)
     mgr._seen_seq = None
+    mgr._kick = None
+    mgr._retry = False
+    mgr._waiter = None
+    mgr._tick_src = mgr._tick_ms = None
+    mgr._main = False
+    mgr._priv_server = None
     return mgr
 
 def step(mgr, secs=1.0):
@@ -104,6 +110,29 @@ check('failed read keeps the units', 'foo.service' in mgr.units, repr(mgr.units)
 m.subprocess.run = fake_run
 step(mgr)
 check('failed read: next tick polls again with seq still', spawns[0] == 3, str(spawns[0]))
+
+# -- arm_tick: 1 s only while something needs it ---------------------------
+armed, removed = [], []
+m.GLib.timeout_add = lambda ms, fn, *a: (armed.append(ms), len(armed))[1]
+m.GLib.source_remove = lambda src: removed.append(src)
+class Live:
+    alive = True
+class Srv:
+    conn_mgrs = None
+mgr = manager(); mgr._main = True; mgr._waiter = Live(); mgr._priv_server = Srv()
+mgr.arm_tick()
+check('tick: idle with a live waiter is SWEEP_S', armed[-1] == m.SWEEP_S * 1000, repr(armed))
+Srv.conn_mgrs = {1: object()}
+mgr.arm_tick()
+check('tick: a private peer brings it back to 1 s at once', armed[-1] == 1000 and removed, repr((armed, removed)))
+Srv.conn_mgrs = None
+mgr._tick_src = None; mgr._retry = True; mgr.arm_tick()
+check('tick: a failed read retries at 1 s', armed[-1] == 1000, repr(armed))
+mgr._tick_src = None; mgr._retry = False; mgr._waiter.alive = False; mgr.arm_tick()
+check('tick: a dead waiter falls back to 1 s', armed[-1] == 1000, repr(armed))
+n = len(armed)
+peer = manager(); peer.arm_tick()
+check('tick: a per-peer manager never arms one', len(armed) == n, repr(armed))
 
 # -- SeqWaiter: sleeps on seq as a futex, woken by PID 1's FUTEX_WAKE -------
 import ctypes, mmap, threading, time as _t
