@@ -2509,9 +2509,10 @@ class SessionRegistry:
             print(f"login1-stub: uaccess reconcile failed on {seat_id}: {e!r}",
                   file=sys.stderr)
             auth.retry = (active_uid, time.monotonic() + UACCESS_RETRY_S)
-        # nobody active and nothing owed: forget the seat, so a later login
-        # is a fresh full grant
-        if auth.idle():
+        # nobody active and nothing owed: forget a seat without VTs (a
+        # coordinator's seat is kept; owner None already makes the next
+        # login a full grant)
+        if auth.idle() and seat_id not in getattr(self, 'coordinators', {}):
             self.auth.pop(seat_id, None)
 
     def _write_if_changed(self, path, content):
@@ -2562,6 +2563,8 @@ class SessionRegistry:
 # always comes from the foreground read, never from the signal count.
 
 VT_WATCHDOG_MS = VT_RELEASE_ACK_MS + 2000
+DEGRADED_BACKOFF_MS = (250, 500, 1000, 2000, 5000)
+ACQUIRE_RESTARTS = 3
 
 
 def _session_vt(o):
@@ -2584,6 +2587,8 @@ class VTTransitionCoordinator:
         self.departing = None
         self._from_vt = 0
         self._ack_timer = None
+        self._watchdog = None
+        self._backoff = 0
         self._srcs = []
 
     @property
@@ -2675,18 +2680,27 @@ class VTTransitionCoordinator:
             return sessions[sid]
         cands = [o for o in sessions.values()
                  if o.record.seat == self.seat_id and _session_vt(o) == vt]
+        # a VT the login path wrote outranks one captured at TakeControl,
+        # which is only the caller's claim
+        placed = [o for o in cands if o.record.vtnr == vt]
+        if placed:
+            cands = placed
         if len({o.record.uid for o in cands}) != 1:
             # none, or two users on one VT with no recorded transfer: nobody,
             # never "newest wins"
             return None
         return next((o for o in cands if o.vt_fd is not None), cands[0])
 
+    # A TakeControl on the front VT transfers it (the user's KWin after the
+    # greeter) — but only for a session the login path itself put on that VT:
+    # a VT captured at TakeControl is the caller's claim, and would let a
+    # background session take someone else's seat.
     def on_take_control(self, session):
-        vt = _session_vt(session)
-        if vt and vt == self.read_fg():
-            self.vt_owner[vt] = session.sid
+        fg = self.read_fg()
+        if fg and session.record.vtnr == fg:
+            self.vt_owner[fg] = session.sid
         if self.state == 'STABLE':
-            self.on_fg_changed(self.read_fg())
+            self.on_fg_changed(fg)
 
     def on_session_removed(self, session):
         self.obligations.drop_work_for(session.sid)
@@ -2707,12 +2721,13 @@ class VTTransitionCoordinator:
     # master is dropped (the kernel makes the next opener of the card master),
     # then master goes and evdev clients are revoked. Failures become
     # obligations; nothing here waits on the compositor.
-    def _deactivate(self, d, kind):
+    def _deactivate(self, d, kind, revoke_acl=True):
         d._set_active(False)
         if self.active is d:
             self.active = None
-        self.auth.owner, self.auth.fp = None, {}
-        self.auth.revoke_uid(d.record.uid, time.monotonic() + ACL_STEP_BUDGET_S)
+        if revoke_acl:
+            self.auth.owner, self.auth.fp = None, {}
+            self.auth.revoke_uid(d.record.uid, time.monotonic() + ACL_STEP_BUDGET_S)
         paused = set()
         for key in _drm_first(d.live):
             fd = d.devices.get(key)
@@ -2754,16 +2769,22 @@ class VTTransitionCoordinator:
             self._reldisp(self._fd_for_vt(fg), 1)
             self._from_vt = fg
             return
-        departing = self.owner_of(fg)
+        departing = self.owner_of(fg) if fg else self.active
         if departing is None or departing.vt_fd is None:
             print("login1-stub: VT release with no mediated owner in front — releasing")
             self.gen += 1
+            if self.active is not None:
+                self._deactivate(self.active, 'pause')
             self._reldisp(self._fd_for_vt(fg), 1)
             self.state, self._from_vt = 'SWITCH_PENDING', fg
+            self._arm_watchdog()
+            self.registry.schedule_recovery()
             return
         self.gen += 1
         self.state, self.departing, self._from_vt = 'RELEASING', departing, fg
         print(f"login1-stub: VT release requested — session {departing.sid} leaves VT {fg}")
+        self._from_vt = fg or _session_vt(departing)
+        self._arm_watchdog()
         departing.pending_acks = self._deactivate(departing, 'pause')
         if departing.pending_acks:
             gen = self.gen
@@ -2800,6 +2821,7 @@ class VTTransitionCoordinator:
         d.pending_acks.clear()
         self._reldisp(d.vt_fd if d.vt_fd is not None else self._fd_for_vt(self._from_vt), 1)
         self.state = 'SWITCH_PENDING'
+        self._arm_watchdog()
 
     # -- acquire --------------------------------------------------------------
 
@@ -2810,6 +2832,11 @@ class VTTransitionCoordinator:
             return
         if not fg:
             print("login1-stub: VT acquire with the foreground unreadable — nobody granted")
+            if self.active is not None:
+                self._deactivate(self.active, 'gone')
+            if self.state == 'STABLE':
+                self.state = 'SWITCH_PENDING'
+            self._arm_watchdog()
             return
         if self.state == 'STABLE' and self.active is not None \
                 and _session_vt(self.active) == fg:
@@ -2826,36 +2853,58 @@ class VTTransitionCoordinator:
             if vt != self._from_vt:
                 self.acquire(vt)
             return
+        if self.state == 'DEGRADED':
+            self.acquire(vt)
+            return
         owner = self.owner_of(vt)
         if owner is self.active:
             return
         if self.active is not None:
-            # an unmediated change: the switch already happened, nothing to wait for
-            print(f"login1-stub: VT {vt} in front (unmediated) — session "
-                  f"{self.active.sid} leaves")
-            self._deactivate(self.active, 'gone')
+            a = self.active
+            if _session_vt(a) == vt:
+                # a TakeControl transfer on the same VT: the user keeps their
+                # ACLs when it is the same user
+                print(f"login1-stub: VT {vt} transferred from session {a.sid}")
+                self._deactivate(a, 'pause',
+                                 revoke_acl=owner is None or owner.record.uid != a.record.uid)
+            else:
+                # an unmediated change: the switch already happened, nothing to wait for
+                print(f"login1-stub: VT {vt} in front (unmediated) — session {a.sid} leaves")
+                self._deactivate(a, 'gone')
         self.acquire(vt)
 
-    def acquire(self, fg):
-        if self._ack_timer is not None:
-            GLib.source_remove(self._ack_timer)
-            self._ack_timer = None
+    # The kernel can move again while setfacl runs: the front VT is re-read
+    # before the grant, after it, before each device step and before going
+    # active. A stale acquisition is dropped at the first boundary that sees
+    # the move, and what it already did (grants, master, reopened fds) is
+    # undone as release input, never left behind untracked.
+    def acquire(self, fg, _restarts=0):
+        self._cancel_timers()
         self.gen += 1
         gen = self.gen
         self.obligations.drop_stale_work(gen)
         self.departing = None
         incoming = self.owner_of(fg)
+        # one owner: anyone else still active, or still holding live devices
+        # (a re-exec, a missed signal), is released first
+        for o in list(self.registry.sessions.values()):
+            if o is not incoming and o.record.seat == self.seat_id and (o.live or o is self.active):
+                self._deactivate(o, 'gone')
         self.state = 'STABLE'
         if incoming is None:
             self.active = None
             print(f"login1-stub: VT {fg} acquired — no session owns it")
             self._publish()
             return
+        if not self._still(fg):
+            return self._restart(incoming, _restarts)
         print(f"login1-stub: VT {fg} acquired — session {incoming.sid} (uid "
               f"{incoming.record.uid})")
         uid = incoming.record.uid
         withhold = self.auth.withheld_for(uid)
         bad = self.auth.grant_uid(uid, time.monotonic() + ACL_STEP_BUDGET_S, withhold)
+        if not self._still(fg):
+            return self._restart(incoming, _restarts)
         for n in sorted(set(bad) | withhold):
             self.obligations.add_work(gen, 'grant', incoming.sid, n)
         self.auth.adopt_owner(uid)
@@ -2863,11 +2912,70 @@ class VTTransitionCoordinator:
             self._reldisp(incoming.vt_fd, VT_ACKACQ)
         self.obligations.resolve_master_for(incoming.sid)
         for key in _drm_first(incoming.devices):
+            if not self._still(fg):
+                return self._restart(incoming, _restarts)
             self._ready_device(incoming, key, gen)
+        if not self._still(fg):
+            return self._restart(incoming, _restarts)
         self.active = incoming
         incoming._set_active(True)
         self._publish()
         self.registry.schedule_recovery()
+
+    def _still(self, fg):
+        return self.read_fg() == fg
+
+    def _restart(self, abandoned, restarts):
+        print(f"login1-stub: VT moved during the acquire of session {abandoned.sid} — "
+              f"abandoned", file=sys.stderr)
+        self._deactivate(abandoned, 'pause')
+        fg = self.read_fg()
+        if fg and restarts < ACQUIRE_RESTARTS:
+            return self.acquire(fg, restarts + 1)
+        self.state = 'SWITCH_PENDING'
+        self._from_vt = 0
+        self._arm_watchdog()
+
+    # -- watchdog -------------------------------------------------------------
+
+    def _cancel_timers(self):
+        for name in ('_ack_timer', '_watchdog'):
+            t = getattr(self, name)
+            if t is not None:
+                GLib.source_remove(t)
+                setattr(self, name, None)
+        self._backoff = 0
+
+    def _arm_watchdog(self, ms=VT_WATCHDOG_MS):
+        if self._watchdog is not None:
+            GLib.source_remove(self._watchdog)
+        self._watchdog = GLib.timeout_add(ms, self._on_watchdog)
+
+    # Every transient state ends here at the latest. Re-release if the kernel
+    # may still be waiting on us; take whatever is in front once it can be
+    # read (the departing VT itself if the switch never happened). Neither
+    # possible: DEGRADED — no grants, nobody active, retried on a backoff.
+    def _on_watchdog(self):
+        self._watchdog = None
+        if self.state == 'STABLE':
+            return False
+        if self.state == 'RELEASING':
+            self._finish_release(self.gen)
+        fg = self.read_fg()
+        if fg:
+            print(f"login1-stub: VT watchdog — VT {fg} in front, settling "
+                  f"(was {self.state})", file=sys.stderr)
+            self.acquire(fg)
+            return False
+        r = self._reldisp(self._fd_for_vt(self._from_vt), 1)
+        if not r.ok and self.state != 'DEGRADED':
+            print("login1-stub: VT DEGRADED — foreground unreadable and VT_RELDISP "
+                  "failing; no grants until it clears", file=sys.stderr)
+            self.state = 'DEGRADED'
+        ms = DEGRADED_BACKOFF_MS[min(self._backoff, len(DEGRADED_BACKOFF_MS) - 1)]
+        self._backoff += 1
+        self._watchdog = GLib.timeout_add(ms, self._on_watchdog)
+        return False
 
     # The device-readiness gate: ResumeDevice only for a device whose node is
     # granted to this uid, with no other user's unresolved obligation on it,

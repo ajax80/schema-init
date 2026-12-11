@@ -605,15 +605,13 @@ class Rig:
         clear_sessions()
         for sid, uid, vt in sessions:
             write_session(sid, UID=uid, VTNR=vt)
-        self.reg = L.SessionRegistry(private_bus())
-        self.reg.sync()
-        self.co = self.reg.coordinators['seat0']
         self.fg = [fg]
         self.log = []
         self.fail_grant = set()
+        self.on_setfacl = None
         self.card = mknodes('rigcard', 1)[0]
+        self.nodes = [self.card]
         self.fdsid = {}
-        self.saved = []
         L_patches = dict(
             setfacl_batch=self._setfacl,
             open_device=self._open,
@@ -621,9 +619,12 @@ class Rig:
         self._p = [Patch(L, **L_patches), Patch(L.fcntl, ioctl=self._ioctl)]
         for p in self._p:
             p.__enter__()
+        self.reg = L.SessionRegistry(private_bus())
+        self.co = self.reg.coordinators['seat0']
         auth = self.co.auth
-        auth.nodes = lambda: [self.card]
+        auth.nodes = lambda: list(self.nodes)
         auth.node_for = lambda key: self.card if key[0] == 226 else None
+        self.reg.sync()
         for sid, uid, vt in sessions:
             o = self.reg.sessions[sid]
             o.vt_fd = self._fd(sid)
@@ -647,6 +648,8 @@ class Rig:
 
     def _setfacl(self, op, uid, nodes, deadline):
         self.log.append((uid, op, tuple(nodes)))
+        if self.on_setfacl:
+            self.on_setfacl(op, uid)
         return [n for n in nodes if (op, uid) in self.fail_grant]
 
     def _ioctl(self, fd, req, arg=0):
@@ -1001,6 +1004,262 @@ def test_active_session_is_coordinators():
         r.close()
 
 
+
+# -- Task 5: ownership, unmediated, revalidation, watchdog --------------------
+
+def test_takecontrol_transfer():
+    r = Rig([('87', 990, 1), ('88', 1001, 1)], fg=1)
+    try:
+        r.take_control('87')
+        g = r.reg.sessions['87']
+        g.live = set(g.devices)
+        for fd in g.devices.values():
+            r.fdsid[fd] = '87'
+        greeter_active = r.co.active is g
+        del r.log[:]
+        r.take_control('88')
+        log = list(r.log)
+        check('ownership: before any transfer two uids on VT1 → the first TakeControl owns it',
+              greeter_active)
+        check('ownership: the user session\'s TakeControl releases the greeter fully '
+              '(ACL revoke, DROP_MASTER, EVIOCREVOKE, pause) before it is granted',
+              r.idx((990, 'revoke', (r.card,))) < r.idx((1001, 'grant', (r.card,)))
+              and ('87', 'DROP_MASTER') in log and ('87', 'EVIOCREVOKE') in log
+              and any(e[0] == '87' and e[1] == 'pause' for e in log)
+              and r.co.active is r.reg.sessions['88'], repr(log))
+    finally:
+        r.close()
+
+
+def test_takecontrol_transfer_same_uid_no_churn():
+    r = Rig([('91', 1001, 1), ('92', 1001, 1)], fg=1)
+    try:
+        r.take_control('91')
+        del r.log[:]
+        r.take_control('92')
+        check('ownership: a same-uid transfer on one VT revokes no ACL',
+              not any(e[1] == 'revoke' for e in r.log) and r.co.active is r.reg.sessions['92'],
+              repr(r.log))
+    finally:
+        r.close()
+
+
+def test_captured_vt_cannot_take_the_seat():
+    r = Rig([('105', 1001, 2)], fg=2)
+    try:
+        r.start('105')
+        write_session('106', UID=1002, VTNR='')       # no VT from the login path
+        r.reg.sync()
+        b = r.reg.sessions['106']
+        b.vtnr = 2                                     # what TakeControl captures
+        r.take_control('106')
+        check('ownership: a VT captured at TakeControl never transfers the seat (review)',
+              r.co.active is r.reg.sessions['105'] and r.co.vt_owner.get(2) != '106',
+              repr((r.co.active and r.co.active.sid, r.co.vt_owner)))
+    finally:
+        r.close()
+
+
+def test_acquire_sweeps_stray_live():
+    r = Rig([('107', 1001, 2), ('108', 1002, 3)], fg=2)
+    try:
+        r.start('107')
+        a = r.reg.sessions['107']
+        r.co.active = None                     # e.g. lost across a re-exec
+        r.fg[0] = 3
+        r.co.on_fg_changed(3)
+        check('acquire: a session still holding live devices is paused first (review)',
+              not a.live and ('107', 'DROP_MASTER') in r.log
+              and r.idx((1001, 'revoke', (r.card,))) < r.idx((1002, 'grant', (r.card,))),
+              repr(r.log))
+    finally:
+        r.close()
+
+
+def test_two_uids_no_transfer_zero_active():
+    r = Rig([('89', 990, 1), ('90', 1001, 1)], fg=1)
+    try:
+        r.co.on_fg_changed(1)
+        check('ownership: two uids on a VT with no transfer → zero active, no grants',
+              r.co.active is None and not any(e[1] == 'grant' for e in r.log), repr(r.log))
+    finally:
+        r.close()
+
+
+def test_unmediated_ordering():
+    r = Rig([('82', 1001, 2), ('83', 1002, 5)], fg=2)
+    try:
+        r.start('82')
+        r.reg.sessions['83'].vt_fd = None          # a tty login: not mediated
+        r.fg[0] = 5
+        r.co.on_fg_changed(5)
+        log = list(r.log)
+        g = r.idx((1002, 'grant', (r.card,)))
+        check('unmediated: the old owner\'s revoke, DROP_MASTER and EVIOCREVOKE precede the grant (case 7)',
+              r.idx((1001, 'revoke', (r.card,))) < g and r.idx(('82', 'DROP_MASTER')) < g
+              and r.idx(('82', 'EVIOCREVOKE')) < g and r.co.active is r.reg.sessions['83'],
+              repr(log))
+    finally:
+        r.close()
+
+
+def test_unknown_fg():
+    r = Rig([('93', 1001, 2), ('94', 1002, 3)], fg=2)
+    try:
+        r.start('93')
+        faults({'FG': 'EIO'})
+        r.co.on_fg_changed(r.co.read_fg())
+        r.reg.poll()
+        kept = r.co.active is r.reg.sessions['93']
+        r.co.on_release()
+        o = r.reg.sessions['93']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        del r.log[:]
+        r.co.on_acquire()
+        check('unknown fg: the mediated owner keeps the seat across syncs (case 8)', kept)
+        check('unknown fg: an acquire grants nobody and activates nobody',
+              not any(e[1] in ('grant', 'resume') for e in r.log) and r.co.active is None,
+              repr(r.log))
+    finally:
+        r.close()
+
+
+def _switch(r, frm_sid, to_vt):
+    r.chvt(to_vt)
+    o = r.reg.sessions[frm_sid]
+    r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+    r.co.on_acquire()
+
+
+def test_alice_two_vts_bob():
+    r = Rig([('84', 1001, 2), ('85', 1002, 3), ('86', 1001, 4)], fg=2)
+    try:
+        r.start('84')
+        _switch(r, '84', 3)
+        a = (r.idx((1001, 'revoke', (r.card,))), r.idx((1002, 'grant', (r.card,))))
+        del r.log[:]
+        _switch(r, '85', 4)
+        b = (r.idx((1002, 'revoke', (r.card,))), r.idx((1001, 'grant', (r.card,))))
+        check('alice VT2+VT4, bob VT3: alice revoked before bob is granted, and back (case 13)',
+              a[0] < a[1] and b[0] < b[1] and r.co.active is r.reg.sessions['86'], repr((a, b)))
+    finally:
+        r.close()
+
+
+def test_fg_moves_during_acl():
+    r = Rig([('95', 1001, 2), ('96', 1002, 3), ('97', 1001, 4)], fg=2)
+    try:
+        r.start('95')
+        r.chvt(3)
+        o = r.reg.sessions['95']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+
+        def move(op, uid):
+            if op == 'grant' and uid == 1002:
+                r.fg[0] = 4                 # chvt 4 lands while bob's grant runs
+                r.on_setfacl = None
+        r.on_setfacl = move
+        del r.log[:]
+        r.co.on_acquire()
+        log = list(r.log)
+        check('revalidate: the stale acquire is abandoned — bob never resumed (case 21)',
+              not any(e[0] == '96' and e[1] in ('resume', 'SET_MASTER') for e in log)
+              and r.co.active is r.reg.sessions['97'], repr(log))
+        check('revalidate: bob\'s landed grant is revoked before alice is granted (case 32)',
+              r.idx((1002, 'revoke', (r.card,))) < log.index((1001, 'grant', (r.card,)))
+              and 1002 not in r.co.auth.granted, repr(log))
+    finally:
+        r.close()
+
+
+def test_watchdog_stuck_pending():
+    r = Rig([('98', 1001, 2), ('99', 1002, 3)], fg=2)
+    try:
+        r.start('98')
+        o = r.reg.sessions['98']
+        r.co.on_release()
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.fg[0] = 3                         # switched; SIGUSR2 and the sysfs event both lost
+        t0 = time.monotonic()
+        while r.co.state != 'STABLE' and time.monotonic() - t0 < 4:
+            spin(0.02)
+        took = (time.monotonic() - t0) * 1000
+        check('watchdog: a stuck SWITCH_PENDING recovers to STABLE (case 22)',
+              r.co.state == 'STABLE' and r.co.active is r.reg.sessions['99']
+              and took <= L.VT_WATCHDOG_MS + 150, '%.0f ms' % took)
+    finally:
+        r.close()
+
+
+def test_watchdog_back_to_departing():
+    r = Rig([('100', 1001, 2)], fg=2)
+    try:
+        r.start('100')
+        o = r.reg.sessions['100']
+        r.co.on_release()                    # chvt to a VT the kernel refuses
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        t0 = time.monotonic()
+        while r.co.state != 'STABLE' and time.monotonic() - t0 < 4:
+            spin(0.02)
+        check('watchdog: a switch that never happened gives the departing desktop back',
+              r.co.active is o and ('100', 'resume', DRM) in r.log, repr(r.co.state))
+    finally:
+        r.close()
+
+
+def test_watchdog_degraded():
+    r = Rig([('101', 1001, 2), ('102', 1002, 3)], fg=2)
+    try:
+        r.start('101')
+        o = r.reg.sessions['101']
+        faults({'FG': 'EIO', 'RELDISP': 'EIO'})
+        r.co.on_release()
+        o.pending_acks.clear()
+        t0 = time.monotonic()
+        while r.co.state != 'DEGRADED' and time.monotonic() - t0 < 5:
+            spin(0.02)
+        degraded = r.co.state == 'DEGRADED' and not r.co.is_stable()
+        del r.log[:]
+        spin(0.6)
+        no_grants = not any(e[1] == 'grant' for e in r.log) and r.co.active is None
+        r.fg[0] = 3
+        faults(None)
+        t0 = time.monotonic()
+        while r.co.state != 'STABLE' and time.monotonic() - t0 < 7:
+            spin(0.02)
+        check('DEGRADED: fg unreadable and RELDISP failing → DEGRADED, never STABLE (case 33)',
+              degraded, r.co.state)
+        check('DEGRADED: no grants, nobody active', no_grants, repr(r.log))
+        check('DEGRADED: recovers once the faults clear',
+              r.co.state == 'STABLE' and r.co.active is r.reg.sessions['102'], r.co.state)
+    finally:
+        r.close()
+
+
+def test_drm_hotplug_mid_transition():
+    r = Rig([('103', 1001, 2), ('104', 1002, 3)], fg=2)
+    try:
+        r.start('103')
+        r.co.on_release()
+        new = mknodes('hotcard', 1)[0]
+        r.nodes.append(new)
+        del r.log[:]
+        r.reg._write_derived()               # a udev event wakes a sync mid-release
+        mid = [e for e in r.log if e[1] == 'grant']
+        o = r.reg.sessions['103']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.fg[0] = 3
+        r.co.on_acquire()
+        grants = [e for e in r.log if e[1] == 'grant']
+        check('hotplug: a card appearing mid-release is granted to nobody then (case 12)',
+              mid == [], repr(mid))
+        check('hotplug: it goes to the incoming uid only, at acquire',
+              any(e[0] == 1002 and new in e[2] for e in grants)
+              and not any(e[0] == 1001 and new in e[2] for e in grants), repr(grants))
+    finally:
+        r.close()
+
+
 TESTS = [
     test_outcomes_report_errno,
     test_fault_file_injects,
@@ -1042,6 +1301,19 @@ TESTS = [
     test_evdev_revoke_failure_blocks,
     test_acquire_ignores_retry_gate,
     test_active_session_is_coordinators,
+    test_takecontrol_transfer,
+    test_takecontrol_transfer_same_uid_no_churn,
+    test_captured_vt_cannot_take_the_seat,
+    test_acquire_sweeps_stray_live,
+    test_two_uids_no_transfer_zero_active,
+    test_unmediated_ordering,
+    test_unknown_fg,
+    test_alice_two_vts_bob,
+    test_fg_moves_during_acl,
+    test_watchdog_stuck_pending,
+    test_watchdog_back_to_departing,
+    test_watchdog_degraded,
+    test_drm_hotplug_mid_transition,
 ]
 
 
