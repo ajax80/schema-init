@@ -7,6 +7,8 @@ import subprocess
 import json
 import re
 import gc
+import mmap
+import struct
 import resource
 import select
 import tempfile
@@ -26,6 +28,49 @@ SYSTEMD_COMPAT_VERSION = "256"
 # hand-built boxes have /usr/local/bin/schema-ctl.
 SCHEMA_CTL = next((p for p in ("/usr/bin/schema-ctl", "/usr/local/bin/schema-ctl")
                    if os.access(p, os.X_OK)), "/usr/bin/schema-ctl")
+
+# PID 1's shm export (schema_shm.h): magic, then a seq it bumps after every
+# change a reader can see. Reading it is what lets the 1 s tick skip spawning
+# schema-ctl while nothing moved (#644: that spawn was ~4 wake-ups/s idle).
+SHM_PATH = os.environ.get('SCHEMA_SHM_PATH', '/dev/shm/schema-init')
+SHM_MAGIC = 0x53434d04
+# A full poll at least this often whatever seq says: excise_reason and
+# CanReload are not in shm, and a missed seq must not freeze the units forever.
+FULL_POLL_S = 30.0
+
+
+class ShmSeq:
+    def __init__(self, path=None):
+        self.path = path or SHM_PATH
+        self.mm = None
+
+    def _open(self):
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            self.mm = mmap.mmap(fd, 8, prot=mmap.PROT_READ)
+        except (OSError, ValueError):
+            self.mm = None
+        finally:
+            os.close(fd)
+
+    # None = no usable export: the caller polls as it always did.
+    def read(self):
+        for _ in range(2):
+            if self.mm is None:
+                self._open()
+                if self.mm is None:
+                    return None
+            magic, seq = struct.unpack_from('<II', self.mm, 0)
+            if magic == SHM_MAGIC:
+                return seq
+            # a PID 1 with another layout, or an export recreated under us
+            self.mm.close()
+            self.mm = None
+        return None
+
 
 # Unit names reach schema_ctl() from D-Bus callers (any local client on the
 # system bus) and we run as root. schema-ctl's wire protocol is newline-
@@ -571,6 +616,8 @@ class Systemd1Manager(dbus.service.Object):
         self.next_job_id = 1
         self._last_poll = 0.0
         self._poll_cache_sec = 0.8
+        self._shm = ShmSeq()
+        self._seen_seq = None
         self._priv_server = None
         # Overlay on PID 1's environment for SetEnvironment/UnsetEnvironment.
         # schema-init is the real spawner and we cannot mutate /proc/1/environ,
@@ -586,12 +633,19 @@ class Systemd1Manager(dbus.service.Object):
         # schema-ctl subprocess. Under the session-bus relay, KDE/Ferrix poll
         # these ~10x/sec; the child pidfds outlived the call and the fd table
         # hit RLIMIT_NOFILE -> EMFILE -> libdbus busy-spin (100% CPU). Cache for
-        # _poll_cache_sec so only the 1s timer actually spawns, and force a GC
-        # pass to reap any lingering Popen pidfds.
+        # _poll_cache_sec, and spawn only when PID 1's seq moved; tick() sweeps
+        # the lingering pidfds.
         now = time.monotonic()
         if not force and (now - self._last_poll) < self._poll_cache_sec:
             return True
+        seq = self._shm.read()
+        if (not force and seq is not None and seq == self._seen_seq
+                and now - self._last_poll < FULL_POLL_S):
+            return True
         self._last_poll = now
+        # Read before the spawn: a change landing during it bumps seq again
+        # and the next tick looks, instead of being lost.
+        self._seen_seq = seq
         try:
             # Query schema-ctl status --json
             res = subprocess.run([SCHEMA_CTL, 'status', '--json'], capture_output=True, text=True, timeout=5)
@@ -649,6 +703,12 @@ class Systemd1Manager(dbus.service.Object):
                 self.UnitRemoved(name, dbus.ObjectPath(unit.path))
                 unit.remove_from_connection()
 
+        return True
+
+    def tick(self):
+        self.poll_and_update()
+        # Every tick, spawn or not: action calls spawn schema-ctl too, and a
+        # half-closed private peer busy-spins the loop until swept.
         self._reap_dead_pidfds()
         self._reap_dead_conns()
         gc.collect()
@@ -1225,8 +1285,8 @@ def main():
 
     loop = GLib.MainLoop()
 
-    # GLib Timeout to poll status every 1 second
-    GLib.timeout_add(1000, manager.poll_and_update)
+    # 1 s tick; it spawns schema-ctl only when PID 1's seq moved (or FULL_POLL_S)
+    GLib.timeout_add(1000, manager.tick)
 
     def shutdown_handler(sig, frame):
         print(f"systemd1: Received signal {sig}, shutting down...")
