@@ -1034,7 +1034,125 @@ def test_vt_signal_sources_released():
         clear_sessions()
 
 
+
+def test_background_acquire_touches_nothing():
+    # Charles VT-01: a session whose VT is not in front must not ack, take
+    # master, resume or go active when another session's acquire fires.
+    clear_sessions()
+    write_session(18, os.getpid(), VTNR=1)
+    reg = L.SessionRegistry(private_bus())
+    reg.sync()
+    obj = reg.sessions['18']
+    calls = []
+    obj._reldisp = lambda *a: calls.append('ack')
+    obj._drm_master = lambda *a, **k: calls.append('master')
+    obj.ResumeDevice = lambda *a: calls.append('resume')
+    obj._set_active = lambda a: calls.append('active=%s' % a)
+    obj.before_resume = lambda fg: calls.append('acl')
+    rfd = os.open('/dev/null', os.O_RDWR)
+    obj.devices, obj.vt_fd = {(226, 1): rfd}, rfd
+    real = L.read_active_vt
+    try:
+        L.read_active_vt = lambda: 2
+        obj._on_vt_acquire()
+        check('VT-01: a background session does nothing on another VT\'s acquire', calls == [], repr(calls))
+        L.read_active_vt = lambda: 1
+        obj._on_vt_acquire()
+        check('VT-01: the foreground session acks, grants, takes master, resumes, goes active',
+              calls == ['ack', 'acl', 'master', 'resume', 'active=True'], repr(calls))
+        del calls[:]
+        L.read_active_vt = lambda: 0
+        obj._on_vt_acquire()
+        check('VT-01: an unreadable foreground still resumes (never leave the owner black)',
+              'resume' in calls and 'active=True' in calls, repr(calls))
+    finally:
+        L.read_active_vt = real
+        obj.devices, obj.vt_fd = {}, None
+        os.close(rfd)
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
+def test_unmediated_resume_grants_first():
+    # Charles VT-03: the poll path resumes too, and needs the ACL first
+    clear_sessions()
+    write_session(19, os.getpid(), VTNR=4)
+    reg = L.SessionRegistry(private_bus())
+    reg.sync()
+    obj = reg.sessions['19']
+    order = []
+    obj.before_resume = lambda fg: order.append('acl')
+    obj._drm_master = lambda *a, **k: None
+    obj.ResumeDevice = lambda *a: order.append('resume')
+    rfd = os.open('/dev/null', os.O_RDWR)
+    obj.devices = {(226, 1): rfd}
+    try:
+        obj.active = False
+        obj.on_vt_changed(4)
+        check('VT-03: unmediated resume grants the ACL before ResumeDevice',
+              order[:2] == ['acl', 'resume'], repr(order))
+    finally:
+        obj.devices = {}
+        os.close(rfd)
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
+def test_seat_active_needs_the_front_vt():
+    clear_sessions()
+    write_session(20, os.getpid(), VTNR=1)
+    write_session(21, os.getpid(), VTNR=2, TYPE='tty')
+    reg = L.SessionRegistry(private_bus())
+    reg.sync()
+    real = L.read_active_vt
+    try:
+        g, t = reg.sessions['20'], reg.sessions['21']
+        g.vt_fd = -1                       # mediated
+        g.active = t.active = True         # g's flag is stale: VT2 is in front
+        L.read_active_vt = lambda: 2
+        check('VT-04: a mediated session off the front VT is not the active one',
+              reg.active_session_for_seat('seat0')[0] == '21', repr(reg.active_session_for_seat('seat0')))
+        L.read_active_vt = lambda: 0       # foreground unreadable
+        check('VT-04: unknown foreground keeps a mediated flag, drops a tty one',
+              reg.active_session_for_seat('seat0')[0] == '20', repr(reg.active_session_for_seat('seat0')))
+        g.active = False
+        check('VT-04: unknown foreground never selects a tty session on its stale flag',
+              reg.active_session_for_seat('seat0')[0] == '', repr(reg.active_session_for_seat('seat0')))
+    finally:
+        L.read_active_vt = real
+        reg.sessions['20'].vt_fd = None
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
+
+def test_grant_uses_the_callers_foreground():
+    reg = L.SessionRegistry(private_bus())
+    got = []
+    reg._reconcile_uaccess = lambda seat, uid, **k: got.append(uid)
+    o = type('S', (), {})()
+    o.record = type('R', (), {'seat': 'seat0', 'uid': UID})()
+    o.vtnr = 1
+    real = L.read_active_vt
+    try:
+        L.read_active_vt = lambda: 0          # sysfs disagrees: must not matter
+        reg._grant_on_acquire(o, 1)
+        reg._grant_on_acquire(o, 2)
+        reg._grant_on_acquire(o, 0)
+        check('grant follows the foreground the resume decided on, unknown grants nothing',
+              got == [UID], repr(got))
+    finally:
+        L.read_active_vt = real
+
+
 TESTS = [
+    test_grant_uses_the_callers_foreground,
+    test_background_acquire_touches_nothing,
+    test_unmediated_resume_grants_first,
+    test_seat_active_needs_the_front_vt,
     test_vt_signal_sources_released,
     test_acquire_grant_skips_retry_gate,
     test_seat_active_ignores_backgrounded_tty,
