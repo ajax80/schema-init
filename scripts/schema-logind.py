@@ -717,6 +717,30 @@ FAST_RETRY_MS = 100
 FAST_RETRY_WINDOW_S = 5.0
 
 
+# Does any process of `uid` (None: of anyone) hold an open fd on char device `key`? Only asked
+# for an evdev obligation that lost its fd across a re-exec, which should not
+# happen at all, so the /proc walk never runs on a healthy box.
+def rdev_held_by_uid(uid, key):
+    want = os.makedev(*key)
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            if uid is not None and os.stat('/proc/' + pid).st_uid != uid:
+                continue
+            fds = os.listdir('/proc/%s/fd' % pid)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                st = os.stat('/proc/%s/fd/%s' % (pid, fd))
+            except OSError:
+                continue
+            if stat.S_ISCHR(st.st_mode) and st.st_rdev == want:
+                return True
+    return False
+
+
 class Obligations:
     """A seat's security obligations and its pending work.
 
@@ -729,6 +753,7 @@ class Obligations:
     def __init__(self):
         self._acl = set()       # (uid, node)
         self._evdev = {}        # (sid, key) -> fd we own and must revoke, or None (lost)
+        self._evdev_uid = {}    # (sid, key) -> uid of the session whose client held it
         self._master = set()    # (sid, key): DROP_MASTER failed on the session's held fd
         self._work = []         # {'gen', 'kind', 'sid', 'target'}
 
@@ -744,7 +769,8 @@ class Obligations:
     # The obligation takes ownership of the fd: the session forgets it (its
     # device becomes None) so a retake or session end can't close it before
     # the revoke lands.
-    def add_evdev_revoke(self, sid, key, fd):
+    def add_evdev_revoke(self, sid, key, fd, uid=None):
+        self._evdev_uid[(sid, tuple(key))] = uid
         old = self._evdev.get((sid, tuple(key)))
         if old is not None and old != fd:
             try:
@@ -773,7 +799,8 @@ class Obligations:
 
     def security(self):
         out = [{'kind': 'acl_revoke', 'uid': u, 'node': n} for u, n in sorted(self._acl)]
-        out += [{'kind': 'evdev_revoke', 'sid': sid, 'key': list(k), 'fd': fd}
+        out += [{'kind': 'evdev_revoke', 'sid': sid, 'key': list(k), 'fd': fd,
+                 'uid': self._evdev_uid.get((sid, k))}
                 for (sid, k), fd in sorted(self._evdev.items())]
         out += [{'kind': 'drop_master', 'sid': sid, 'key': list(k)}
                 for sid, k in sorted(self._master)]
@@ -810,10 +837,13 @@ class Obligations:
                             auth.granted.get(u, set()).discard(n)
         for (sid, key), fd in list(self._evdev.items()):
             if fd is None:
-                # lost across a re-exec: nothing left to revoke with, so it
-                # stands until the session whose client held it is gone
-                if lookup(sid) is None:
+                # Lost across a re-exec: nothing left to revoke with. Fail
+                # closed: it stands while any process of that uid (or, uid
+                # unknown, anyone) still has the device open.
+                uid = self._evdev_uid.get((sid, key))
+                if lookup(sid) is None and not rdev_held_by_uid(uid, key):
                     del self._evdev[(sid, key)]
+                    self._evdev_uid.pop((sid, key), None)
                 continue
             if evdev_revoke(fd).ok:
                 try:
@@ -821,6 +851,7 @@ class Obligations:
                 except OSError:
                     pass
                 del self._evdev[(sid, key)]
+                self._evdev_uid.pop((sid, key), None)
         for sid, key in list(self._master):
             sess = lookup(sid)
             fd = sess.devices.get(key) if sess is not None else None
@@ -847,6 +878,8 @@ class Obligations:
                 else:
                     fd = None
                 ob._evdev[(str(d['sid']), key)] = fd
+                ob._evdev_uid[(str(d['sid']), key)] = \
+                    int(d['uid']) if d.get('uid') is not None else None
             elif kind == 'drop_master':
                 ob._master.add((str(d['sid']), tuple(int(x) for x in d['key'])))
         return ob

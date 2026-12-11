@@ -491,6 +491,20 @@ def test_drop_master_obligation_resolves_when_session_gone():
         faults(None)
 
 
+def test_fdless_evdev_obligation_fails_closed():
+    ob = L.Obligations.from_json([{'kind': 'evdev_revoke', 'sid': '41', 'uid': 1001,
+                                   'key': [13, 64], 'fd': 99997}])
+    held = [True]
+    with Patch(L, rdev_held_by_uid=lambda uid, key: held[0]):
+        ob.retry(lambda sid: None, None)
+        kept = not ob.empty()
+        held[0] = False
+        ob.retry(lambda sid: None, None)
+    check('lost-fd evdev obligation: kept while a process of that uid still holds the device',
+          kept)
+    check('lost-fd evdev obligation: resolved once no process of that uid holds it', ob.empty())
+
+
 def test_conflicts_device():
     ob = L.Obligations()
     ob.add_acl_revoke(1001, '/dev/dri/card0')
@@ -589,6 +603,7 @@ TESTS = [
     test_work_dropped_on_gen,
     test_evdev_obligation_owns_and_closes_fd,
     test_drop_master_obligation_resolves_when_session_gone,
+    test_fdless_evdev_obligation_fails_closed,
     test_conflicts_device,
     test_recovery_after_fast_window,
     test_no_timer_when_clean,
