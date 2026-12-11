@@ -19,8 +19,6 @@ def check(name, ok):
 class Unit:
     def __init__(self, pid, can_reload):
         self.pid, self.can_reload = pid, can_reload
-    def _read_can_reload(self):
-        return self.can_reload
 
 
 class Mgr:
@@ -28,7 +26,7 @@ class Mgr:
         self.units = {"dbus.service": Unit(428, False), "foo.service": Unit(99, False),
                       "rsyslog.service": Unit(77, True), "idle.service": Unit(0, True)}
         self.signals = []
-    def poll_and_update(self):
+    def poll_and_update(self, force=False):
         pass
     # who may call is test_systemd1_authz's concern; this file tests what runs
     def _gated(self, message, action, proceed, error):
@@ -151,19 +149,23 @@ for body, drop, want in (("exec_reload=/bin/true\n", "", True), ("reload_signal=
     w.short_name = "x"
     check("CanReload for %r + drop-in %r is %s" % (body.strip(), drop.strip(), want), m.Systemd1Unit._read_can_reload(w) is want)
 
-# the same unit object sees a later edit (it used to cache the first answer forever)
-open(os.path.join(d, "x.svc"), "w").write("name=x\n")
+# PID 1's loaded config wins over the file: an edit lands only at stop/reboot
+open(os.path.join(d, "x.svc"), "w").write("name=x\nreload_signal=HUP\n")
 open(os.path.join(d, "x.conf"), "w").write("")
+class _M0: recently_stopped = set()
+for loaded, want in ((False, False), (True, True)):
+    w = m.Systemd1Unit.__new__(m.Systemd1Unit)
+    w.name, w.short_name, w.manager = "x.service", "x", _M0()
+    w.update_state({"pid": 5, "state": "FUNDAMENTAL", "can_reload": loaded})
+    check("CanReload follows PID 1's loaded config (%s), not the file" % loaded, w.can_reload is want)
+    open(os.path.join(d, "x.svc"), "w").write("name=x\n")
+    w.update_state({"pid": 5, "state": "FUNDAMENTAL", "can_reload": True})
+    check("... and changes when PID 1's does (%s)" % loaded, w.can_reload is True)
+    open(os.path.join(d, "x.svc"), "w").write("name=x\nreload_signal=HUP\n")
 w = m.Systemd1Unit.__new__(m.Systemd1Unit)
-w.short_name = "x"
-first = m.Systemd1Unit._read_can_reload(w)
-open(os.path.join(d, "x.svc"), "w").write("name=x\nreload_signal=HUP\n")
-check("CanReload follows an edit that adds reload_signal=",
-      first is False and m.Systemd1Unit._read_can_reload(w) is True)
-os.unlink(os.path.join(d, "x.conf"))
-open(os.path.join(d, "x.svc"), "w").write("name=x\nreload_signal=HUP\n")
-open(os.path.join(d, "x.conf"), "w").write("reload_signal=\n")
-check("CanReload follows a drop-in that clears it", m.Systemd1Unit._read_can_reload(w) is False)
+w.name, w.short_name, w.manager = "x.service", "x", _M0()
+w.update_state({"pid": 5, "state": "FUNDAMENTAL"})
+check("older PID 1 without can_reload: falls back to the file", w.can_reload is True)
 
 u = m.Systemd1Unit.__new__(m.Systemd1Unit)
 u.short_name = "dbus"
