@@ -1394,20 +1394,35 @@ class Login1Session(dbus.service.Object):
             print(f"login1-stub: VT mediation open failed: {e}", file=sys.stderr)
             return
         mode = struct.pack('bbhhh', VT_PROCESS, 0, signal.SIGUSR1, signal.SIGUSR2, 0)
+        # Handlers before VT_PROCESS: with no other session mediating, SIGUSR1/2
+        # are at SIG_DFL, and a switch in between would kill the daemon.
+        self._arm_vt_signals()
         try:
             fcntl.ioctl(fd, VT_SETMODE, mode)
         except Exception as e:
+            self._disarm_vt_signals()
             os.close(fd)
             print(f"login1-stub: VT_SETMODE(VT_PROCESS) failed: {e}", file=sys.stderr)
             return
         self.vt_fd = fd
         self._disarm_vt_flow_control(fd)
-        self._arm_vt_signals()
         print(f"login1-stub: VT {self.vtnr} now mediated (VT_PROCESS)")
 
     def _arm_vt_signals(self):
-        unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_vt_release)
-        unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._on_vt_acquire)
+        self._disarm_vt_signals()
+        self._vt_sig_srcs = [
+            unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_vt_release),
+            unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._on_vt_acquire)]
+
+    # Every mediated session has its own pair, and GLib runs all of them per
+    # signal; without this an ended session's pair lived on, and a
+    # ReleaseControl + TakeControl added a second pair to the same session.
+    # Removing the last pair puts back SIG_DFL, as at startup: by then no VT is
+    # in VT_PROCESS for us, so the kernel sends neither signal.
+    def _disarm_vt_signals(self):
+        for src in getattr(self, '_vt_sig_srcs', ()):
+            GLib.source_remove(src)
+        self._vt_sig_srcs = []
 
     def _disarm_vt_flow_control(self, fd):
         # The session VT stays in KD_TEXT with a live line discipline
@@ -1442,6 +1457,9 @@ class Login1Session(dbus.service.Object):
         try:
             fcntl.ioctl(self.vt_fd, VT_SETMODE,
                         struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
+            # only now: still in VT_PROCESS, the kernel keeps signalling, and
+            # SIG_DFL for SIGUSR1/2 would kill the daemon on the next switch
+            self._disarm_vt_signals()
         except Exception as e:
             print(f"login1-stub: restoring VT_AUTO failed: {e}", file=sys.stderr)
         try:
@@ -1472,6 +1490,8 @@ class Login1Session(dbus.service.Object):
         return False
 
     def _on_vt_release(self, *_):
+        if self.vt_fd is None:      # armed ahead of VT_PROCESS, or an ended session
+            return True
         # The chord can arrive twice: the kernel's own VT handler signals us,
         # and the compositor independently calls Seat.SwitchTo for the same
         # keypress. Re-running the pause would overwrite the pending ack timer
