@@ -297,7 +297,7 @@ X=$I/run/schema-user/services
 printf 'name=xc\nexec=/bin/sh\nargs=-c\nargs=exit 3\nno_restart=1\n' > "$X/xc.svc"
 printf 'name=xs\nexec=/bin/sh\nargs=-c\nargs=kill -TERM $$\nno_restart=1\n' > "$X/xs.svc"
 printf 'name=xok\nexec=/bin/sh\nargs=-c\nargs=exit 0\nno_restart=1\n' > "$X/xok.svc"
-printf 'name=xt\nexec=%s\nargs=30\nstable_secs=30\nstart_timeout_sec=1\n' "$T/sl" > "$X/xt.svc"
+printf 'name=xt\nexec=%s\nargs=30\nstable_secs=30\nstart_timeout_sec=1\nreload_signal=HUP\n' "$T/sl" > "$X/xt.svc"
 # the same with restart=on-failure: the timeout restarts it, as systemd's Restart= does
 printf 'name=xr\nexec=%s\nargs=30\nstable_secs=30\nstart_timeout_sec=1\nrestart=on-failure\n' "$T/sl" > "$X/xr.svc"
 : > "$I/notadir"
@@ -320,8 +320,10 @@ until_ok 'kv | grep -Eqx "service.xr.restarts=[1-9][0-9]*"' || { kv | grep "^ser
 kv | grep -qx "service.xr.excise_reason=start-timeout" && { kv | grep "^service.xr\."; fail "xr excised on its start timeout"; }
 XDG_RUNTIME_DIR=$I/run ./schema-ctl --user status --json | python3 -c '
 import json, sys
-r = {s["name"]: s.get("excise_reason") for s in json.load(sys.stdin)["services"]}
-assert r["xc"] == "exit-code" and r["xok"] == "none", r' || fail "status --json: excise_reason"
+d = {s["name"]: s for s in json.load(sys.stdin)["services"]}
+r = {n: s.get("excise_reason") for n, s in d.items()}
+assert r["xc"] == "exit-code" and r["xok"] == "none", r
+assert d["xt"]["can_reload"] is True and d["xc"]["can_reload"] is False, d' || fail "status --json: excise_reason/can_reload"
 # start clears it: with a socket dir it can bind in, xl runs and nothing re-excises it
 rm "$I/notadir"; mkdir "$I/notadir"
 XDG_RUNTIME_DIR=$I/run ./schema-ctl --user start xl > /dev/null || fail "start xl"

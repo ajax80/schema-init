@@ -2540,13 +2540,16 @@ static void ctl_cmd(int fd, char *line) {
             char jn[6 * sizeof(services[0].name) + 1], jb[6 * sizeof(services[0].bind_name) + 1];
             ctl_writef(fd, "{\n  \"services_count\": %d,\n  \"groups_count\": %d,\n  \"services\": [\n", svc_count, grp_count);
             for (i = 0; i < svc_count; i++) {
-                ctl_writef(fd, "    {\n      \"name\": \"%s\",\n      \"pid\": %d,\n      \"state\": \"%s\",\n      \"restarts\": %d,\n      \"circuit_broken\": %s,\n      \"excise_reason\": \"%s\",\n      \"bind\": \"%s\",\n      \"bind_held\": %s\n    }%s\n",
+                ctl_writef(fd, "    {\n      \"name\": \"%s\",\n      \"pid\": %d,\n      \"state\": \"%s\",\n      \"restarts\": %d,\n      \"circuit_broken\": %s,\n      \"excise_reason\": \"%s\",\n      \"bind\": \"%s\",\n      \"bind_held\": %s,\n      \"can_reload\": %s\n    }%s\n",
                     json_esc(services[i].name, jn, sizeof jn), (int)services[i].child_pid,
                     state_name(services[i].inst.state), services[i].restart_count,
                     services[i].circuit_broken ? "true" : "false",
                     excise_reason_name(services[i].excise_reason),
                     json_esc(services[i].bind_name, jb, sizeof jb),
                     services[i].bind_held ? "true" : "false",
+                    /* the config PID 1 loaded, not the file on disk: an edit
+                     * lands only at stop or reboot */
+                    (services[i].exec_reload_count || services[i].reload_signal) ? "true" : "false",
                     (i < svc_count - 1) ? "," : "");
             }
             ctl_writef(fd, "  ]\n}\n");
