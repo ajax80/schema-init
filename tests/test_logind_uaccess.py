@@ -122,6 +122,7 @@ def _set_active(reg, active_uid, sid='1', seat='seat0'):
         obj = type('S', (), {})()
         obj.sid, obj.record, obj.path = s, rec, L.session_path_for(s)
         obj.active = rec.active
+        obj.vtnr, obj.vt_fd = rec.vtnr, -1   # mediated: its active flag is the truth
         reg.sessions[s] = obj
 
 

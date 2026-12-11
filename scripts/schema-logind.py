@@ -1090,6 +1090,7 @@ def vt_activate(vtnr):
 
 class Login1Session(dbus.service.Object):
     def __init__(self, bus, record, handoff=None, reexec=False):
+        self.before_resume = None   # set by the registry: seat ACLs for this session
         self.record = record
         self.sid = record.sid
         self.path = session_path_for(self.sid)
@@ -1321,6 +1322,7 @@ class Login1Session(dbus.service.Object):
 
     def shutdown(self):
         """Session is gone: drop mediation, close taken devices, leave the bus."""
+        self.before_resume = None
         try:
             self._teardown_vt_mediation()
         except Exception:
@@ -1500,8 +1502,21 @@ class Login1Session(dbus.service.Object):
         return True
 
     def _on_vt_acquire(self, *_):
+        # The signal source outlives the session (it is never removed): an
+        # ended session must not resume or grant on a later switch.
+        if self.vt_fd is None:
+            return True
         print(f"login1-stub: VT acquired — resuming {len(self.devices)} device(s)")
         self._reldisp(VT_ACKACQ)
+        # Before ResumeDevice, as systemd-logind's seat_set_active does: KWin
+        # 6.8 re-adds its GPU on resume by open()ing the card node as the user,
+        # and with the ACL still revoked from the VT we left it stays GPU-less
+        # (the kernel console shows through). The sync would grant it too late.
+        if self.before_resume is not None:
+            try:
+                self.before_resume()
+            except Exception as e:
+                print(f"login1-stub: seat ACL before resume failed: {e!r}", file=sys.stderr)
         for (major, minor), fd in self.devices.items():
             self._drm_master(major, fd, acquire=True)
             self.ResumeDevice(dbus.UInt32(major), dbus.UInt32(minor),
@@ -1873,9 +1888,20 @@ class SessionRegistry:
                 if o.record.seat == seat_id]
 
     def active_session_for_seat(self, seat_id):
+        # A mediated session's active flag follows its VT signals. An
+        # unmediated one (a tty login) is never cleared while poll() defers to
+        # mediation, so it counts only while its VT is in front.
+        fg = None
         for obj in self.sessions.values():
-            if obj.record.seat == seat_id and obj.active:
-                return obj.sid, obj.path
+            if obj.record.seat != seat_id or not obj.active:
+                continue
+            vt = obj.vtnr or obj.record.vtnr
+            if obj.vt_fd is None and vt:
+                if fg is None:
+                    fg = read_active_vt()
+                if fg and vt != fg:
+                    continue
+            return obj.sid, obj.path
         return '', '/'
 
     def display_session_path(self, uid):
@@ -1973,6 +1999,7 @@ class SessionRegistry:
                 adopt = handoff if (handoff or {}).get(
                     'sid', LEGACY_SESSION_ID) == sid else None
                 obj = Login1Session(self.bus, rec, adopt, reexec=handoff is not None)
+                obj.before_resume = lambda o=obj: self._grant_on_acquire(o)
                 self.sessions[sid] = obj
                 self._sigs[sid] = rec.signature()
                 if self.manager:
@@ -2071,7 +2098,13 @@ class SessionRegistry:
                 body.append('DISPLAY=%s' % display)
             self._write_if_changed(USERS_DIR + '/%d' % uid, '\n'.join(body) + '\n')
 
-    def _reconcile_uaccess(self, seat_id, active_uid):
+    def _grant_on_acquire(self, obj):
+        # SIGUSR2 reaches every mediated session's handler (one process, one
+        # signal), so only the session whose VT is actually in front grants.
+        if obj.record.seat and obj.vtnr and read_active_vt() == obj.vtnr:
+            self._reconcile_uaccess(obj.record.seat, obj.record.uid, force=True)
+
+    def _reconcile_uaccess(self, seat_id, active_uid, force=False):
         """Re-grant the seat's uaccess devices to whoever is active now.
 
         Coldplug ran before login, so without this the device sits owned by no
@@ -2123,7 +2156,9 @@ class SessionRegistry:
             prev = prev or {}
             targets = [n for n, sig in fp.items() if prev.get(n) != sig]
         retry = self._seat_uaccess_retry.get(seat_id)
-        if retry and retry[0] == active_uid and time.monotonic() < retry[1]:
+        # force: a VT acquire about to resume a compositor that open()s the card
+        # itself; waiting out the gate would leave it GPU-less
+        if not force and retry and retry[0] == active_uid and time.monotonic() < retry[1]:
             return
         try:
             failed = apply_uaccess_acl(targets, active_uid, sorted(revoke))

@@ -206,6 +206,7 @@ def test_derived_files():
         obj = type('S', (), {})()
         obj.sid, obj.record, obj.path = sid, rec, L.session_path_for(sid)
         obj.active = rec.active
+        obj.vtnr, obj.vt_fd = rec.vtnr, -1   # mediated: its active flag is the truth
         reg.sessions[sid] = obj
     reg._write_derived()
 
