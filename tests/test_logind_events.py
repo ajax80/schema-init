@@ -909,18 +909,35 @@ def test_acquire_grants_acl_before_resume():
     reg.sync()
     obj = reg.sessions['14']
     order = []
-    reg._reconcile_uaccess = lambda seat, uid: order.append(('acl', seat, uid))
+    reg._reconcile_uaccess = lambda seat, uid, **k: order.append(('acl', seat, uid))
     obj._reldisp = lambda *a: None
     obj._drm_master = lambda *a, **k: None
     obj.ResumeDevice = lambda *a: order.append(('resume',))
     obj._set_active = lambda *a: None
     rfd = os.open('/dev/null', os.O_RDWR)
     obj.devices = {(226, 1): rfd}
+    obj.vt_fd = rfd                 # mediated; _reldisp is stubbed
+    real_vt = L.read_active_vt
     try:
+        L.read_active_vt = lambda: obj.vtnr
         obj._on_vt_acquire()
         check('vt: seat ACL granted to the session user before ResumeDevice',
               order[:2] == [('acl', 'seat0', UID), ('resume',)], repr(order))
+        # another session's VT came to the front: its SIGUSR2 runs this handler too
+        del order[:]
+        L.read_active_vt = lambda: obj.vtnr + 5
+        obj._on_vt_acquire()
+        check('vt: a background session never grants itself the seat ACL',
+              not any(e[0] == 'acl' for e in order), repr(order))
+        del order[:]
+        L.read_active_vt = lambda: obj.vtnr
+        obj.vt_fd = None            # what shutdown leaves behind
+        obj._on_vt_acquire()
+        check('vt: an ended session neither grants nor resumes on a later switch',
+              order == [], repr(order))
     finally:
+        L.read_active_vt = real_vt
+        obj.vt_fd = None
         obj.devices = {}
         os.close(rfd)
         for o in list(reg.sessions.values()):
@@ -928,7 +945,50 @@ def test_acquire_grants_acl_before_resume():
         clear_sessions()
 
 
+
+def test_acquire_grant_skips_retry_gate():
+    reg = L.SessionRegistry(private_bus())
+    calls = []
+    real = L.apply_uaccess_acl, L.uaccess_seat_nodes
+    L.uaccess_seat_nodes = lambda seat: ['/dev/null']
+    L.apply_uaccess_acl = lambda nodes, uid, revoke=(): calls.append(uid) or []
+    try:
+        reg._seat_uaccess_retry['seat0'] = (UID, time.monotonic() + 60)
+        reg._reconcile_uaccess('seat0', UID)
+        gated = list(calls)
+        reg._reconcile_uaccess('seat0', UID, force=True)
+        check('uaccess: a sync waits out the retry gate', gated == [], repr(gated))
+        check('uaccess: a VT acquire grants through the retry gate', calls == [UID], repr(calls))
+    finally:
+        L.apply_uaccess_acl, L.uaccess_seat_nodes = real
+
+
+def test_seat_active_ignores_backgrounded_tty():
+    clear_sessions()
+    write_session(15, os.getpid(), VTNR=1, TYPE='wayland')
+    write_session(16, os.getpid(), VTNR=2, TYPE='tty')
+    reg = L.SessionRegistry(private_bus())
+    reg.sync()
+    real_vt = L.read_active_vt
+    try:
+        g, t = reg.sessions['15'], reg.sessions['16']
+        g.active, t.active = False, True   # left the mediated session; the tty flag is stale
+        L.read_active_vt = lambda: 3       # a VT with no session in front
+        check('seat: an unmediated session off its VT is not the active one',
+              reg.active_session_for_seat('seat0')[0] == '', repr(reg.active_session_for_seat('seat0')))
+        L.read_active_vt = lambda: 2
+        check('seat: an unmediated session on the front VT is active',
+              reg.active_session_for_seat('seat0')[0] == '16')
+    finally:
+        L.read_active_vt = real_vt
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
 TESTS = [
+    test_acquire_grant_skips_retry_gate,
+    test_seat_active_ignores_backgrounded_tty,
     test_acquire_grants_acl_before_resume,
     test_resolve_resync_arms_deadline,
     test_linger_parent_unrelated_quiet,
