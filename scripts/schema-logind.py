@@ -1406,8 +1406,20 @@ class Login1Session(dbus.service.Object):
         print(f"login1-stub: VT {self.vtnr} now mediated (VT_PROCESS)")
 
     def _arm_vt_signals(self):
-        unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_vt_release)
-        unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._on_vt_acquire)
+        self._disarm_vt_signals()
+        self._vt_sig_srcs = [
+            unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_vt_release),
+            unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._on_vt_acquire)]
+
+    # Every mediated session has its own pair, and GLib runs all of them per
+    # signal; without this an ended session's pair lived on, and a
+    # ReleaseControl + TakeControl added a second pair to the same session.
+    # Removing the last pair puts back SIG_DFL, as at startup: by then no VT is
+    # in VT_PROCESS for us, so the kernel sends neither signal.
+    def _disarm_vt_signals(self):
+        for src in getattr(self, '_vt_sig_srcs', ()):
+            GLib.source_remove(src)
+        self._vt_sig_srcs = []
 
     def _disarm_vt_flow_control(self, fd):
         # The session VT stays in KD_TEXT with a live line discipline
@@ -1442,6 +1454,9 @@ class Login1Session(dbus.service.Object):
         try:
             fcntl.ioctl(self.vt_fd, VT_SETMODE,
                         struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
+            # only now: still in VT_PROCESS, the kernel keeps signalling, and
+            # SIG_DFL for SIGUSR1/2 would kill the daemon on the next switch
+            self._disarm_vt_signals()
         except Exception as e:
             print(f"login1-stub: restoring VT_AUTO failed: {e}", file=sys.stderr)
         try:

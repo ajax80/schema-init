@@ -986,7 +986,41 @@ def test_seat_active_ignores_backgrounded_tty():
         clear_sessions()
 
 
+
+def test_vt_signal_sources_released():
+    clear_sessions()
+    write_session(17, os.getpid())
+    reg = L.SessionRegistry(private_bus())
+    reg.sync()
+    obj = reg.sessions['17']
+    ctx = GLib.MainContext.default()
+    live = lambda ids: [i for i in ids if ctx.find_source_by_id(i) is not None]
+    real_ioctl = L.fcntl.ioctl
+    try:
+        obj._arm_vt_signals(); first = list(obj._vt_sig_srcs)
+        obj._arm_vt_signals(); second = list(obj._vt_sig_srcs)
+        check('vt signals: re-arming replaces the pair, never stacks a second',
+              live(first) == [] and len(live(second)) == 2, '%r %r' % (first, second))
+        obj.vt_fd = os.open('/dev/null', os.O_RDWR)   # VT_SETMODE fails: ENOTTY
+        obj._teardown_vt_mediation()
+        check('vt signals: kept while the VT may still be in VT_PROCESS',
+              len(live(second)) == 2)
+        L.fcntl.ioctl = lambda *a: None
+        obj._arm_vt_signals(); third = list(obj._vt_sig_srcs)
+        obj.vt_fd = os.open('/dev/null', os.O_RDWR)
+        obj._teardown_vt_mediation()
+        check('vt signals: removed once VT_AUTO is back',
+              live(third) == [] and obj._vt_sig_srcs == [], repr(live(third)))
+    finally:
+        L.fcntl.ioctl = real_ioctl
+        obj._disarm_vt_signals()
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
 TESTS = [
+    test_vt_signal_sources_released,
     test_acquire_grant_skips_retry_gate,
     test_seat_active_ignores_backgrounded_tty,
     test_acquire_grants_acl_before_resume,
