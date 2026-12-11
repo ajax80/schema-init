@@ -855,7 +855,7 @@ class Obligations:
         for sid, key in list(self._master):
             sess = lookup(sid)
             fd = sess.devices.get(key) if sess is not None else None
-            if fd is None or drm_drop_master(fd).ok:
+            if fd is None or drm_drop_master(fd).ok or drm_is_master(fd) is False:
                 self._master.discard((sid, key))
         return not self.empty()
 
@@ -2742,6 +2742,13 @@ class VTTransitionCoordinator:
             self.auth.owner, self.auth.fp = None, {}
             self.auth.revoke_uid(d.record.uid, time.monotonic() + ACL_STEP_BUDGET_S)
         paused = set()
+        # A DRM fd held but never resumed can still be master: the first open
+        # of a card makes it master, and an obligation is dropped once its
+        # session is incoming again. Paused means not master, whatever we think.
+        for key, fd in d.devices.items():
+            if key[0] == DRM_MAJOR and key not in d.live and fd is not None \
+                    and drm_is_master(fd) is not False and not drm_drop_master(fd).ok:
+                self.obligations.add_drop_master(d.sid, key)
         for key in _drm_first(d.live):
             fd = d.devices.get(key)
             if key[0] == DRM_MAJOR:
@@ -4973,10 +4980,14 @@ def release_unadopted(registry, blob):
         if fd in kept or len(key) != 2 or not fd_matches_device(fd, *key):
             continue        # unverified: closing it could take out stderr
         if key[0] == TTY_MAJOR:
-            try:
-                fcntl.ioctl(fd, VT_SETMODE, struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
-            except OSError:
-                pass
+            # VT mode belongs to the VT, not the fd: leave it to an adopted
+            # session that mediates the same VT
+            if not any(o.vt_fd is not None and o.vtnr == key[1]
+                       for o in registry.sessions.values()):
+                try:
+                    fcntl.ioctl(fd, VT_SETMODE, struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
+                except OSError:
+                    pass
         elif key[0] == DRM_MAJOR:
             drm_drop_master(fd)
         elif key[0] == INPUT_MAJOR:

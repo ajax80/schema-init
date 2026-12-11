@@ -1575,6 +1575,65 @@ def test_unadopted_handoff_session_released():
         r.close()
 
 
+def test_deactivate_drops_master_on_unready_drm():
+    r = Rig([('124', 1001, 2)], fg=2)
+    try:
+        o = r.reg.sessions['124']
+        o.live = set()              # DRM was withheld at acquire but still master
+        r.co._deactivate(o, 'pause')
+        check('deactivate: a held DRM fd that is master is dropped even if never resumed (model seed 1717)',
+              ('124', 'DROP_MASTER') in r.log, repr(r.log))
+    finally:
+        r.close()
+
+
+def test_master_obligation_resolves_when_not_master():
+    r = Rig([('125', 1001, 2)], fg=2)
+    try:
+        o = r.reg.sessions['125']
+        r.co.obligations.add_drop_master('125', DRM)
+
+        def ioctl(fd, req, arg=0):
+            if req == L.DRM_IOCTL_DROP_MASTER:
+                raise OSError(errno.EINVAL, 'not master')
+            if req == L.DRM_IOCTL_AUTH_MAGIC:
+                raise OSError(errno.EACCES, 'not master')
+            return 0
+        with Patch(L.fcntl, ioctl=ioctl):
+            r.co.obligations.retry(r.reg.sessions.get, r.co.auth)
+        check('obligation: drop_master resolves once the fd is verifiably not master',
+              r.co.obligations.empty(), repr(r.co.obligations.security()))
+    finally:
+        r.close()
+
+
+def test_unadopted_vt_fd_keeps_shared_vt_mediated():
+    r = Rig([('132', 1001, 2)], fg=2)
+    try:
+        r.start('132')
+        dup = os.dup(r.reg.sessions['132'].vt_fd)
+        blob = json.loads(json.dumps(L.handoff_blob(r.reg)))
+        blob['sessions'].append({'sid': '133', 'vtnr': 2, 'active': False, 'controller': None,
+                                 'devices': {}, 'live': [], 'isolation_failed': [], 'vt_fd': dup})
+        for o in list(r.reg.sessions.values()):
+            o.devices = {}
+            o.vt_fd = None
+            o.shutdown()
+        r.reg.sessions.clear()
+        del r.log[:]
+        reg2 = L.SessionRegistry(private_bus())
+        with Patch(L, fd_matches_device=lambda fd, M, m: True):
+            reg2.sync(blob)
+        modes = [e for e in r.log if e[1] == 'SETMODE']
+        check('handoff: an unadopted vt fd never resets a VT an adopted session mediates',
+              len(modes) == 1, repr(r.log))
+        for o in list(reg2.sessions.values()):
+            o.devices = {}
+            o.shutdown()
+    finally:
+        r.close()
+
+
 def test_target_versions_parse():
     check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
           L.target_handoff_versions(_target({1, 2})) == {1, 2}
@@ -1721,6 +1780,9 @@ TESTS = [
     test_legacy_fields_safe,
     test_handoff_fds_sealed_before_anything_spawns,
     test_unadopted_handoff_session_released,
+    test_deactivate_drops_master_on_unready_drm,
+    test_master_obligation_resolves_when_not_master,
+    test_unadopted_vt_fd_keeps_shared_vt_mediated,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,
