@@ -898,7 +898,38 @@ def test_moved_dir_watch_dropped():
         subprocess.run(['rm', '-rf', moved, LINGER])
 
 
+
+def test_acquire_grants_acl_before_resume():
+    # KWin 6.8 re-adds its GPU on ResumeDevice by open()ing the card node as the
+    # user; without the ACL already back it fails and stays GPU-less (the rail
+    # shows through). systemd-logind applies seat ACLs before resuming, so do we.
+    clear_sessions()
+    write_session(14, os.getpid())
+    reg = L.SessionRegistry(private_bus())
+    reg.sync()
+    obj = reg.sessions['14']
+    order = []
+    reg._reconcile_uaccess = lambda seat, uid: order.append(('acl', seat, uid))
+    obj._reldisp = lambda *a: None
+    obj._drm_master = lambda *a, **k: None
+    obj.ResumeDevice = lambda *a: order.append(('resume',))
+    obj._set_active = lambda *a: None
+    rfd = os.open('/dev/null', os.O_RDWR)
+    obj.devices = {(226, 1): rfd}
+    try:
+        obj._on_vt_acquire()
+        check('vt: seat ACL granted to the session user before ResumeDevice',
+              order[:2] == [('acl', 'seat0', UID), ('resume',)], repr(order))
+    finally:
+        obj.devices = {}
+        os.close(rfd)
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
 TESTS = [
+    test_acquire_grants_acl_before_resume,
     test_resolve_resync_arms_deadline,
     test_linger_parent_unrelated_quiet,
     test_moved_dir_watch_dropped,

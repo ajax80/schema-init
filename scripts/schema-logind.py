@@ -1090,6 +1090,7 @@ def vt_activate(vtnr):
 
 class Login1Session(dbus.service.Object):
     def __init__(self, bus, record, handoff=None, reexec=False):
+        self.before_resume = None   # set by the registry: seat ACLs for this session
         self.record = record
         self.sid = record.sid
         self.path = session_path_for(self.sid)
@@ -1502,6 +1503,15 @@ class Login1Session(dbus.service.Object):
     def _on_vt_acquire(self, *_):
         print(f"login1-stub: VT acquired — resuming {len(self.devices)} device(s)")
         self._reldisp(VT_ACKACQ)
+        # Before ResumeDevice, as systemd-logind's seat_set_active does: KWin
+        # 6.8 re-adds its GPU on resume by open()ing the card node as the user,
+        # and with the ACL still revoked from the VT we left it stays GPU-less
+        # (the kernel console shows through). The sync would grant it too late.
+        if self.before_resume is not None:
+            try:
+                self.before_resume()
+            except Exception as e:
+                print(f"login1-stub: seat ACL before resume failed: {e!r}", file=sys.stderr)
         for (major, minor), fd in self.devices.items():
             self._drm_master(major, fd, acquire=True)
             self.ResumeDevice(dbus.UInt32(major), dbus.UInt32(minor),
@@ -1973,6 +1983,7 @@ class SessionRegistry:
                 adopt = handoff if (handoff or {}).get(
                     'sid', LEGACY_SESSION_ID) == sid else None
                 obj = Login1Session(self.bus, rec, adopt, reexec=handoff is not None)
+                obj.before_resume = lambda o=obj: self._grant_on_acquire(o)
                 self.sessions[sid] = obj
                 self._sigs[sid] = rec.signature()
                 if self.manager:
@@ -2070,6 +2081,10 @@ class SessionRegistry:
             if display != '/':
                 body.append('DISPLAY=%s' % display)
             self._write_if_changed(USERS_DIR + '/%d' % uid, '\n'.join(body) + '\n')
+
+    def _grant_on_acquire(self, obj):
+        if obj.record.seat:
+            self._reconcile_uaccess(obj.record.seat, obj.record.uid)
 
     def _reconcile_uaccess(self, seat_id, active_uid):
         """Re-grant the seat's uaccess devices to whoever is active now.
