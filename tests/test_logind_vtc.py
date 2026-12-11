@@ -271,7 +271,8 @@ def test_retake_closes_old_fd():
     real_close = os.close
     try:
         with Patch(L, open_device=_null_open, caller_authorized=lambda *a: True), \
-                Patch(obj, _require_controller=lambda *a: None, coordinator=None):
+                Patch(obj, _require_controller=lambda *a: None, coordinator=None), \
+                Patch(L.fcntl, ioctl=lambda *a: 0):
             first = obj.TakeDevice(13, 64, sender=':1.1')[0].take()
             kept = obj.devices[(13, 64)]
             with Patch(L.os, close=lambda fd: closed.append(fd) or real_close(fd)):
@@ -1275,6 +1276,94 @@ def test_drm_hotplug_mid_transition():
         r.close()
 
 
+def _as_controller(o):
+    return [Patch(L, caller_authorized=lambda *a: True, authz_check=lambda *a: None),
+            Patch(o, _require_controller=lambda *a: None)]
+
+
+def _within(patches, fn):
+    for p in patches:
+        p.__enter__()
+    try:
+        return fn()
+    finally:
+        for p in reversed(patches):
+            p.__exit__()
+
+
+def test_release_device_isolates_old_fd():
+    r = Rig([('120', 1001, 2)], fg=2)
+    try:
+        r.start('120')
+        o = r.reg.sessions['120']
+        _within(_as_controller(o), lambda: (o.ReleaseDevice(13, 64, sender=':1.1'),
+                                            o.ReleaseDevice(226, 0, sender=':1.1')))
+        check('ReleaseDevice: the compositor\'s dup of an evdev fd is revoked, DRM master dropped',
+              ('120', 'EVIOCREVOKE') in r.log and ('120', 'DROP_MASTER') in r.log, repr(r.log))
+    finally:
+        r.close()
+
+
+def test_retake_isolates_old_fd():
+    r = Rig([('121', 1001, 2)], fg=2)
+    try:
+        r.start('121')
+        o = r.reg.sessions['121']
+        ufd = _within(_as_controller(o), lambda: o.TakeDevice(13, 64, sender=':1.1')[0])
+        os.close(ufd.take())
+        check('TakeDevice again: the old evdev fd is revoked before it is closed',
+              r.log.index(('121', 'EVIOCREVOKE')) < r.log.index(('?', 'open', EVDEV)), repr(r.log))
+    finally:
+        r.close()
+
+
+def test_release_revoke_failure_owed():
+    r = Rig([('122', 1001, 2)], fg=2)
+    try:
+        r.start('122')
+        o = r.reg.sessions['122']
+        fd = o.devices[EVDEV]
+        faults({'EVIOCREVOKE': 'EIO'})
+        real = r._ioctl
+
+        def ioctl(f, req, arg=0):
+            if req == L.EVIOCREVOKE:
+                raise OSError(errno.EIO, 'test')
+            return real(f, req, arg)
+        with Patch(L.fcntl, ioctl=ioctl):
+            _within(_as_controller(o), lambda: o.ReleaseDevice(13, 64, sender=':1.1'))
+        owed = [d for d in r.co.obligations.security() if d['kind'] == 'evdev_revoke']
+        check('ReleaseDevice: a failed evdev revoke becomes an obligation that owns the fd',
+              owed and owed[0]['fd'] == fd and os.fstat(fd), repr(owed))
+    finally:
+        r.close()
+
+
+def test_retake_refused_when_old_fd_stays_live():
+    r = Rig([('123', 1001, 2)], fg=2)
+    try:
+        r.start('123')
+        o = r.reg.sessions['123']
+        fd = o.devices[EVDEV]
+        real = r._ioctl
+
+        def ioctl(f, req, arg=0):
+            if req == L.EVIOCREVOKE:
+                raise OSError(errno.EIO, 'test')
+            return real(f, req, arg)
+        err = None
+        with Patch(L.fcntl, ioctl=ioctl):
+            try:
+                _within(_as_controller(o), lambda: o.TakeDevice(13, 64, sender=':1.1'))
+            except dbus.exceptions.DBusException as e:
+                err = e.get_dbus_name()
+        check('TakeDevice again: refused, old fd kept, when it cannot be revoked',
+              err == 'org.freedesktop.login1.DeviceIsTaken' and o.devices[EVDEV] == fd
+              and EVDEV in o.live, repr((err, o.devices)))
+    finally:
+        r.close()
+
+
 # -- Task 6: re-exec ------------------------------------------------------------
 
 import signal as _signal
@@ -1438,6 +1527,54 @@ def _exec_recorder(calls):
     return fake
 
 
+def test_handoff_fds_sealed_before_anything_spawns():
+    fds = [os.open('/dev/null', os.O_RDWR) for _ in range(3)]
+    for fd in fds:
+        os.set_inheritable(fd, True)
+    blob = {'v': 2, 'sessions': [{'sid': '9', 'devices': {'13:64': fds[0], '13:65': None},
+                                  'vt_fd': fds[1]}],
+            'coordinators': {'seat0': {'obligations': [
+                {'kind': 'evdev_revoke', 'sid': '8', 'key': [13, 66], 'fd': fds[2], 'uid': 1}]}}}
+    L.seal_handoff_fds(blob)
+    check('handoff: every fd the blob names is close-on-exec before adoption',
+          not any(os.get_inheritable(fd) for fd in fds))
+    for fd in fds:
+        os.close(fd)
+
+
+def test_unadopted_handoff_session_released():
+    r = Rig([('131', 1001, 2)], fg=2)
+    try:
+        r.start('131')
+        gone = r._fd('130')
+        os.set_inheritable(gone, True)
+        blob = json.loads(json.dumps(L.handoff_blob(r.reg)))
+        blob['sessions'].append({'sid': '130', 'vtnr': 3, 'active': False, 'controller': None,
+                                 'devices': {'13:64': gone}, 'live': [[13, 64]],
+                                 'isolation_failed': [], 'vt_fd': None})
+        for o in list(r.reg.sessions.values()):
+            o.devices = {}
+            o.shutdown()
+        r.reg.sessions.clear()
+        del r.log[:]
+        reg2 = L.SessionRegistry(private_bus())
+        with Patch(L, fd_matches_device=lambda fd, M, m: True):
+            reg2.sync(blob)
+        closed = True
+        try:
+            os.fstat(gone)
+            closed = False
+        except OSError:
+            pass
+        check('handoff: a session that vanished across the exec has its fds revoked, then closed',
+              ('130', 'EVIOCREVOKE') in r.log and closed, repr(r.log))
+        for o in list(reg2.sessions.values()):
+            o.devices = {}
+            o.shutdown()
+    finally:
+        r.close()
+
+
 def test_target_versions_parse():
     check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
           L.target_handoff_versions(_target({1, 2})) == {1, 2}
@@ -1574,10 +1711,16 @@ TESTS = [
     test_watchdog_back_to_departing,
     test_watchdog_degraded,
     test_drm_hotplug_mid_transition,
+    test_release_device_isolates_old_fd,
+    test_retake_isolates_old_fd,
+    test_release_revoke_failure_owed,
+    test_retake_refused_when_old_fd_stays_live,
     test_helper_threads_block_vt_signals,
     test_signal_during_exec,
     test_v2_roundtrip_all_sessions,
     test_legacy_fields_safe,
+    test_handoff_fds_sealed_before_anything_spawns,
+    test_unadopted_handoff_session_released,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,

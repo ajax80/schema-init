@@ -1936,9 +1936,14 @@ class Login1Session(dbus.service.Object):
         print(f"login1-stub: Session.TakeDevice({major}, {minor}) requested")
         key = (major, minor)
         if key in self.devices:
+            old = self.devices[key]
+            if old is not None and not self._retire_device(key, old):
+                raise dbus.exceptions.DBusException(
+                    f"Device {major}:{minor} is taken and its old fd cannot be deactivated",
+                    name='org.freedesktop.login1.DeviceIsTaken')
             print(f"login1-stub: Device {major}:{minor} already taken, closing existing")
             self.live.discard(key)
-            old = self.devices.pop(key)
+            self.devices.pop(key)
             if old is not None:
                 try:
                     os.close(old)
@@ -1958,6 +1963,16 @@ class Login1Session(dbus.service.Object):
         self.live.add(key)
         print(f"login1-stub: Opened {major}:{minor} as fd={fd}")
         return dbus.types.UnixFd(fd), dbus.Boolean(False)
+
+    # The caller holds a dup of every fd we hand out, and closing ours does
+    # nothing to it: an fd we let go of is made inert first, or a later pause
+    # would have nothing left to revoke (systemd: session_device_stop).
+    def _retire_device(self, key, fd):
+        if key[0] == DRM_MAJOR:
+            return drm_drop_master(fd).ok or drm_is_master(fd) is False
+        if key[0] == INPUT_MAJOR:
+            return evdev_revoke(fd).ok
+        return True
 
     # KWin uses TakeDevice's fd at once, so a session that isn't the active
     # owner can't be given a deferred open: it gets a live fd only once that
@@ -1999,9 +2014,24 @@ class Login1Session(dbus.service.Object):
         self._require_controller(sender, "ReleaseDevice")
         print(f"login1-stub: Session.ReleaseDevice({major}, {minor}) requested")
         key = (major, minor)
-        fd = self.devices.pop(key, None)
-        self.isolation_failed.discard(key)
+        fd = self.devices.get(key)
         self.live.discard(key)
+        if fd is not None and not self._retire_device(key, fd):
+            ob = self.coordinator.obligations if self.coordinator is not None else None
+            if key[0] == INPUT_MAJOR and ob is not None:
+                self.devices.pop(key)
+                ob.add_evdev_revoke(self.sid, key, fd, self.record.uid)   # owns fd now
+                self.coordinator.registry.schedule_recovery()
+            elif key[0] == DRM_MAJOR and ob is not None:
+                ob.add_drop_master(self.sid, key)     # retried on the fd kept here
+                self.coordinator.registry.schedule_recovery()
+            else:
+                self.isolation_failed.add(key)
+            print(f"login1-stub: released {major}:{minor} could not be deactivated",
+                  file=sys.stderr)
+            return
+        self.devices.pop(key, None)
+        self.isolation_failed.discard(key)
         if fd is not None:
             try:
                 os.close(fd)
@@ -2333,6 +2363,8 @@ class SessionRegistry:
         self._sync_users()
         if (handoff or {}).get('v') == 2:
             self._adopt_coordinators(handoff)
+        if handoff:
+            release_unadopted(self, handoff)
         # A new session on the front VT is the seat's at once: the autologin
         # script asks GetSession once and then reads the seat, with no wait.
         if added:
@@ -4897,6 +4929,65 @@ def _session_state(o):
     }
 
 
+def _blob_fds(blob):
+    """(fd, (major, minor)) for every fd a handoff blob names; vt fds carry
+    (TTY_MAJOR, vtnr)."""
+    entries = blob.get('sessions') if blob.get('v') == 2 else [blob]
+    for e in entries or ():
+        for key, fd in (e.get('devices') or {}).items():
+            if isinstance(fd, int):
+                try:
+                    yield fd, tuple(int(p) for p in key.split(':'))
+                except ValueError:
+                    pass
+        if isinstance(e.get('vt_fd'), int):
+            yield e['vt_fd'], (TTY_MAJOR, e.get('vtnr') or 0)
+    for c in (blob.get('coordinators') or {}).values():
+        for d in c.get('obligations') or ():
+            if isinstance(d.get('fd'), int):
+                yield d['fd'], tuple(d.get('key') or ())
+
+
+# Before anything can spawn: a handoff fd that is never adopted must not leak
+# into a child as a live device.
+def seal_handoff_fds(blob):
+    for fd, _ in _blob_fds(blob or {}):
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
+
+
+# A session that ended during the exec was never adopted, but its compositor
+# may still hold dups of what we gave it: make them inert, then close ours.
+def release_unadopted(registry, blob):
+    kept = set()
+    for o in registry.sessions.values():
+        kept |= {fd for fd in o.devices.values() if fd is not None}
+        if o.vt_fd is not None:
+            kept.add(o.vt_fd)
+    for c in registry.coordinators.values():
+        kept |= {d['fd'] for d in c.obligations.security()
+                 if d['kind'] == 'evdev_revoke' and d['fd'] is not None}
+    for fd, key in _blob_fds(blob):
+        if fd in kept or len(key) != 2 or not fd_matches_device(fd, *key):
+            continue        # unverified: closing it could take out stderr
+        if key[0] == TTY_MAJOR:
+            try:
+                fcntl.ioctl(fd, VT_SETMODE, struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
+            except OSError:
+                pass
+        elif key[0] == DRM_MAJOR:
+            drm_drop_master(fd)
+        elif key[0] == INPUT_MAJOR:
+            evdev_revoke(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        print(f"login1-stub: handoff fd={fd} ({key[0]}:{key[1]}) not adopted — released")
+
+
 def handoff_blob(registry):
     """v2: every session, the coordinators and their obligations. The legacy
     top-level fields describe only the mediating session and only devices
@@ -5036,6 +5127,7 @@ def main():
     sys.stderr.reconfigure(line_buffering=True)
     # Popped first thing so it cannot leak into the subprocesses we spawn.
     handoff = load_handoff()
+    seal_handoff_fds(handoff)
     # VT signals stay blocked until the coordinator's sources exist and have
     # reconciled against the kernel: a switch that lands meanwhile (or during
     # the exec that started us) waits, queued, instead of hitting SIG_DFL.
