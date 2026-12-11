@@ -65,5 +65,11 @@ for i, l in enumerate(lines):
         after = "\n".join(after)
         check("no sudo after finish_clean (line %d)" % (i + 1), not re.search(r"\bH [a-z]", after), after)
 
+# #643: Anaconda made the user, so a stock systemd boot must not open plasma-setup's
+# new-user wizard; with no user made, the wizard is how one gets made.
+fb = ks.index("FBUSER=$(awk")
+done = re.search(r'^\[ -n "\$FBUSER" \] && touch /etc/plasma-setup-done$', ks, re.M)
+check("plasma-setup marked done when Anaconda made a user", done and done.start() > fb, ks[fb:fb + 200])
+
 print("test_ks_flip_sudoers: %d/%d" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

@@ -313,6 +313,11 @@ FBUSER=$(awk -F: '$3>=1000 && $3<65000 {print $1; exit}' /etc/passwd) || true
 FBHOME=""
 [ -n "$FBUSER" ] && FBHOME=$(getent passwd "$FBUSER" | cut -d: -f6)
 
+# Anaconda made the user, so plasma-setup's new-user wizard must not run on a
+# stock systemd boot (the fallback entry, or before the flip). schema-import
+# already skips it under schema-init. No user made: leave it, it makes one.
+[ -n "$FBUSER" ] && touch /etc/plasma-setup-done
+
 # Device access. systemd-logind grants the active session an ACL on /dev/snd,
 # /dev/dri, etc. (uaccess); schema-init does not, so the login user needs the
 # device groups directly or there is no sound (wireplumber can't open the ALSA
