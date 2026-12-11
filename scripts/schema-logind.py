@@ -1783,6 +1783,9 @@ class SessionRegistry:
         self._seat_enum_due = {}     # seat_id -> monotonic a deferred enumeration is owed at
         self.supervisors = None      # UserSupervisors, attached by main()
         self._supervisor_deadline = None   # monotonic, from the last reconcile
+        # A sync outside the reconciler (a lookup, a D-Bus call). EventDriver
+        # swaps in one that also arms the deadline that sync may leave owed.
+        self.resync = self.sync
 
     # -- lookup --------------------------------------------------------------
 
@@ -1813,7 +1816,7 @@ class SessionRegistry:
         # safety-net sync is seconds away: never hand a dead session to an
         # authorizer in that window.
         if obj is not None and not obj.record.leader_alive():
-            self.sync()
+            self.resync()
             obj = lookup(key)
         if obj is None:
             try:
@@ -1821,7 +1824,7 @@ class SessionRegistry:
             except OSError:
                 names = []
             if any(n.isalnum() and n not in self.sessions for n in names):
-                self.sync()
+                self.resync()
                 obj = lookup(key)
         return obj
 
@@ -2244,6 +2247,9 @@ class InotifyWatch:
         wd = self._libc.inotify_add_watch(self.fd, os.fsencode(path), mask)
         return wd if wd >= 0 else None
 
+    def rm(self, wd):
+        self._libc.inotify_rm_watch(self.fd, wd)
+
     def drain(self, max_bytes=4 * 65536):
         out, total = [], 0
         while total < max_bytes:
@@ -2404,6 +2410,7 @@ class EventDriver:
             self.enter_legacy('event setup failed: %s' % e)
             return self.mode
         self.mode = 'event'
+        self.registry.resync = self.resync
         self._sources['inotify'] = GLib.io_add_watch(
             self._ino.fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_inotify)
         # IO_IN never: a sysfs attribute is always readable
@@ -2470,26 +2477,38 @@ class EventDriver:
         events = self._ino.drain()
         if not events:
             return not self._spinning('inotify')
+        wake = False
         for wd, mask, name in events:
             role, path = self._wd.get(wd, (None, None))
             if role == 'parent':
+                # the parent (/var/lib/systemd) sees every daemon's state dir
+                # come and go; only ours are news
                 if os.path.join(path, name) == self.linger:
                     self._watch_linger()
+                    wake = True
                 elif os.path.join(path, name) in self.dirs:
                     try:
                         self._watch_missing()
                     except OSError as e:
                         self.enter_legacy('cannot watch: %s' % e)
                         return False
-            elif role and mask & _GONE:
+                    wake = True
+                continue
+            wake = True
+            if role and mask & _GONE:
                 del self._wd[wd]
+                # a moved dir keeps its watch in the kernel, reporting from
+                # wherever it went
+                if mask & InotifyWatch.IN_MOVE_SELF:
+                    self._ino.rm(wd)
                 if role == 'essential':
                     try:
                         self._watch(path, 'essential')
                     except OSError as e:
                         self.enter_legacy('lost watch on %s: %s' % (path, e))
                         return False
-        self.request_sync()
+        if wake:
+            self.request_sync()
         return True
 
     def _on_vt(self, fd, cond):
@@ -2551,6 +2570,13 @@ class EventDriver:
         wait = SYNC_GAP_MS - (time.monotonic() - self._last_sync) * 1000
         self._idle = (GLib.idle_add(self._run_idle) if wait <= 0
                       else GLib.timeout_add(int(wait) + 1, self._run_idle))
+
+    # Not sync_now: a D-Bus caller must not read the VT, emit from inside its
+    # call, or count toward the convergence trip.
+    def resync(self):
+        self.registry.sync()
+        if self.mode == 'event':
+            self._arm_deadline()
 
     def _run_idle(self):
         self._idle = None
@@ -3044,7 +3070,7 @@ class Login1Manager(dbus.service.Object):
                 str(e), name='org.freedesktop.DBus.Error.InvalidArgs')
         print(f"login1-stub: SetUserLinger({target}, {bool(enable)})")
         if self.registry:
-            self.registry.sync()
+            self.registry.resync()
 
     @dbus.service.method('org.freedesktop.login1.Manager', in_signature='st', out_signature='')
     def ScheduleShutdown(self, shutdown_type, usec):
@@ -3284,7 +3310,7 @@ class Login1Manager(dbus.service.Object):
 
         print(f"login1-stub: CreateSession -> {sid} uid={uid} vtnr={vtnr} "
               f"service={service} class={class_} leader={pid}")
-        self.registry.sync()
+        self.registry.resync()
         return self._session_reply(sid, uid, seat_id, vtnr, False)
 
     def _session_reply(self, sid, uid, seat_id, vtnr, existing):
@@ -3324,7 +3350,7 @@ class Login1Manager(dbus.service.Object):
             print("login1-stub: schema-session-unregister failed: %s" % e,
                   file=sys.stderr)
         if reg:
-            reg.sync()
+            reg.resync()
 
     @dbus.service.method('org.freedesktop.login1.Manager', in_signature='u', out_signature='o')
     def GetSessionByPID(self, pid):
