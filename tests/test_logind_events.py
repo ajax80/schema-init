@@ -835,7 +835,70 @@ def test_supervisor_recheck_deadlines():
         sleeper.kill(); sleeper.wait()
 
 
+def test_resolve_resync_arms_deadline():
+    if not needs_vt('minor: lookup resync arms the deadline'):
+        return
+    clear_sessions()
+    leader = subprocess.Popen(['sleep', '30'])
+    write_session(12, leader.pid)
+    reg = L.SessionRegistry(private_bus())
+    d = L.EventDriver(reg, vt_path=SYSVT, dirs=(os.path.join(RUNDIR, 'sessions'), UDEV),
+                      linger=LINGER)
+    try:
+        d.start(); spin(0.2)
+        if d._deadline is not None:
+            GLib.source_remove(d._deadline); d._deadline = None
+        # a retry the lookup's sync leaves owed must get a timer, as an event sync's does
+        reg.next_deadline = lambda: time.monotonic() + 5
+        leader.kill(); leader.wait()
+        reg.find('12')
+        check('minor: a lookup-triggered sync re-arms the deadline', d._deadline is not None)
+    finally:
+        stop(d)
+        for o in list(reg.sessions.values()):
+            o.shutdown()
+        clear_sessions()
+
+
+def test_linger_parent_unrelated_quiet():
+    if not needs_vt('minor: unrelated entry beside linger'):
+        return
+    reg, d = driver()
+    other = os.path.join(os.path.dirname(LINGER), 'coredump')
+    try:
+        d.start(); spin(0.2); reg.polls = 0
+        os.mkdir(other)
+        open(other + '.state', 'w').close()
+        spin(0.3)
+        check('minor: an unrelated entry beside the linger dir wakes no sync',
+              reg.polls == 0, str(reg.polls))
+    finally:
+        stop(d)
+        os.rmdir(other); os.unlink(other + '.state')
+
+
+def test_moved_dir_watch_dropped():
+    if not needs_vt('minor: moved linger dir'):
+        return
+    os.makedirs(LINGER, exist_ok=True)
+    moved = LINGER + '.old'
+    reg, d = driver()
+    try:
+        d.start(); spin(0.2)
+        os.rename(LINGER, moved)
+        spin(0.3); reg.polls = 0
+        open(os.path.join(moved, ME), 'w').close()
+        spin(0.3)
+        check('minor: a moved-away dir is no longer watched', reg.polls == 0, str(reg.polls))
+    finally:
+        stop(d)
+        subprocess.run(['rm', '-rf', moved, LINGER])
+
+
 TESTS = [
+    test_resolve_resync_arms_deadline,
+    test_linger_parent_unrelated_quiet,
+    test_moved_dir_watch_dropped,
     test_reconcile_grace_deadline,
     test_reconcile_backoff_deadline,
     test_reconcile_idle_none,

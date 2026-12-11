@@ -1783,6 +1783,9 @@ class SessionRegistry:
         self._seat_enum_due = {}     # seat_id -> monotonic a deferred enumeration is owed at
         self.supervisors = None      # UserSupervisors, attached by main()
         self._supervisor_deadline = None   # monotonic, from the last reconcile
+        # A lookup's own sync; EventDriver routes it through sync_now so a
+        # deadline that sync leaves owed gets its timer.
+        self.resync = self.sync
 
     # -- lookup --------------------------------------------------------------
 
@@ -1813,7 +1816,7 @@ class SessionRegistry:
         # safety-net sync is seconds away: never hand a dead session to an
         # authorizer in that window.
         if obj is not None and not obj.record.leader_alive():
-            self.sync()
+            self.resync()
             obj = lookup(key)
         if obj is None:
             try:
@@ -1821,7 +1824,7 @@ class SessionRegistry:
             except OSError:
                 names = []
             if any(n.isalnum() and n not in self.sessions for n in names):
-                self.sync()
+                self.resync()
                 obj = lookup(key)
         return obj
 
@@ -2244,6 +2247,9 @@ class InotifyWatch:
         wd = self._libc.inotify_add_watch(self.fd, os.fsencode(path), mask)
         return wd if wd >= 0 else None
 
+    def rm(self, wd):
+        self._libc.inotify_rm_watch(self.fd, wd)
+
     def drain(self, max_bytes=4 * 65536):
         out, total = [], 0
         while total < max_bytes:
@@ -2404,6 +2410,7 @@ class EventDriver:
             self.enter_legacy('event setup failed: %s' % e)
             return self.mode
         self.mode = 'event'
+        self.registry.resync = self.sync_now
         self._sources['inotify'] = GLib.io_add_watch(
             self._ino.fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_inotify)
         # IO_IN never: a sysfs attribute is always readable
@@ -2470,26 +2477,38 @@ class EventDriver:
         events = self._ino.drain()
         if not events:
             return not self._spinning('inotify')
+        wake = False
         for wd, mask, name in events:
             role, path = self._wd.get(wd, (None, None))
             if role == 'parent':
+                # the parent (/var/lib/systemd) sees every daemon's state dir
+                # come and go; only ours are news
                 if os.path.join(path, name) == self.linger:
                     self._watch_linger()
+                    wake = True
                 elif os.path.join(path, name) in self.dirs:
                     try:
                         self._watch_missing()
                     except OSError as e:
                         self.enter_legacy('cannot watch: %s' % e)
                         return False
-            elif role and mask & _GONE:
+                    wake = True
+                continue
+            wake = True
+            if role and mask & _GONE:
                 del self._wd[wd]
+                # a moved dir keeps its watch in the kernel, reporting from
+                # wherever it went
+                if mask & InotifyWatch.IN_MOVE_SELF:
+                    self._ino.rm(wd)
                 if role == 'essential':
                     try:
                         self._watch(path, 'essential')
                     except OSError as e:
                         self.enter_legacy('lost watch on %s: %s' % (path, e))
                         return False
-        self.request_sync()
+        if wake:
+            self.request_sync()
         return True
 
     def _on_vt(self, fd, cond):
