@@ -36,6 +36,8 @@ SHM_PATH = os.environ.get('SCHEMA_SHM_PATH', '/dev/shm/schema-init')
 SHM_MAGIC = 0x53434d04
 # A full poll at least this often whatever seq says: excise_reason and
 # CanReload are not in shm, and a missed seq must not freeze the units forever.
+# Known lag: an excise_reason change while the unit stays EXCISED (failure
+# <-> bind) shows in ActiveState/Result only at that full poll.
 FULL_POLL_S = 30.0
 
 
@@ -649,14 +651,16 @@ class Systemd1Manager(dbus.service.Object):
         try:
             # Query schema-ctl status --json
             res = subprocess.run([SCHEMA_CTL, 'status', '--json'], capture_output=True, text=True, timeout=5)
-            if res.returncode == 0:
-                data = json.loads(res.stdout)
-                services_list = data.get('services', [])
-            else:
-                services_list = []
+            if res.returncode != 0:
+                raise RuntimeError('schema-ctl status exited %d' % res.returncode)
+            services_list = json.loads(res.stdout).get('services', [])
         except Exception as e:
+            # Keep the units we have and look again next tick: seq will not
+            # move for a failed read, and an empty list would drop every unit
+            # (NoSuchUnit to every caller) until the next full poll.
             print(f"systemd1: Failed to poll status: {e}", file=sys.stderr)
-            services_list = []
+            self._seen_seq = None
+            return True
 
         current_names = set()
         for s in services_list:
@@ -935,6 +939,9 @@ class Systemd1Manager(dbus.service.Object):
             print(f"systemd1: StopUnit({_q(name)}, {_q(mode)})")
             self.recently_stopped.add(str(name))
             schema_ctl('stop', svc_name(str(name)))
+            # Stopping an already-failed unit moves nothing in shm, but it
+            # re-maps to inactive here: the next tick must re-read.
+            self._seen_seq = None
             reply(self._trigger_job_signals(str(name)))
         self._gated(message, MANAGE_UNITS, run, error)
 

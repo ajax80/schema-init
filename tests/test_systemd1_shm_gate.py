@@ -85,5 +85,25 @@ step(mgr); step(mgr)
 mgr.poll_and_update(force=True)
 check('force still spawns with seq unchanged', spawns[0] == 2, str(spawns[0]))
 
+spawns[0] = 0
+mgr = manager()
+step(mgr)
+class Stub:
+    path = '/org/freedesktop/systemd1/unit/foo_2eservice'
+    def remove_from_connection(self):
+        pass
+mgr.units = {'foo.service': Stub()}
+mgr.UnitRemoved = lambda *a: None
+def failing_run(*a, **k):
+    spawns[0] += 1
+    raise m.subprocess.TimeoutExpired('schema-ctl', 5)
+m.subprocess.run = failing_run
+write_shm(10)
+step(mgr)
+check('failed read keeps the units', 'foo.service' in mgr.units, repr(mgr.units))
+m.subprocess.run = fake_run
+step(mgr)
+check('failed read: next tick polls again with seq still', spawns[0] == 3, str(spawns[0]))
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
