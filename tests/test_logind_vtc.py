@@ -271,7 +271,7 @@ def test_retake_closes_old_fd():
     real_close = os.close
     try:
         with Patch(L, open_device=_null_open, caller_authorized=lambda *a: True), \
-                Patch(obj, _require_controller=lambda *a: None):
+                Patch(obj, _require_controller=lambda *a: None, coordinator=None):
             first = obj.TakeDevice(13, 64, sender=':1.1')[0].take()
             kept = obj.devices[(13, 64)]
             with Patch(L.os, close=lambda fd: closed.append(fd) or real_close(fd)):
@@ -415,7 +415,7 @@ def test_vanished_node_resolves_obligation():
     gone = auth.obligations.acl_revokes() == set()
     open(nodes[0], 'w').close()
     with FakeSetfacl() as fs:
-        auth.reconcile(1002, force=True)
+        auth.reconcile(1002)
         grants = [c for c in fs.calls() if c[0] == '-m']
     check('auth: an obligation on a vanished node resolves (Review Focus 3)', gone,
           repr(auth.obligations.acl_revokes()))
@@ -584,6 +584,423 @@ def test_obligations_json_roundtrip():
           sorted((d['sid'], d['fd'] is None) for d in ev) == [('41', False), ('42', True)], repr(ev))
 
 
+# -- Task 4: the coordinator ---------------------------------------------------
+
+def spin(secs):
+    ctx = GLib.MainContext.default()
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if not ctx.iteration(False):
+            time.sleep(0.002)
+
+
+DRM, EVDEV = (226, 0), (13, 64)
+
+
+class Rig:
+    """Sessions on a private bus with faked kernel and setfacl; one ordered
+    log of (who, what) for every step that matters to the invariants."""
+
+    def __init__(self, sessions, fg):
+        clear_sessions()
+        for sid, uid, vt in sessions:
+            write_session(sid, UID=uid, VTNR=vt)
+        self.reg = L.SessionRegistry(private_bus())
+        self.reg.sync()
+        self.co = self.reg.coordinators['seat0']
+        self.fg = [fg]
+        self.log = []
+        self.fail_grant = set()
+        self.card = mknodes('rigcard', 1)[0]
+        self.fdsid = {}
+        self.saved = []
+        L_patches = dict(
+            setfacl_batch=self._setfacl,
+            open_device=self._open,
+            read_active_vt=lambda: self.fg[0])
+        self._p = [Patch(L, **L_patches), Patch(L.fcntl, ioctl=self._ioctl)]
+        for p in self._p:
+            p.__enter__()
+        auth = self.co.auth
+        auth.nodes = lambda: [self.card]
+        auth.node_for = lambda key: self.card if key[0] == 226 else None
+        for sid, uid, vt in sessions:
+            o = self.reg.sessions[sid]
+            o.vt_fd = self._fd(sid)
+            o.devices = {DRM: self._fd(sid), EVDEV: self._fd(sid)}
+            o.live = set()
+            o.PauseDevice = lambda M, m, kind, sid=sid: self.log.append((sid, 'pause', (int(M), int(m)), kind))
+            o.ResumeDevice = lambda M, m, fd, sid=sid: self.log.append((sid, 'resume', (int(M), int(m))))
+            real_set = o._set_active
+            o._set_active = lambda a, sid=sid, real=real_set: (self.log.append((sid, 'active', a)), real(a))
+
+    def _fd(self, sid):
+        fd = os.open('/dev/null', os.O_RDWR)
+        self.fdsid[fd] = sid
+        return fd
+
+    def _open(self, major, minor):
+        fd = os.open('/dev/null', os.O_RDWR)
+        self.fdsid[fd] = 'new'
+        self.log.append(('?', 'open', (major, minor)))
+        return fd, L.OK
+
+    def _setfacl(self, op, uid, nodes, deadline):
+        self.log.append((uid, op, tuple(nodes)))
+        return [n for n in nodes if (op, uid) in self.fail_grant]
+
+    def _ioctl(self, fd, req, arg=0):
+        names = {L.DRM_IOCTL_SET_MASTER: 'SET_MASTER', L.DRM_IOCTL_DROP_MASTER: 'DROP_MASTER',
+                 L.EVIOCREVOKE: 'EVIOCREVOKE', L.VT_SETMODE: 'SETMODE'}
+        if req == L.VT_GETSTATE:
+            raise OSError(errno.ENOTTY, 'not a tty')
+        if req == L.VT_RELDISP:
+            self.log.append((self.fdsid.get(fd, '?'), 'RELDISP(%d)' % arg))
+            return 0
+        self.log.append((self.fdsid.get(fd, '?'), names.get(req, hex(req))))
+        return 0
+
+    def take_control(self, sid):
+        o = self.reg.sessions[sid]
+        self.co.on_take_control(o)
+
+    def start(self, sid):
+        """Make `sid` the settled active owner of the fg VT with live devices."""
+        o = self.reg.sessions[sid]
+        self.co.on_fg_changed(self.fg[0])
+        o.live = set(o.devices)
+        for fd in o.devices.values():
+            self.fdsid[fd] = sid
+        del self.log[:]
+
+    def chvt(self, vt):
+        self.co.on_release()
+        self.fg[0] = vt
+
+    def idx(self, entry):
+        return self.log.index(entry)
+
+    def close(self):
+        for p in reversed(self._p):
+            p.__exit__()
+        teardown(self.reg)
+        faults(None)
+
+
+def test_signal_pair_armed_once():
+    r = Rig([('50', 1001, 2)], fg=2)
+    try:
+        r.co.arm_signals()
+        first = list(r.co._srcs)
+        o = r.reg.sessions['50']
+        for _ in range(3):
+            o.controller = None
+            o._setup_vt_mediation()
+            o._teardown_vt_mediation()
+        check('coordinator: one SIGUSR1/SIGUSR2 pair, armed once, never re-added',
+              len(first) == 2 and r.co._srcs == first, repr((first, r.co._srcs)))
+    finally:
+        r.close()
+
+
+def test_release_order():
+    r = Rig([('51', 1001, 2), ('52', 1002, 3)], fg=2)
+    try:
+        r.start('51')
+        r.co.on_release()                    # fg still reports VT2 during release
+        o = r.reg.sessions['51']
+        log = list(r.log)
+        revoke = r.idx((1001, 'revoke', (r.card,)))
+        drop = r.idx(('51', 'DROP_MASTER'))
+        evrev = r.idx(('51', 'EVIOCREVOKE'))
+        pause = r.idx(('51', 'pause', DRM, 'pause'))
+        reldisp_early = any(e[1] == 'RELDISP(1)' for e in log)
+        r.co.on_ack(o, DRM)
+        r.co.on_ack(o, EVDEV)
+        check('release: ACL revoke < DROP_MASTER < EVIOCREVOKE < PauseDevice',
+              revoke < drop < evrev < pause, repr(log))
+        check('release: no RELDISP before the acks', not reldisp_early)
+        check('release: RELDISP(1) once both acks are in, then SWITCH_PENDING',
+              ('51', 'RELDISP(1)') in r.log and r.co.state == 'SWITCH_PENDING', r.co.state)
+        check('release: the revoked evdev fd is closed and recorded as None',
+              o.devices[EVDEV] is None and o.devices[DRM] is not None, repr(o.devices))
+    finally:
+        r.close()
+
+
+def test_acquire_order():
+    r = Rig([('53', 1001, 2), ('54', 1002, 3)], fg=2)
+    try:
+        r.start('53')
+        r.chvt(3)
+        o = r.reg.sessions['53']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        del r.log[:]
+        r.co.on_acquire()
+        log = list(r.log)
+        order = [r.idx((1002, 'grant', (r.card,))), r.idx(('54', 'RELDISP(2)')),
+                 r.idx(('54', 'SET_MASTER')), r.idx(('54', 'resume', DRM)),
+                 r.idx(('?', 'open', EVDEV)), r.idx(('54', 'resume', EVDEV)),
+                 r.idx(('54', 'active', True))]
+        check('acquire: grant < ACKACQ < SET_MASTER < Resume(drm) < reopen < Resume(evdev) < Active (case 1)',
+              order == sorted(order), repr(log))
+        check('acquire: STABLE with the incoming session active',
+              r.co.state == 'STABLE' and r.co.active is r.reg.sessions['54'])
+    finally:
+        r.close()
+
+
+def test_background_acquire_noop():
+    r = Rig([('55', 1001, 2), ('56', 1002, 3)], fg=2)
+    try:
+        r.start('55')
+        r.chvt(4)                            # a VT nobody owns
+        o = r.reg.sessions['55']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        del r.log[:]
+        r.co.on_acquire()
+        touched = [e for e in r.log if e[0] in ('55', '56', 1001, 1002) and e[1] != 'revoke']
+        check('acquire: a VT nobody owns gives no one ack, master, resume or active (case 4)',
+              touched == [] and r.co.active is None and r.co.state == 'STABLE', repr(r.log))
+    finally:
+        r.close()
+
+
+def test_ack_timeout():
+    r = Rig([('57', 1001, 2), ('58', 1002, 3)], fg=2)
+    try:
+        r.start('57')
+        t0 = time.monotonic()
+        r.co.on_release()
+        while ('57', 'RELDISP(1)') not in r.log and time.monotonic() - t0 < 2:
+            spin(0.01)
+        took = (time.monotonic() - t0) * 1000
+        check('release: no acks → RELDISP(1) at the 500 ms ack deadline (case 2)',
+              ('57', 'RELDISP(1)') in r.log and 450 <= took <= 650, '%.0f ms' % took)
+    finally:
+        r.close()
+
+
+def test_late_ack_dropped():
+    r = Rig([('59', 1001, 2), ('60', 1002, 3)], fg=2)
+    try:
+        r.start('59')
+        r.chvt(3)
+        o = r.reg.sessions['59']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.co.on_acquire()
+        before = (r.co.state, r.co.gen, r.co.active)
+        r.co.on_ack(o, DRM)
+        check('ack: outside RELEASING is dropped (case 3)',
+              (r.co.state, r.co.gen, r.co.active) == before)
+    finally:
+        r.close()
+
+
+def test_late_ack_next_release():
+    r = Rig([('61', 1001, 2), ('62', 1002, 3)], fg=2)
+    try:
+        r.start('61')
+        o = r.reg.sessions['61']
+        r.co.on_release()
+        spin(0.6)                            # release N times out, no acks
+        r.fg[0] = 3
+        r.co.on_acquire()                    # 62 active
+        r.fg[0] = 2
+        r.co.on_fg_changed(2)                # back to 61 (unmediated path)
+        o.live = set(o.devices)              # its devices resumed
+        del r.log[:]
+        r.co.on_release()                    # release N+1
+        r.co.on_ack(o, DRM)                  # the ack left over from N
+        log = list(r.log)
+        check('ack: a leftover ack lands in release N+1, after its revoke and DROP_MASTER (case 23)',
+              r.idx((1001, 'revoke', (r.card,))) < r.idx(('61', 'DROP_MASTER'))
+              and DRM not in o.pending_acks, repr(log))
+    finally:
+        r.close()
+
+
+def test_rapid_switch():
+    r = Rig([('63', 1001, 2), ('64', 1002, 3)], fg=2)
+    try:
+        r.start('63')
+        o = r.reg.sessions['63']
+        r.co.on_release()
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.fg[0] = 3                          # VT3's acquire never arrives
+        del r.log[:]
+        r.co.on_release()                    # VT3 -> VT4 already
+        check('rapid: SIGUSR1 in SWITCH_PENDING → RELDISP(1) at once, VT3 never resumed (case 9)',
+              ('64', 'RELDISP(1)') in r.log and not any(e[1] == 'resume' for e in r.log),
+              repr(r.log))
+    finally:
+        r.close()
+
+
+def test_duplicate_release_once():
+    r = Rig([('65', 1001, 2)], fg=2)
+    try:
+        r.start('65')
+        r.co.on_release()
+        r.co.on_release()
+        pauses = [e for e in r.log if e[1] == 'pause' and e[2] == DRM]
+        drops = [e for e in r.log if e[1] == 'DROP_MASTER']
+        check('release: a duplicate SIGUSR1 never re-pauses (Review Focus 5)',
+              len(pauses) == 1 and len(drops) == 1, repr(r.log))
+    finally:
+        r.close()
+
+
+def test_departing_ends_mid_release():
+    r = Rig([('66', 1001, 2), ('67', 1002, 3)], fg=2)
+    try:
+        r.start('66')
+        r.co.on_release()
+        o = r.reg.sessions['66']
+        r.co.obligations.add_acl_revoke(1001, '/dev/kept')
+        r.co.on_session_removed(o)
+        check('release: the departing session ending still RELDISPs and keeps obligations '
+              '(Review Focus 2)',
+              ('66', 'RELDISP(1)') in r.log and (1001, '/dev/kept') in r.co.obligations.acl_revokes()
+              and r.co.state in ('SWITCH_PENDING', 'STABLE'), repr((r.co.state, r.log)))
+    finally:
+        r.close()
+
+
+def test_same_uid_churn_bounded():
+    r = Rig([('68', 1001, 2), ('69', 1001, 4)], fg=2)
+    try:
+        r.start('68')
+        r.chvt(4)
+        o = r.reg.sessions['68']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.co.on_acquire()
+        acl = [e for e in r.log if e[1] in ('grant', 'revoke')]
+        del r.log[:]
+        for _ in range(100):
+            r.reg._write_derived()
+        quiet = [e for e in r.log if e[1] in ('grant', 'revoke')]
+        check('same uid: one revoke + one grant on a switch (accepted churn) (case 11)',
+              acl == [(1001, 'revoke', (r.card,)), (1001, 'grant', (r.card,))], repr(acl))
+        check('same uid: no setfacl at all across 100 quiet syncs', quiet == [], repr(quiet))
+    finally:
+        r.close()
+
+
+def test_grant_failure_recovers():
+    r = Rig([('70', 1001, 2), ('71', 1002, 3)], fg=2)
+    try:
+        r.start('70')
+        r.chvt(3)
+        o = r.reg.sessions['70']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.fail_grant.add(('grant', 1002))
+        r.co.on_acquire()
+        b = r.reg.sessions['71']
+        withheld = DRM not in b.live and any(w['kind'] in ('grant', 'resume')
+                                             for w in r.co.obligations.work())
+        r.fail_grant.clear()
+        r.reg.retry_recovery()
+        check('grant failure: card withheld, work recorded (case 5)', withheld, repr(r.log))
+        check('grant failure: recovery grants then resumes', DRM in b.live
+              and r.idx((1002, 'grant', (r.card,))) < r.log.index(('71', 'resume', DRM)),
+              repr(r.log))
+    finally:
+        r.close()
+
+
+def test_set_master_failure_withholds():
+    r = Rig([('72', 1001, 2), ('73', 1002, 3)], fg=2)
+    try:
+        r.start('72')
+        r.chvt(3)
+        o = r.reg.sessions['72']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        faults({'SET_MASTER': 'EBUSY'})
+        r.co.on_acquire()
+        b = r.reg.sessions['73']
+        held = ('73', 'resume', DRM) not in r.log and b.active and \
+            any(w['kind'] == 'set_master' for w in r.co.obligations.work())
+        faults(None)
+        r.reg.retry_recovery()
+        check('SET_MASTER failure: no DRM resume, session still active, work recorded (case 19)',
+              held, repr(r.log))
+        check('SET_MASTER failure: recovery resumes once it succeeds', ('73', 'resume', DRM) in r.log)
+    finally:
+        r.close()
+
+
+def test_drop_master_failure_obligation():
+    r = Rig([('74', 1001, 2), ('75', 1002, 3)], fg=2)
+    try:
+        r.start('74')
+        faults({'DROP_MASTER': 'EIO'})
+        r.chvt(3)
+        o = r.reg.sessions['74']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.co.on_acquire()
+        blocked = ('75', 'resume', DRM) not in r.log and \
+            any(d['kind'] == 'drop_master' for d in r.co.obligations.security())
+        faults(None)
+        r.reg.retry_recovery()
+        check('DROP_MASTER failure: obligation recorded, incoming DRM gated (case 18)', blocked,
+              repr(r.log))
+        check('DROP_MASTER failure: resolved by retry, then the incoming DRM resumes',
+              ('75', 'resume', DRM) in r.log and r.co.obligations.empty(), repr(r.log))
+    finally:
+        r.close()
+
+
+def test_evdev_revoke_failure_blocks():
+    r = Rig([('76', 1001, 2), ('77', 1002, 3)], fg=2)
+    try:
+        r.start('76')
+        faults({'EVIOCREVOKE': 'EIO'})
+        r.chvt(3)
+        o = r.reg.sessions['76']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.co.on_acquire()
+        check('EVIOCREVOKE failure: recorded as isolation failed, not hidden (case 15)',
+              EVDEV in o.isolation_failed
+              and any(d['kind'] == 'evdev_revoke' for d in r.co.obligations.security()))
+        check('EVIOCREVOKE failure: the other session\'s evdev is not resumed (case 31)',
+              ('77', 'resume', EVDEV) not in r.log and ('77', 'resume', DRM) in r.log, repr(r.log))
+    finally:
+        r.close()
+
+
+def test_acquire_ignores_retry_gate():
+    r = Rig([('80', 1001, 2), ('81', 1002, 3)], fg=2)
+    try:
+        r.start('80')
+        r.chvt(3)
+        o = r.reg.sessions['80']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        r.co.auth.retry = (1002, time.monotonic() + 60)
+        r.co.on_acquire()
+        check('acquire: grants through a pending retry gate (a compositor is about to open the card)',
+              (1002, 'grant', (r.card,)) in r.log, repr(r.log))
+    finally:
+        r.close()
+
+
+def test_active_session_is_coordinators():
+    r = Rig([('78', 1001, 2), ('79', 1002, 3)], fg=2)
+    try:
+        r.start('78')
+        a = r.reg.active_session_for_seat('seat0')[0]
+        r.chvt(3)
+        o = r.reg.sessions['78']
+        r.co.on_ack(o, DRM); r.co.on_ack(o, EVDEV)
+        mid = r.reg.active_session_for_seat('seat0')[0]
+        r.co.on_acquire()
+        b = r.reg.active_session_for_seat('seat0')[0]
+        check('seat: active session is the coordinator\'s, nobody mid-switch',
+              (a, mid, b) == ('78', '', '79'), repr((a, mid, b)))
+    finally:
+        r.close()
+
+
 TESTS = [
     test_outcomes_report_errno,
     test_fault_file_injects,
@@ -608,6 +1025,23 @@ TESTS = [
     test_recovery_after_fast_window,
     test_no_timer_when_clean,
     test_obligations_json_roundtrip,
+    test_signal_pair_armed_once,
+    test_release_order,
+    test_acquire_order,
+    test_background_acquire_noop,
+    test_ack_timeout,
+    test_late_ack_dropped,
+    test_late_ack_next_release,
+    test_rapid_switch,
+    test_duplicate_release_once,
+    test_departing_ends_mid_release,
+    test_same_uid_churn_bounded,
+    test_grant_failure_recovers,
+    test_set_master_failure_withholds,
+    test_drop_master_failure_obligation,
+    test_evdev_revoke_failure_blocks,
+    test_acquire_ignores_retry_gate,
+    test_active_session_is_coordinators,
 ]
 
 
