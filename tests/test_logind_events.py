@@ -590,7 +590,8 @@ def test_failed_exec_keeps_watches():
         raise OSError(2, 'no such interpreter')
     os.execv = boom
     try:
-        L._exec_self()
+        L.reexec_registry(type('Bare', (), {'sessions': {}, 'coordinators': {},
+                                            'primary': lambda self: None})())
         reg.polls = 0
         write_session(12, os.getpid())
         spin(0.3)
@@ -661,6 +662,7 @@ def test_udev_storm_not_legacy():
 def test_failed_bare_hup_survives():
     class NoSessions:
         sessions = {}
+        coordinators = {}
         def primary(self):
             return None
     real = os.execv

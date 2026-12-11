@@ -1060,6 +1060,21 @@ def test_captured_vt_cannot_take_the_seat():
         r.close()
 
 
+def test_captured_vt_never_owns():
+    r = Rig([], fg=2)
+    try:
+        write_session('115', UID=1002, VTNR='')
+        r.reg.sync()
+        b = r.reg.sessions['115']
+        b.vtnr = 2
+        r.take_control('115')
+        r.co.on_fg_changed(2)
+        check('ownership: a session whose VT was only captured never owns it (review)',
+              r.co.active is None and not any(e[1] == 'grant' for e in r.log), repr(r.log))
+    finally:
+        r.close()
+
+
 def test_acquire_sweeps_stray_live():
     r = Rig([('107', 1001, 2), ('108', 1002, 3)], fg=2)
     try:
@@ -1260,6 +1275,250 @@ def test_drm_hotplug_mid_transition():
         r.close()
 
 
+# -- Task 6: re-exec ------------------------------------------------------------
+
+import signal as _signal
+
+
+def _spawn_logind(extra_env=None):
+    d = tempfile.mkdtemp(prefix='vtc-daemon-')
+    for sub in ('sessions', 'seats', 'users'):
+        os.makedirs(os.path.join(d, sub))
+    vt = os.path.join(d, 'vt')
+    with open(vt, 'w') as f:
+        f.write('tty1\n')
+    busd = subprocess.Popen(['dbus-daemon', '--session', '--print-address', '--nofork'],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    addr = busd.stdout.readline().strip()
+    log = os.path.join(d, 'log')
+    env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=addr, SCHEMA_LOGIND_ACTIVE_VT=vt,
+               SCHEMA_LOGIND_RUN_DIR=d, SCHEMA_LOGIND_UDEV_DATA=d, SCHEMA_LOGIND_DEV_DIR=d,
+               SCHEMA_CGROUP_ROOT=d, SCHEMA_USER_KILLSWITCH=os.path.join(d, 'kill'))
+    env.pop('SCHEMA_LOGIND_VTNR', None)
+    env.update(extra_env or {})
+    with open(os.path.join(d, 'kill'), 'w') as f:
+        f.write('1\n')
+    p = subprocess.Popen([sys.executable, os.path.join(REPO, 'scripts', 'schema-logind.py')],
+                         env=env, stdout=open(log, 'w'), stderr=subprocess.STDOUT)
+    return p, busd, log
+
+
+def _wait_log(log, text, secs=10):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        with open(log) as f:
+            if text in f.read():
+                return True
+        time.sleep(0.05)
+    return False
+
+
+def test_helper_threads_block_vt_signals():
+    p, busd, log = _spawn_logind({'SCHEMA_LOGIND_TEST_STOP_BEFORE_LOOP': '1'})
+    try:
+        p.wait(timeout=20)
+        out = open(log).read()
+        line = [ln for ln in out.splitlines() if ln.startswith('VT_SIGNAL_THREADS ')]
+        got = json.loads(line[0][len('VT_SIGNAL_THREADS '):]) if line else None
+        check('re-exec: every thread but the main one blocks SIGUSR1/SIGUSR2',
+              got is not None and got['unblocked'] == [got['main']] and got['threads'] >= 1,
+              repr(got) if got else out[-400:])
+    finally:
+        busd.terminate()
+
+
+def test_signal_during_exec():
+    p, busd, log = _spawn_logind()
+    try:
+        ok = _wait_log(log, 'Successfully acquired \'org.freedesktop.login1\'')
+        pid = p.pid
+        p.send_signal(_signal.SIGHUP)
+        # storm until the exec has happened and a second beyond it, so some
+        # land inside the exec window and the new process's startup
+        end, seen = time.monotonic() + 12, None
+        while time.monotonic() < end and p.poll() is None:
+            p.send_signal(_signal.SIGUSR1)
+            time.sleep(0.005)
+            if seen is None and 'handing off' in open(log).read():
+                seen = time.monotonic()
+            if seen is not None and time.monotonic() - seen > 1.0:
+                break
+        time.sleep(3.0)
+        alive = p.poll() is None
+        out = open(log).read()
+        check('re-exec: VT signals during execv never kill the daemon (case 24)',
+              ok and alive and p.pid == pid, 'rc=%r tail=%r' % (p.poll(), out[-300:]))
+        new = out.split('handing off')[-1]
+        check('re-exec: the release is handled by the new process after re-arm',
+              'handing off' in out and 'Successfully acquired \'org.freedesktop.login1\'' in new
+              and 'VT release' in new, new[:300])
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        busd.terminate()
+
+
+NULLKEY = (1, 3)        # /dev/null: a real char device an fd can be checked against
+
+
+def _handoff_rig():
+    r = Rig([('110', 1001, 2), ('111', 1002, 3)], fg=2)
+    a, b = r.reg.sessions['110'], r.reg.sessions['111']
+    for o in (a, b):
+        for fd in o.devices.values():
+            os.close(fd)
+    a.devices = {NULLKEY: os.open('/dev/null', os.O_RDWR), EVDEV: None}
+    a.live = {NULLKEY}
+    b.devices = {NULLKEY: os.open('/dev/null', os.O_RDWR), EVDEV: None}
+    b.live = set()
+    r.co.vt_owner = {2: '110'}
+    r.co.obligations.add_acl_revoke(1002, r.card)
+    return r, a, b
+
+
+def test_v2_roundtrip_all_sessions():
+    r, a, b = _handoff_rig()
+    try:
+        blob = json.loads(json.dumps(L.handoff_blob(r.reg)))
+        r.fail_grant.add(('revoke', 1002))          # still failing after the exec
+        reg2 = L.SessionRegistry(private_bus())
+        reg2.coordinators['seat0'].auth.nodes = lambda: [r.card]
+        reg2.coordinators['seat0'].auth.node_for = lambda key: None
+        reg2.sync(blob)
+        a2, b2 = reg2.sessions['110'], reg2.sessions['111']
+        co2 = reg2.coordinators['seat0']
+        check('handoff v2: every session keeps its devices, None placeholders included (case 10)',
+              a2.devices.get(NULLKEY) == a.devices[NULLKEY] and EVDEV in a2.devices
+              and a2.devices[EVDEV] is None and b2.devices.get(NULLKEY) == b.devices[NULLKEY],
+              repr((a2.devices, b2.devices)))
+        check('handoff v2: obligations, VT owner and the active session survive (case 34)',
+              (1002, r.card) in co2.obligations.acl_revokes() and co2.vt_owner.get(2) == '110'
+              and co2.active is a2 and a2.live == {NULLKEY} and not b2.live,
+              repr((co2.obligations.acl_revokes(), co2.vt_owner, co2.active)))
+        for o in list(reg2.sessions.values()):
+            o.devices = {}
+            o.shutdown()
+    finally:
+        r.close()
+
+
+def test_legacy_fields_safe():
+    r, a, b = _handoff_rig()
+    try:
+        a.vt_fd = os.open('/dev/null', os.O_RDWR)
+        blob = L.handoff_blob(r.reg)
+        top = {k: v for k, v in blob.items() if k not in ('v', 'sessions', 'coordinators')}
+        check('handoff v2: legacy top-level fields name only the mediating session, no nulls',
+              top.get('sid') == '110' and None not in top.get('devices', {}).values()
+              and list(top['devices']) == ['1:3'], repr(top))
+        # what an old build's parser does with it
+        for fd in top['devices'].values():
+            os.fstat(fd)
+        check('handoff v2: an old parser\'s fstat never sees None', True)
+    finally:
+        r.close()
+
+
+def _target(versions):
+    path = os.path.join(TMP, 'target-%s.py' % ('none' if versions is None else 'v'))
+    with open(path, 'w') as f:
+        f.write('#!/usr/bin/env python3\n')
+        if versions is not None:
+            f.write('HANDOFF_VERSIONS = {%s}\n' % ', '.join(map(str, sorted(versions))))
+    return path
+
+
+def _exec_recorder(calls):
+    def fake(*a):
+        calls.append(_signal.SIGUSR1 in _signal.pthread_sigmask(_signal.SIG_BLOCK, []))
+        raise OSError(errno.ENOENT, 'test: no exec')
+    return fake
+
+
+def test_target_versions_parse():
+    check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
+          L.target_handoff_versions(_target({1, 2})) == {1, 2}
+          and L.target_handoff_versions(_target(None)) is None)
+
+
+def test_downgrade_refused():
+    r, a, b = _handoff_rig()
+    calls = []
+    try:
+        with Patch(L, SCRIPT_PATH=_target(None)), Patch(L.os, execv=_exec_recorder(calls)):
+            L.reexec_registry(r.reg)
+        blocked_after = _signal.SIGUSR1 in _signal.pthread_sigmask(_signal.SIG_BLOCK, [])
+        check('downgrade: two sessions / a revoked fd / an obligation → refused, no exec (case 25)',
+              calls == [], repr(calls))
+        check('downgrade: the signal mask is left as it was', not blocked_after)
+    finally:
+        r.close()
+
+
+def test_downgrade_legacy_safe_ok():
+    r = Rig([('112', 1001, 2)], fg=2)
+    calls = []
+    try:
+        r.start('112')
+        o = r.reg.sessions['112']
+        o.devices = {NULLKEY: o.devices[DRM]}
+        o.live = {NULLKEY}
+        with Patch(L, SCRIPT_PATH=_target(None)), Patch(L.os, execv=_exec_recorder(calls)):
+            L.reexec_registry(r.reg)
+        check('downgrade: a legacy-safe state execs an old build, VT signals unblocked first '
+              '(case 29 unit half)', calls == [False], repr(calls))
+        check('downgrade: a failed exec restores the mask',
+              _signal.SIGUSR1 not in _signal.pthread_sigmask(_signal.SIG_BLOCK, []))
+    finally:
+        r.close()
+
+
+def test_v2_target_execs_with_signals_blocked():
+    r, a, b = _handoff_rig()
+    calls = []
+    try:
+        with Patch(L, SCRIPT_PATH=_target({1, 2})), Patch(L.os, execv=_exec_recorder(calls)):
+            L.reexec_registry(r.reg)
+        check('re-exec: a v2 target is exec\'d with SIGUSR1/2 blocked', calls == [True], repr(calls))
+    finally:
+        r.close()
+
+
+def test_reexec_deferred_mid_transition():
+    r = Rig([('113', 1001, 2), ('114', 1002, 3)], fg=2)
+    calls = []
+    try:
+        r.start('113')
+        with Patch(L, SCRIPT_PATH=_target({1, 2})), Patch(L.os, execv=_exec_recorder(calls)):
+            r.co.on_release()
+            L.reexec_registry(r.reg)
+            mid = list(calls)
+            r.co.state = 'DEGRADED'
+            L.reexec_registry(r.reg)
+            degraded = list(calls)
+        check('re-exec: deferred while RELEASING', mid == [], repr(mid))
+        check('re-exec: allowed from DEGRADED (Review Focus 4)', len(degraded) == 1, repr(degraded))
+        blob = json.loads(json.dumps(L.handoff_blob(r.reg)))
+        faults({'FG': 'EIO'})
+        reg2 = L.SessionRegistry(private_bus())
+        grants = []
+        with Patch(L, setfacl_batch=lambda op, uid, nodes, dl: grants.append(op) or []):
+            reg2.sync(blob)
+        co2 = reg2.coordinators['seat0']
+        check('re-exec: adopted from DEGRADED with fg unreadable → not STABLE, no grants, watchdog armed',
+              not co2.is_stable() and 'grant' not in grants and co2._watchdog is not None,
+              repr((co2.state, grants)))
+        co2._cancel_timers()
+        for o in list(reg2.sessions.values()):
+            o.devices = {}
+            o.shutdown()
+    finally:
+        r.close()
+
+
 TESTS = [
     test_outcomes_report_errno,
     test_fault_file_injects,
@@ -1304,6 +1563,7 @@ TESTS = [
     test_takecontrol_transfer,
     test_takecontrol_transfer_same_uid_no_churn,
     test_captured_vt_cannot_take_the_seat,
+    test_captured_vt_never_owns,
     test_acquire_sweeps_stray_live,
     test_two_uids_no_transfer_zero_active,
     test_unmediated_ordering,
@@ -1314,6 +1574,15 @@ TESTS = [
     test_watchdog_back_to_departing,
     test_watchdog_degraded,
     test_drm_hotplug_mid_transition,
+    test_helper_threads_block_vt_signals,
+    test_signal_during_exec,
+    test_v2_roundtrip_all_sessions,
+    test_legacy_fields_safe,
+    test_target_versions_parse,
+    test_downgrade_refused,
+    test_downgrade_legacy_safe_ok,
+    test_v2_target_execs_with_signals_blocked,
+    test_reexec_deferred_mid_transition,
 ]
 
 

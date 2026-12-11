@@ -1055,6 +1055,11 @@ def session_file_for(sid):
 # preserves every fd we mark inheritable. The device map travels through the
 # environment. Upgrading the bridge = `kill -HUP`, never `restart`.
 HANDOFF_ENV = 'SCHEMA_LOGIND_HANDOFF'
+# The handoff formats this build reads. Kept on one line of its own: the
+# running daemon greps it out of the file it is about to exec, so it can refuse
+# a downgrade that would lose state instead of attempting it. A build with this
+# line also restores the SIGUSR1/SIGUSR2 mask it inherits.
+HANDOFF_VERSIONS = {1, 2}
 TTY_MAJOR = 4
 SCRIPT_PATH = os.path.abspath(__file__)
 
@@ -1543,15 +1548,20 @@ class Login1Session(dbus.service.Object):
         # a bridge older than controller tracking handed this over
         self.controller_unknown = not self.controller
 
+        live = {tuple(k) for k in state.get('live') or ()}
+        self.isolation_failed = {tuple(k) for k in state.get('isolation_failed') or ()}
         for key, fd in (state.get('devices') or {}).items():
             try:
                 major, minor = (int(p) for p in key.split(':'))
             except ValueError:
                 continue
+            if fd is None:
+                self.devices[(major, minor)] = None     # revoked, reopened at acquire
+                continue
             if fd_matches_device(fd, major, minor):
                 os.set_inheritable(fd, False)
                 self.devices[(major, minor)] = fd
-                if self.active:
+                if (major, minor) in live or ('live' not in state and self.active):
                     self.live.add((major, minor))   # still in use across the exec
             else:
                 # Cleared but deliberately NOT closed: we just established that
@@ -1590,61 +1600,6 @@ class Login1Session(dbus.service.Object):
         print(f"login1-stub: adopted handoff — VT {self.vtnr}, "
               f"{len(self.devices)} device(s), mediation "
               f"{'live' if self.vt_fd is not None else 'LOST'}, active={self.active}")
-
-    def reexec(self):
-        """Replace ourselves with a fresh interpreter, keeping fds and pid."""
-        if self.coordinator is not None and not self.coordinator.is_stable():
-            # Master is already dropped and the kernel is blocked waiting for
-            # VT_RELDISP. Exec now and the new process has no pending release to
-            # answer: the switch never completes and the screen stays dark.
-            print("login1-stub: VT release in flight — deferring re-exec")
-            GLib.timeout_add(VT_RELEASE_ACK_MS, self._reexec_retry)
-            return
-
-        state = {
-            'sid': self.sid,
-            'vtnr': self.vtnr,
-            'active': self.active,
-            'locked_hint': self.locked_hint,
-            'idle_hint': self.idle_hint,
-            'idle_since': self.idle_since,
-            'controller': self.controller,
-            'devices': {f"{maj}:{minor}": fd
-                        for (maj, minor), fd in self.devices.items()},
-        }
-        keep = list(self.devices.values())
-        if self.vt_fd is not None:
-            state['vt_fd'] = self.vt_fd
-            keep.append(self.vt_fd)
-        # TakeDevice() opens O_CLOEXEC and Python marks its fds non-inheritable
-        # anyway (PEP 446), so without this every fd we are trying to save is
-        # closed by the exec itself.
-        for fd in keep:
-            os.set_inheritable(fd, True)
-
-        os.environ[HANDOFF_ENV] = json.dumps(state)
-        # PID 1 execs us as bare "python3" with no PATH, so Python cannot
-        # resolve its own binary and sys.executable is ''. /proc/self/exe is
-        # the interpreter regardless of how argv[0] was spelled.
-        interp = sys.executable or os.path.realpath('/proc/self/exe')
-        print(f"login1-stub: re-exec {SCRIPT_PATH} via {interp} — handing off "
-              f"{len(self.devices)} device(s) + VT {self.vtnr}")
-        sys.stdout.flush()
-        sys.stderr.flush()
-        try:
-            os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
-        except Exception as e:
-            # execv only returns on failure, and we are still the intact old
-            # process: undo the inheritable flags and carry on serving.
-            print(f"login1-stub: re-exec FAILED ({e}) — continuing on old code",
-                  file=sys.stderr)
-            os.environ.pop(HANDOFF_ENV, None)
-            for fd in keep:
-                os.set_inheritable(fd, False)
-
-    def _reexec_retry(self):
-        self.reexec()
-        return False
 
     # -- session-device handoff ---------------------------------------------
 
@@ -2350,8 +2305,11 @@ class SessionRegistry:
         for sid, rec in records.items():
             obj = self.sessions.get(sid)
             if obj is None:
-                adopt = handoff if (handoff or {}).get(
-                    'sid', LEGACY_SESSION_ID) == sid else None
+                if (handoff or {}).get('v') == 2:
+                    adopt = next((e for e in handoff['sessions'] if e['sid'] == sid), None)
+                else:
+                    adopt = handoff if (handoff or {}).get(
+                        'sid', LEGACY_SESSION_ID) == sid else None
                 obj = Login1Session(self.bus, rec, adopt, reexec=handoff is not None,
                                     coordinator=getattr(self, 'coordinators', {}).get(rec.seat))
                 added = True
@@ -2373,6 +2331,8 @@ class SessionRegistry:
                          if k in changed}, [])
 
         self._sync_users()
+        if (handoff or {}).get('v') == 2:
+            self._adopt_coordinators(handoff)
         # A new session on the front VT is the seat's at once: the autologin
         # script asks GetSession once and then reads the seat, with no wait.
         if added:
@@ -2463,6 +2423,24 @@ class SessionRegistry:
             if display != '/':
                 body.append('DISPLAY=%s' % display)
             self._write_if_changed(USERS_DIR + '/%d' % uid, '\n'.join(body) + '\n')
+
+    def _adopt_coordinators(self, handoff):
+        for seat_id, c in (handoff.get('coordinators') or {}).items():
+            co = self.coordinators.get(seat_id)
+            if co is None:
+                continue
+            co.vt_owner = {int(vt): sid for vt, sid in (c.get('vt_owner') or {}).items()}
+            co.gen = int(c.get('gen', 0))
+            co.active = self.sessions.get(c.get('active') or '')
+            co.state = 'DEGRADED' if c.get('state') == 'DEGRADED' else 'STABLE'
+            co.auth.obligations = Obligations.from_json(c.get('obligations'))
+            if not co.is_stable():
+                # it can't wait on a recovery that might never come: start
+                # from the kernel's state, retried on the watchdog's backoff
+                co.on_fg_changed(co.read_fg())
+                if not co.is_stable():
+                    co._arm_watchdog()
+        self.schedule_recovery()
 
     # -- recovery: obligations and pending work ------------------------------
 
@@ -2571,6 +2549,13 @@ def _session_vt(o):
     return o.vtnr or o.record.vtnr or None
 
 
+# The VT a session may OWN: what the login path wrote (root-written state
+# file), or for the legacy synthesised record the VT it was given. A VT
+# captured at TakeControl is the caller's claim and opens mediation only.
+def _owned_vt(o):
+    return o.record.vtnr or (o.vtnr if o.record.synthesised else None)
+
+
 def _drm_first(keys):
     return sorted(keys, key=lambda k: (k[0] != DRM_MAJOR, k))
 
@@ -2676,15 +2661,10 @@ class VTTransitionCoordinator:
             return None
         sessions = self.registry.sessions
         sid = self.vt_owner.get(vt)
-        if sid in sessions and _session_vt(sessions[sid]) == vt:
+        if sid in sessions and _owned_vt(sessions[sid]) == vt:
             return sessions[sid]
         cands = [o for o in sessions.values()
-                 if o.record.seat == self.seat_id and _session_vt(o) == vt]
-        # a VT the login path wrote outranks one captured at TakeControl,
-        # which is only the caller's claim
-        placed = [o for o in cands if o.record.vtnr == vt]
-        if placed:
-            cands = placed
+                 if o.record.seat == self.seat_id and _owned_vt(o) == vt]
         if len({o.record.uid for o in cands}) != 1:
             # none, or two users on one VT with no recorded transfer: nobody,
             # never "newest wins"
@@ -2697,8 +2677,9 @@ class VTTransitionCoordinator:
     # background session take someone else's seat.
     def on_take_control(self, session):
         fg = self.read_fg()
-        if fg and session.record.vtnr == fg:
-            self.vt_owner[fg] = session.sid
+        if not fg or _owned_vt(session) != fg:
+            return
+        self.vt_owner[fg] = session.sid
         if self.state == 'STABLE':
             self.on_fg_changed(fg)
 
@@ -4876,26 +4857,175 @@ class VarlinkServer:
 
 # Event fds are not closed first: CLOEXEC drops them on success, and a failed
 # exec has to return to a daemon whose watches still work.
-def _exec_self():
+VT_SIGNALS = {signal.SIGUSR1, signal.SIGUSR2}
+_HANDOFF_RE = re.compile(r'^HANDOFF_VERSIONS = \{([0-9, ]+)\}$', re.M)
+
+
+def target_handoff_versions(path):
+    try:
+        with open(path) as f:
+            m = _HANDOFF_RE.search(f.read())
+    except OSError:
+        return None
+    return {int(x) for x in m.group(1).split(',') if x.strip()} if m else None
+
+
+def vt_signal_unblocked_threads():
+    """tids of this process's threads that would take SIGUSR1/SIGUSR2."""
+    bits = (1 << (signal.SIGUSR1 - 1)) | (1 << (signal.SIGUSR2 - 1))
+    out = []
+    for tid in sorted(os.listdir('/proc/self/task'), key=int):
+        try:
+            with open('/proc/self/task/%s/status' % tid) as f:
+                blk = next(ln for ln in f if ln.startswith('SigBlk:'))
+        except (OSError, StopIteration):
+            continue
+        if int(blk.split()[1], 16) & bits != bits:
+            out.append(int(tid))
+    return out
+
+
+def _session_state(o):
+    return {
+        'sid': o.sid, 'vtnr': o.vtnr, 'active': o.active,
+        'locked_hint': o.locked_hint, 'idle_hint': o.idle_hint,
+        'idle_since': o.idle_since, 'controller': o.controller,
+        'devices': {f"{maj}:{mn}": fd for (maj, mn), fd in o.devices.items()},
+        'live': [list(k) for k in sorted(o.live)],
+        'isolation_failed': [list(k) for k in sorted(o.isolation_failed)],
+        'vt_fd': o.vt_fd,
+    }
+
+
+def handoff_blob(registry):
+    """v2: every session, the coordinators and their obligations. The legacy
+    top-level fields describe only the mediating session and only devices
+    with real fds: an older build's parser fstat()s every value."""
+    blob = {
+        'v': 2,
+        'sessions': [_session_state(o) for o in registry.sessions.values()],
+        'coordinators': {k: {'vt_owner': {str(vt): sid for vt, sid in c.vt_owner.items()},
+                             'active': c.active.sid if c.active else None,
+                             'gen': c.gen, 'state': c.state,
+                             'obligations': c.obligations.to_json()}
+                         for k, c in registry.coordinators.items()},
+    }
+    holder = next((o for o in registry.sessions.values() if o.vt_fd is not None), None) \
+        or registry.primary()
+    if holder is not None:
+        legacy = _session_state(holder)
+        legacy['devices'] = {k: fd for k, fd in legacy['devices'].items() if fd is not None}
+        for k in ('live', 'isolation_failed'):
+            legacy.pop(k)
+        if legacy['vt_fd'] is None:
+            legacy.pop('vt_fd')
+        blob.update(legacy)
+    return blob
+
+
+def legacy_safe(registry):
+    holders = [o for o in registry.sessions.values()
+               if o.vt_fd is not None or o.controller or o.devices]
+    if len(holders) > 1:
+        return False, '%d sessions hold devices or control' % len(holders)
+    if any(fd is None for o in holders for fd in o.devices.values()):
+        return False, 'a revoked device placeholder'
+    if any(o.isolation_failed for o in registry.sessions.values()):
+        return False, 'an unrevoked input device'
+    for c in registry.coordinators.values():
+        if not c.obligations.empty():
+            return False, 'unresolved security obligations'
+        if c.obligations.work():
+            return False, 'pending device work'
+        if c.state != 'STABLE':
+            return False, 'a VT transition (%s)' % c.state
+    return True, ''
+
+
+def _handoff_fds(registry):
+    fds = []
+    for o in registry.sessions.values():
+        fds += [fd for fd in o.devices.values() if fd is not None]
+        if o.vt_fd is not None:
+            fds.append(o.vt_fd)
+    for c in registry.coordinators.values():
+        fds += [d['fd'] for d in c.obligations.security()
+                if d['kind'] == 'evdev_revoke' and d['fd'] is not None]
+    return fds
+
+
+_reexec_pending = []
+
+
+def _reexec_later(registry):
+    _reexec_pending.clear()
+    reexec_registry(registry)
+    return False
+
+
+# Replace ourselves with a fresh interpreter, keeping the pid, every session's
+# fds and the coordinators' state. VT signals are blocked across the exec: the
+# mask survives it and a pending signal stays queued, so a switch that lands
+# mid-exec is handled by the new process instead of killing it at SIG_DFL.
+def reexec_registry(registry):
+    unstable = [c for c in registry.coordinators.values() if c.state in ('RELEASING', 'SWITCH_PENDING')]
+    if unstable:
+        # the kernel may be waiting on a VT_RELDISP only we can send; the
+        # watchdog bounds how long this lasts
+        print("login1-stub: VT transition in flight — deferring re-exec")
+        if not _reexec_pending:
+            _reexec_pending.append(GLib.timeout_add(VT_RELEASE_ACK_MS,
+                                                    lambda: _reexec_later(registry)))
+        return
+    versions = target_handoff_versions(SCRIPT_PATH)
+    legacy = versions is None or 2 not in versions
+    if legacy:
+        ok, why = legacy_safe(registry)
+        if not ok:
+            print(f"login1-stub: re-exec REFUSED — {SCRIPT_PATH} is an older build that "
+                  f"cannot take this state ({why}); still running the current code, "
+                  f"a reboot rolls back", file=sys.stderr)
+            return
+    keep = _handoff_fds(registry)
+    for fd in keep:
+        os.set_inheritable(fd, True)
+    os.environ[HANDOFF_ENV] = json.dumps(handoff_blob(registry))
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS)
+    stray = [t for t in vt_signal_unblocked_threads() if t != threading.get_native_id()]
+    if stray:
+        print(f"login1-stub: threads {stray} do not block SIGUSR1/SIGUSR2 — a VT "
+              f"signal during exec could land there", file=sys.stderr)
+    if legacy:
+        # an older build never unblocks them, and a blocked SIGUSR1 leaves the
+        # kernel waiting forever on our VT_RELDISP
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
     interp = sys.executable or os.path.realpath('/proc/self/exe')
+    n = sum(len(o.devices) for o in registry.sessions.values())
+    print(f"login1-stub: re-exec {SCRIPT_PATH} via {interp} — handing off "
+          f"{len(registry.sessions)} session(s), {n} device(s)"
+          + (" (legacy handoff)" if legacy else ""))
+    sys.stdout.flush()
+    sys.stderr.flush()
     try:
         os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
-    except OSError as e:
+    except Exception as e:
+        # execv only returns on failure, and we are still the intact old
+        # process: undo everything and carry on serving
         print(f"login1-stub: re-exec FAILED ({e}) — continuing on old code",
               file=sys.stderr)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        os.environ.pop(HANDOFF_ENV, None)
+        for fd in keep:
+            os.set_inheritable(fd, False)
 
 
 # Always True: a callback that raises or returns False loses the SIGHUP source,
 # and the next HUP would then kill logind instead of re-exec'ing it.
 def _reexec_via(registry):
-    holder = next((o for o in registry.sessions.values()
-                   if o.vt_fd is not None), None) or registry.primary()
-    if holder is None:
-        print("login1-stub: no session to re-exec through — exec'ing bare",
-              file=sys.stderr)
-        _exec_self()
-        return True
-    holder.reexec()
+    try:
+        reexec_registry(registry)
+    except Exception as e:
+        print(f"login1-stub: re-exec failed: {e!r}", file=sys.stderr)
     return True
 
 
@@ -4906,6 +5036,11 @@ def main():
     sys.stderr.reconfigure(line_buffering=True)
     # Popped first thing so it cannot leak into the subprocesses we spawn.
     handoff = load_handoff()
+    # VT signals stay blocked until the coordinator's sources exist and have
+    # reconciled against the kernel: a switch that lands meanwhile (or during
+    # the exec that started us) waits, queued, instead of hitting SIG_DFL.
+    # Every helper thread started from here inherits the block for good.
+    signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS)
     DBusGMainLoop(set_as_default=True)
 
     os.makedirs(_RUN_SYSTEMD + '/system', exist_ok=True)
@@ -4945,6 +5080,8 @@ def main():
     supervisors = UserSupervisors()
     supervisors.adopt()
     registry.supervisors = supervisors
+    for co in registry.coordinators.values():
+        co.arm_signals()
     registry.sync(handoff)
     registry.manager = manager
 
@@ -5004,6 +5141,13 @@ def main():
 
     unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, hup_handler)
 
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
+    if os.environ.get('SCHEMA_LOGIND_TEST_STOP_BEFORE_LOOP'):
+        print('VT_SIGNAL_THREADS ' + json.dumps({
+            'main': threading.get_native_id(),
+            'threads': len(os.listdir('/proc/self/task')),
+            'unblocked': vt_signal_unblocked_threads()}))
+        return
     loop.run()
 
 if __name__ == '__main__':
