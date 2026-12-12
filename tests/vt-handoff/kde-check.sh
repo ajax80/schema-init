@@ -1,7 +1,7 @@
 #!/bin/bash
 # Real-KDE half of the VT coordinator check (spec: two real users in Plasma
 # on two VTs). Host side:
-#   SUDO_PASS=… tests/vt-handoff/kde-check.sh
+#   SUDO_PASS=… tests/vt-handoff/kde-check.sh   (never in an argv: see host-sudo.sh)
 # Boots a fresh overlay of the installed disk (its autologin user's Plasma on
 # VT1), HUP-upgrades the live logind to this tree's build, logs bob into Plasma
 # on VT2 in the foreground, opens a labelled Konsole in each desktop that
@@ -12,10 +12,11 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 DISK=${DISK:-$HOME/Ocean/vm/isotest/isotest.qcow2}
 RUN=${RUN:-$(dirname "$DISK")/vtc}; PORT=${PORT:-2224}; GUSER=${GUSER:-ajax80}
-PASS=${SUDO_PASS:?SUDO_PASS = the guest user\'s sudo password}
+PASS=${SUDO_PASS:?SUDO_PASS = the guest user\'s sudo password}; unset SUDO_PASS; export -n PASS
 SSHO=(-o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "$PORT")
 g() { ssh -o BatchMode=yes "${SSHO[@]}" "$GUSER@127.0.0.1" "$@"; }
-root() { g "echo '$PASS' | sudo -S -p '' $*"; }
+. "$HERE/host-sudo.sh"
+root() { sg "$@"; }
 mon() { printf '%s\n' "$1" | socat - "UNIX-CONNECT:$RUN/mon.sock" >/dev/null; }
 shot() { rm -f "$OUT/$1.ppm"; mon "screendump $OUT/$1.ppm"; for _ in $(seq 25); do [ -s "$OUT/$1.ppm" ] && break; sleep 0.2; done; sleep 0.3; }
 # share of pixels brighter than near-black: a desktop (wallpaper, or a
@@ -36,7 +37,7 @@ qemu-system-x86_64 -name vtc -enable-kvm -machine q35 -cpu host -smp 4 -m 6144 \
     -monitor unix:"$RUN/mon.sock",server,nowait -serial file:"$RUN/serial.log" \
     -pidfile "$RUN/qemu.pid" -daemonize || exit 1
 for _ in $(seq 1 60); do
-    sshpass -p "$PASS" ssh-copy-id "${SSHO[@]}" "$GUSER@127.0.0.1" >/dev/null 2>&1 && break; sleep 4
+    copy_id "${SSHO[@]}" "$GUSER@127.0.0.1" >/dev/null 2>&1 && break; sleep 4
 done
 sleep 40
 # LOGIND_REV=<rev> runs the same check against another build (a baseline)
