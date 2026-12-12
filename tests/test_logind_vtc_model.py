@@ -118,8 +118,11 @@ class Kernel:
     def fault(self, name):
         return self.faults.get(name, 0)
 
+    def of(self, fd):
+        return self.ofd.get(fd)
+
     def ioctl(self, fd, req, arg=0):
-        o = self.ofd.get(fd)
+        o = self.of(fd)
         if req == L.VT_GETSTATE:
             raise OSError(errno.ENOTTY, 'fake')
         if req == L.VT_RELDISP:
@@ -128,6 +131,10 @@ class Kernel:
                     raise OSError(errno.EINVAL, 'no release pending')
                 self.switch(self.pending)
             return 0
+        if req == L.VT_GETMODE:
+            vt = self.vt_of_fd.get(fd)
+            mode = L.VT_PROCESS if vt in self.mediated else L.VT_AUTO
+            return struct.pack('bbhhh', mode, 0, 10, 12, 0)
         if req == L.VT_SETMODE:
             mode = struct.unpack('bbhhh', arg)[0]
             vt = self.vt_of_fd.get(fd)
@@ -203,14 +210,26 @@ class World:
             fault=lambda name: k.faults.get(name, 0),
             setfacl_batch=k.setfacl, read_active_vt=lambda: k.fg,
             fd_matches_device=self.fd_matches,
+            drm_file_held_elsewhere=self.held_elsewhere,
             open_device=self.open_device,
             time=types.SimpleNamespace(monotonic=lambda: self.t.now, time=lambda: self.t.now,
                                        sleep=lambda s: None))
         self.saved = {n: getattr(L, n) for n in self.patches}
         self.saved_ioctl = L.fcntl.ioctl
+        self.saved_dup = os.dup
         for n, v in self.patches.items():
             setattr(L, n, v)
         L.fcntl.ioctl = k.ioctl
+
+        # a dup is the same open file description: the obligation keeps its own
+        # dup of a drm file, and a reused fd number must not keep a stale one
+        def dup(fd, real=self.saved_dup):
+            new = real(fd)
+            k.ofd[new] = k.ofd.get(fd)
+            if fd in k.vt_of_fd:
+                k.vt_of_fd[new] = k.vt_of_fd[fd]
+            return new
+        os.dup = dup
         for f in os.listdir(os.path.join(RUNDIR, 'sessions')):
             os.unlink(os.path.join(RUNDIR, 'sessions', f))
         for sid, uid, vt in sessions:
@@ -245,6 +264,7 @@ class World:
         for n, v in self.saved.items():
             setattr(L, n, v)
         L.fcntl.ioctl = self.saved_ioctl
+        os.dup = self.saved_dup
 
     def write(self, sid, uid, vt):
         body = {'UID': uid, 'USER': ME, 'SEAT': 'seat0', 'VTNR': vt, 'TYPE': 'wayland',
@@ -260,7 +280,15 @@ class World:
     def fd_matches(self, fd, major, minor):
         if major == L.TTY_MAJOR:
             return self.k.vt_of_fd.get(fd) == minor
-        return self.k.dev_of.get(self.k.ofd.get(fd)) == (major, minor)
+        return self.k.dev_of.get(self.k.of(fd)) == (major, minor)
+
+    # the compositors' dups are model state, not real fds a /proc scan sees
+    def held_elsewhere(self, fd):
+        o = self.k.of(fd)
+        if any(o in held.values() for held in self.comp.values()):
+            return True
+        return any(f is not None and f != fd and self.k.of(f) == o
+                   for s in self.reg.sessions.values() for f in s.devices.values())
 
     def open_device(self, major, minor):
         if major == 13 and self.k.faults.get('REOPEN'):

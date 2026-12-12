@@ -502,18 +502,23 @@ def test_evdev_obligation_owns_and_closes_fd():
 
 
 def test_drop_master_obligation_resolves_when_session_gone():
+    # VTC-671-02: the session ending proves nothing while another process
+    # still holds the drm file that DROP_MASTER failed on
     ob = L.Obligations()
-    ob.add_drop_master('41', (226, 0))
-    sess = type('S', (), {})()
-    sess.devices = {(226, 0): 99999}
+    src = os.open('/dev/null', os.O_RDWR)
+    ob.add_drop_master('41', (226, 0), src)
+    os.close(src)                                  # the session's own copy is gone
     faults({'DROP_MASTER': 'EIO'})
     try:
-        ob.retry(lambda sid: sess, None)
-        kept = not ob.empty()
-        ob.retry(lambda sid: None, None)
-        check('drop_master obligation: kept while the session holds the fd and the ioctl fails',
+        with Patch(L, drm_is_master=lambda fd: True, drm_file_held_elsewhere=lambda fd: True):
+            ob.retry(lambda sid: None, None)
+            kept = not ob.empty()
+        with Patch(L, drm_is_master=lambda fd: True, drm_file_held_elsewhere=lambda fd: False):
+            ob.retry(lambda sid: None, None)
+        check('drop_master obligation: kept after the session is gone while its drm file is held elsewhere (VTC-671-02)',
               kept)
-        check('drop_master obligation: resolved once the session (and its fd) is gone', ob.empty())
+        check('drop_master obligation: resolved once ours is the last reference (closing it ends the file)',
+              ob.empty())
     finally:
         faults(None)
 
@@ -684,6 +689,8 @@ class Rig:
                  L.EVIOCREVOKE: 'EVIOCREVOKE', L.VT_SETMODE: 'SETMODE'}
         if req == L.VT_GETSTATE:
             raise OSError(errno.ENOTTY, 'not a tty')
+        if req == L.VT_GETMODE:     # still ours: a re-exec keeps the pid
+            return struct.pack('bbhhh', L.VT_PROCESS, 0, _signal.SIGUSR1, _signal.SIGUSR2, 0)
         if req == L.VT_RELDISP:
             self.log.append((self.fdsid.get(fd, '?'), 'RELDISP(%d)' % arg))
             return 0
@@ -1624,7 +1631,7 @@ def test_master_obligation_resolves_when_not_master():
     r = Rig([('125', 1001, 2)], fg=2)
     try:
         o = r.reg.sessions['125']
-        r.co.obligations.add_drop_master('125', DRM)
+        r.co.obligations.add_drop_master('125', DRM, o.devices[DRM])
 
         def ioctl(fd, req, arg=0):
             if req == L.DRM_IOCTL_DROP_MASTER:
@@ -1659,7 +1666,7 @@ def test_unadopted_vt_fd_keeps_shared_vt_mediated():
             reg2.sync(blob)
         modes = [e for e in r.log if e[1] == 'SETMODE']
         check('handoff: an unadopted vt fd never resets a VT an adopted session mediates',
-              len(modes) == 1, repr(r.log))
+              not modes, repr(r.log))
         for o in list(reg2.sessions.values()):
             o.devices = {}
             o.shutdown()
@@ -1781,8 +1788,7 @@ def test_unplugged_device_obligations_resolve():
         ob = r.co.obligations
         efd = r._fd('140-ev')
         ob.add_evdev_revoke('140', EVDEV, efd, 1001)
-        ob.add_drop_master('140', DRM)
-        r.reg.sessions['140'].devices[DRM] = r._fd('140-drm')
+        ob.add_drop_master('140', DRM, r._fd('140-drm'))
 
         def ioctl(fd, req, arg=0):
             # an unplugged device, or an evdev fd already revoked, is ENODEV
@@ -1832,9 +1838,12 @@ def test_released_drm_never_resumed():
         r.start('142')
         o = r.reg.sessions['142']
         real = r._ioctl
+        card = o.devices[DRM]
+        me = os.getpid()
 
         def ioctl(fd, req, arg=0):
-            if req == L.DRM_IOCTL_DROP_MASTER and r.fdsid.get(fd) == '142':
+            # the obligation's own dup is the same drm file: it fails the same way
+            if req == L.DRM_IOCTL_DROP_MASTER and (fd == card or L._kcmp_file(me, fd, me, card)):
                 raise OSError(errno.EIO, 'test')
             if req == L.DRM_IOCTL_MODE_ATOMIC:
                 return 0                                  # still master
@@ -1902,6 +1911,109 @@ def test_trace_names_every_device_step():
         check('trace: one boottime-stamped line per device step, with the generation (Troy/Claire plan)',
               all(any(w in l for l in lines) for w in want)
               and all(' t=' in l and ' gen=' in l for l in lines), '\n'.join(lines))
+    finally:
+        r.close()
+
+
+def test_active_take_device_withheld_on_conflict():
+    # VTC-671-01: the foreground session's TakeDevice goes through the same gate
+    r = Rig([('160', 1001, 2), ('161', 1002, 3)], fg=3)
+    try:
+        r.start('161')
+        o = r.reg.sessions['161']
+        r.co.obligations.add_acl_revoke(1001, r.card)       # alice's revoke still owed
+        r.co.auth.node_for = lambda key: r.card if key == DRM else None
+        del r.log[:]
+        fd, inactive = _within(_as_controller(o), lambda: o.TakeDevice(*DRM, sender=':1.1'))
+        os.close(fd.take())
+        check('TakeDevice: the active session gets a withheld device inactive, made inert, never live (VTC-671-01)',
+              bool(inactive) and DRM not in o.live and ('?', 'DROP_MASTER') in
+              [(('?' if e[0] not in ('160', '161') else e[0]), e[1]) for e in r.log], repr(r.log))
+        r.co.obligations.resolve_acl_revoke(1001, r.card)    # alice's revoke lands
+        r.co.auth.granted.setdefault(1002, set()).add(r.card)
+        r.co.retry_work()
+        check('TakeDevice: the withheld device is resumed once the gate clears',
+              DRM in o.live, repr((o.live, r.log)))
+    finally:
+        r.close()
+
+
+def test_repeated_evdev_failures_keep_every_fd():
+    # VTC-671-03
+    ob = L.Obligations()
+    a, b = os.open('/dev/null', os.O_RDWR), os.open('/dev/null', os.O_RDWR)
+    ob.add_evdev_revoke('170', EVDEV, a, 1001)
+    ob.add_evdev_revoke('170', EVDEV, b, 1001)
+    fds = sorted(d['fd'] for d in ob.security() if d['kind'] == 'evdev_revoke')
+    ok = True
+    for f in (a, b):
+        try:
+            os.fstat(f)
+        except OSError:
+            ok = False
+    check('obligation: a second failed revoke of the same session device keeps the first fd too (VTC-671-03)',
+          fds == sorted([a, b]) and ok, repr(fds))
+    for f in (a, b):
+        try:
+            os.close(f)
+        except OSError:
+            pass
+
+
+def test_unadopted_failed_revoke_becomes_obligation():
+    r = Rig([('180', 1001, 2)], fg=2)
+    try:
+        r.start('180')
+        ev = os.open('/dev/null', os.O_RDWR)
+        blob = json.loads(json.dumps(L.handoff_blob(r.reg)))
+        blob['sessions'].append({'sid': '181', 'vtnr': 3, 'active': False, 'controller': None,
+                                 'devices': {'13:64': ev}, 'live': [], 'isolation_failed': [],
+                                 'vt_fd': None})
+
+        def ioctl(fd, req, arg=0):
+            if req == L.EVIOCREVOKE and fd == ev:
+                raise OSError(errno.EIO, 'test')
+            return r._ioctl(fd, req, arg)
+        with Patch(L, fd_matches_device=lambda fd, M, m: True), Patch(L.fcntl, ioctl=ioctl):
+            L.release_unadopted(r.reg, blob)
+        owed = [d for d in r.co.obligations.security() if d['kind'] == 'evdev_revoke']
+        alive = True
+        try:
+            os.fstat(ev)
+        except OSError:
+            alive = False
+        check('handoff: an unadopted fd whose revoke fails is kept as an obligation, not closed',
+              alive and any(d['fd'] == ev and d['sid'] == '181' for d in owed), repr(owed))
+    finally:
+        r.close()
+
+
+def test_adopted_vt_keeps_pending_switch():
+    r = Rig([('190', 1001, 2)], fg=2)
+    try:
+        r.start('190')
+        dup = os.dup(r.reg.sessions['190'].vt_fd)
+        blob = json.loads(json.dumps(L.handoff_blob(r.reg)))
+        for e in blob['sessions']:
+            e['vt_fd'] = dup
+        for o in list(r.reg.sessions.values()):
+            o.devices, o.vt_fd = {}, None
+            o.shutdown()
+        r.reg.sessions.clear()
+        del r.log[:]
+
+        def ioctl(fd, req, arg=0):
+            if req == L.VT_GETMODE:
+                return struct.pack('bbhhh', L.VT_PROCESS, 0, signal.SIGUSR1, signal.SIGUSR2, 0)
+            return r._ioctl(fd, req, arg)
+        reg2 = L.SessionRegistry(private_bus())
+        with Patch(L, fd_matches_device=lambda fd, M, m: True), Patch(L.fcntl, ioctl=ioctl):
+            reg2.sync(blob)
+        check('handoff: adoption leaves a VT still in our VT_PROCESS alone (a switch begun during exec stays pending)',
+              not [e for e in r.log if e[1] == 'SETMODE'], repr(r.log))
+        for o in list(reg2.sessions.values()):
+            o.devices = {}
+            o.shutdown()
     finally:
         r.close()
 
@@ -2067,6 +2179,10 @@ TESTS = [
     test_registered_active_flag_settled_by_coordinator,
     test_teardown_keeps_shared_vt_mediated,
     test_trace_names_every_device_step,
+    test_active_take_device_withheld_on_conflict,
+    test_repeated_evdev_failures_keep_every_fd,
+    test_unadopted_failed_revoke_becomes_obligation,
+    test_adopted_vt_keeps_pending_switch,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,

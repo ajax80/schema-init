@@ -739,6 +739,50 @@ FAST_RETRY_WINDOW_S = 5.0
 # Does any process of `uid` (None: of anyone) hold an open fd on char device `key`? Only asked
 # for an evdev obligation that lost its fd across a re-exec, which should not
 # happen at all, so the /proc walk never runs on a healthy box.
+_KCMP_NR = {'x86_64': 312, 'aarch64': 272, 'armv7l': 378, 'armv6l': 378}.get(os.uname().machine)
+_KCMP_FILE = 0
+
+
+def _kcmp_file(pid1, fd1, pid2, fd2):
+    """True/False: same open file description; None: can't tell."""
+    if _KCMP_NR is None:
+        return None
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    r = libc.syscall(_KCMP_NR, pid1, pid2, _KCMP_FILE, fd1, fd2)
+    return None if r < 0 else r == 0
+
+
+# Does any fd but `fd` itself refer to the same drm open file? kcmp() answers
+# for every driver (virtio-gpu has no drm-client-id in fdinfo). Unknown counts
+# as held: fail closed.
+def drm_file_held_elsewhere(fd):
+    try:
+        want = os.fstat(fd).st_rdev
+    except OSError:
+        return True
+    me = os.getpid()
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            fds = os.listdir(f'/proc/{pid}/fd')
+        except OSError:
+            continue
+        for f in fds:
+            if int(pid) == me and int(f) == fd:
+                continue
+            try:
+                if os.stat(f'/proc/{pid}/fd/{f}').st_rdev != want:
+                    continue
+            except OSError:
+                continue
+            same = _kcmp_file(me, fd, int(pid), int(f))
+            if same is None or same:
+                return True
+    return False
+
+
 def rdev_held_by_uid(uid, key):
     want = os.makedev(*key)
     for pid in os.listdir('/proc'):
@@ -771,9 +815,13 @@ class Obligations:
 
     def __init__(self):
         self._acl = set()       # (uid, node)
-        self._evdev = {}        # (sid, key) -> fd we own and must revoke, or None (lost)
+        self._evdev = {}        # (sid, key) -> [fd we own and must revoke, or None (lost)]
         self._evdev_uid = {}    # (sid, key) -> uid of the session whose client held it
-        self._master = set()    # (sid, key): DROP_MASTER failed on the session's held fd
+        # (sid, key) -> our own dup of the drm file DROP_MASTER failed on (None:
+        # lost across a re-exec). Owned, so the session ending or closing its
+        # copy can't discard the evidence the obligation needs.
+        self._master = {}
+        self._master_uid = {}
         self._work = []         # {'gen', 'kind', 'sid', 'target'}
 
     def add_acl_revoke(self, uid, node):
@@ -788,21 +836,41 @@ class Obligations:
     # The obligation takes ownership of the fd: the session forgets it (its
     # device becomes None) so a retake or session end can't close it before
     # the revoke lands.
+    # One entry per client: closing an earlier unrevoked fd is not a revoke
+    # while the compositor still holds its dup.
     def add_evdev_revoke(self, sid, key, fd, uid=None):
-        self._evdev_uid[(sid, tuple(key))] = uid
-        old = self._evdev.get((sid, tuple(key)))
-        if old is not None and old != fd:
+        k = (sid, tuple(key))
+        self._evdev_uid[k] = uid
+        fds = self._evdev.setdefault(k, [])
+        if fd is None or fd not in fds:
+            fds.append(fd)
+
+    def add_drop_master(self, sid, key, fd=None, uid=None):
+        k = (sid, tuple(key))
+        if k in self._master and self._master[k] is not None:
+            return
+        own = None
+        if fd is not None:
             try:
-                os.close(old)
+                own = os.dup(fd)
+                os.set_inheritable(own, False)
+            except OSError:
+                own = None
+        self._master[k] = own
+        self._master_uid[k] = uid
+
+    def _drop_master_entry(self, k):
+        own = self._master.pop(k, None)
+        self._master_uid.pop(k, None)
+        if own is not None:
+            try:
+                os.close(own)
             except OSError:
                 pass
-        self._evdev[(sid, tuple(key))] = fd
-
-    def add_drop_master(self, sid, key):
-        self._master.add((sid, tuple(key)))
 
     def resolve_master_for(self, sid, keep=()):
-        self._master = {m for m in self._master if m[0] != sid or m[1] in keep}
+        for k in [k for k in self._master if k[0] == sid and k[1] not in keep]:
+            self._drop_master_entry(k)
 
     def add_work(self, gen, kind, sid, target):
         self._work.append({'gen': gen, 'kind': kind, 'sid': sid, 'target': target})
@@ -820,9 +888,10 @@ class Obligations:
         out = [{'kind': 'acl_revoke', 'uid': u, 'node': n} for u, n in sorted(self._acl)]
         out += [{'kind': 'evdev_revoke', 'sid': sid, 'key': list(k), 'fd': fd,
                  'uid': self._evdev_uid.get((sid, k))}
-                for (sid, k), fd in sorted(self._evdev.items())]
-        out += [{'kind': 'drop_master', 'sid': sid, 'key': list(k)}
-                for sid, k in sorted(self._master)]
+                for (sid, k), fds in sorted(self._evdev.items()) for fd in fds]
+        out += [{'kind': 'drop_master', 'sid': sid, 'key': list(k), 'fd': fd,
+                 'uid': self._master_uid.get((sid, k))}
+                for (sid, k), fd in sorted(self._master.items())]
         return out
 
     def conflicts_device(self, sid, uid, key, node):
@@ -854,28 +923,42 @@ class Obligations:
                         self._acl.discard((u, n))
                         if auth is not None:
                             auth.granted.get(u, set()).discard(n)
-        for (sid, key), fd in list(self._evdev.items()):
-            if fd is None:
-                # Lost across a re-exec: nothing left to revoke with. Fail
-                # closed: it stands while any process of that uid (or, uid
-                # unknown, anyone) still has the device open.
-                uid = self._evdev_uid.get((sid, key))
-                if lookup(sid) is None and not rdev_held_by_uid(uid, key):
-                    del self._evdev[(sid, key)]
-                    self._evdev_uid.pop((sid, key), None)
-                continue
-            if evdev_revoke(fd).ok:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+        for (sid, key), fds in list(self._evdev.items()):
+            uid = self._evdev_uid.get((sid, key))
+            left = []
+            for fd in fds:
+                if fd is None:
+                    # Lost across a re-exec: nothing left to revoke with. Fail
+                    # closed: it stands while any process of that uid (or, uid
+                    # unknown, anyone) still has the device open.
+                    if lookup(sid) is not None or rdev_held_by_uid(uid, key):
+                        left.append(fd)
+                elif evdev_revoke(fd).ok:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                else:
+                    left.append(fd)
+            if left:
+                self._evdev[(sid, key)] = left
+            else:
                 del self._evdev[(sid, key)]
                 self._evdev_uid.pop((sid, key), None)
-        for sid, key in list(self._master):
+        for (sid, key), own in list(self._master.items()):
             sess = lookup(sid)
-            fd = sess.devices.get(key) if sess is not None else None
-            if fd is None or drm_drop_master(fd).ok or drm_is_master(fd) is False:
-                self._master.discard((sid, key))
+            if own is None:
+                # lost across a re-exec: same fail-closed rule as a lost evdev fd
+                done = sess is None and not rdev_held_by_uid(self._master_uid.get((sid, key)), key)
+            else:
+                # a session gone proves nothing while its drm file lives on in
+                # another process; ours the last reference, closing it ends the
+                # file and its master with it
+                done = drm_drop_master(own).ok or drm_is_master(own) is False \
+                    or (sess is None and not drm_file_held_elsewhere(own))
+            if done:
+                self._drop_master_entry((sid, key))
+                fd = sess.devices.get(key) if sess is not None else None
                 if sess is not None and key in sess.released:
                     sess.released.discard(key)
                     sess.devices.pop(key, None)
@@ -896,18 +979,21 @@ class Obligations:
             kind = d.get('kind')
             if kind == 'acl_revoke':
                 ob._acl.add((int(d['uid']), d['node']))
-            elif kind == 'evdev_revoke':
+            elif kind in ('evdev_revoke', 'drop_master'):
                 key = tuple(int(x) for x in d['key'])
                 fd = d.get('fd')
                 if fd is not None and fd_check(fd, *key):
                     os.set_inheritable(fd, False)
                 else:
                     fd = None
-                ob._evdev[(str(d['sid']), key)] = fd
-                ob._evdev_uid[(str(d['sid']), key)] = \
-                    int(d['uid']) if d.get('uid') is not None else None
-            elif kind == 'drop_master':
-                ob._master.add((str(d['sid']), tuple(int(x) for x in d['key'])))
+                k = (str(d['sid']), key)
+                uid = int(d['uid']) if d.get('uid') is not None else None
+                if kind == 'evdev_revoke':
+                    ob._evdev.setdefault(k, []).append(fd)
+                    ob._evdev_uid[k] = uid
+                else:
+                    ob._master[k] = fd
+                    ob._master_uid[k] = uid
         return ob
 
 
@@ -1646,10 +1732,14 @@ class Login1Session(dbus.service.Object):
             # would leave the kernel waiting for a VT_RELDISP nobody sends.
             if self.coordinator is not None:
                 self.coordinator.arm_signals()
+            # Only if the mode was lost: VT_SETMODE resets the kernel's pending
+            # switch (vt_newvt), and one may have begun during the exec.
             mode = struct.pack('bbhhh', VT_PROCESS, 0,
                                signal.SIGUSR1, signal.SIGUSR2, 0)
             try:
-                fcntl.ioctl(self.vt_fd, VT_SETMODE, mode)
+                cur = struct.unpack('bbhhh', fcntl.ioctl(self.vt_fd, VT_GETMODE, bytes(8)))
+                if (cur[0], cur[2], cur[3]) != (VT_PROCESS, signal.SIGUSR1, signal.SIGUSR2):
+                    fcntl.ioctl(self.vt_fd, VT_SETMODE, mode)
             except Exception as e:
                 print(f"login1-stub: re-arming VT_SETMODE failed: {e}",
                       file=sys.stderr)
@@ -2015,7 +2105,7 @@ class Login1Session(dbus.service.Object):
                 except OSError:
                     pass
 
-        if self.coordinator is not None and self.coordinator.device_should_start_inactive(self):
+        if self.coordinator is not None and self.coordinator.device_should_start_inactive(self, key):
             return self.take_device_inactive(key), dbus.Boolean(True)
         fd, r = open_device(major, minor)
         if not r.ok:
@@ -2088,7 +2178,7 @@ class Login1Session(dbus.service.Object):
                 ob.add_evdev_revoke(self.sid, key, fd, self.record.uid)   # owns fd now
                 self.coordinator.registry.schedule_recovery()
             elif key[0] == DRM_MAJOR and ob is not None:
-                ob.add_drop_master(self.sid, key)     # retried on the fd kept here
+                ob.add_drop_master(self.sid, key, fd, self.record.uid)
                 self.released.add(key)
                 self.coordinator.registry.schedule_recovery()
             else:
@@ -2691,8 +2781,25 @@ class VTTransitionCoordinator:
     def is_stable(self):
         return self.state == 'STABLE'
 
-    def device_should_start_inactive(self, session):
-        return not (session is self.active and self.state == 'STABLE')
+    # The one per-device gate, for resume and for TakeDevice alike: a device
+    # another uid's unresolved revoke covers, or whose grant hasn't landed, is
+    # never handed out live, foreground or not (VTC-671-01).
+    def withheld_reason(self, s, key):
+        node = self.auth.node_for(key)
+        if self.obligations.conflicts_device(s.sid, s.record.uid, key, node):
+            return 'obligation conflict'
+        if node is not None and node not in self.auth.granted.get(s.record.uid, ()):
+            return 'grant not landed'
+        return None
+
+    def device_should_start_inactive(self, session, key=None):
+        if not (session is self.active and self.state == 'STABLE'):
+            return True
+        if key is not None and self.withheld_reason(session, key):
+            # owed readiness: retry_work resumes it once the gate clears
+            self.registry.schedule_recovery()
+            return True
+        return False
 
     # -- signals ------------------------------------------------------------
 
@@ -2852,7 +2959,7 @@ class VTTransitionCoordinator:
         for key, fd in d.devices.items():
             if key[0] == DRM_MAJOR and key not in d.live and fd is not None \
                     and drm_is_master(fd) is not False and not drm_drop_master(fd).ok:
-                self.obligations.add_drop_master(d.sid, key)
+                self.obligations.add_drop_master(d.sid, key, fd, d.record.uid)
         for key in _drm_first(d.live):
             fd = d.devices.get(key)
             if key[0] == DRM_MAJOR:
@@ -2861,7 +2968,7 @@ class VTTransitionCoordinator:
                 if not r.ok:
                     print(f"login1-stub: DROP_MASTER failed on session {d.sid}: "
                           f"{os.strerror(r.errno)} — obligation", file=sys.stderr)
-                    self.obligations.add_drop_master(d.sid, key)
+                    self.obligations.add_drop_master(d.sid, key, fd, d.record.uid)
             elif key[0] == INPUT_MAJOR and fd is not None:
                 r = evdev_revoke(fd)
                 vtrace(self.gen, d.sid, key, 'revoke ' + ('ok' if r.ok else os.strerror(r.errno)))
@@ -3116,14 +3223,11 @@ class VTTransitionCoordinator:
     def _ready_device(self, s, key, gen):
         if key in s.live or key in s.released:
             return
-        node = self.auth.node_for(key)
-        uid = s.record.uid
-        if self.obligations.conflicts_device(s.sid, uid, key, node) or \
-                (node is not None and node not in self.auth.granted.get(uid, ())):
+        why = self.withheld_reason(s, key)
+        if why:
             self.obligations.add_work(gen, 'resume', s.sid, list(key))
             print(f"login1-stub: {key} for session {s.sid} withheld (not authorized yet)")
-            vtrace(gen, s.sid, key, 'withheld: ' + ('obligation conflict' if
-                   self.obligations.conflicts_device(s.sid, uid, key, node) else 'grant not landed'))
+            vtrace(gen, s.sid, key, 'withheld: ' + why)
             return
         major, minor = key
         if major == DRM_MAJOR:
@@ -5055,6 +5159,7 @@ def vt_signal_unblocked_threads():
 def _session_state(o):
     return {
         'sid': o.sid, 'vtnr': o.vtnr, 'active': o.active,
+        'uid': o.record.uid, 'seat': o.record.seat,
         'locked_hint': o.locked_hint, 'idle_hint': o.idle_hint,
         'idle_since': o.idle_since, 'controller': o.controller,
         'devices': {f"{maj}:{mn}": fd for (maj, mn), fd in o.devices.items()},
@@ -5104,7 +5209,12 @@ def release_unadopted(registry, blob):
             kept.add(o.vt_fd)
     for c in registry.coordinators.values():
         kept |= {d['fd'] for d in c.obligations.security()
-                 if d['kind'] == 'evdev_revoke' and d['fd'] is not None}
+                 if d.get('fd') is not None}
+    owner = {}
+    for e in (blob.get('sessions') if blob.get('v') == 2 else [blob]) or ():
+        for fd in (e.get('devices') or {}).values():
+            if isinstance(fd, int):
+                owner[fd] = (str(e.get('sid')), e.get('uid'), e.get('seat') or 'seat0')
     for fd, key in _blob_fds(blob):
         if fd in kept or len(key) != 2 or not fd_matches_device(fd, *key):
             continue        # unverified: closing it could take out stderr
@@ -5117,10 +5227,22 @@ def release_unadopted(registry, blob):
                     fcntl.ioctl(fd, VT_SETMODE, struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
                 except OSError:
                     pass
-        elif key[0] == DRM_MAJOR:
-            drm_drop_master(fd)
-        elif key[0] == INPUT_MAJOR:
-            evdev_revoke(fd)
+        elif key[0] in (DRM_MAJOR, INPUT_MAJOR):
+            inert = (drm_drop_master(fd).ok or drm_is_master(fd) is False) \
+                if key[0] == DRM_MAJOR else evdev_revoke(fd).ok
+            sid, uid, seat = owner.get(fd, ('?', None, 'seat0'))
+            co = registry.coordinators.get(seat) or next(iter(registry.coordinators.values()), None)
+            if not inert and co is not None:
+                # its client may still hold a live dup: owed, never just closed
+                if key[0] == DRM_MAJOR:
+                    co.obligations.add_drop_master(sid, key, fd, uid)
+                    os.close(fd)        # the obligation holds its own dup
+                else:
+                    co.obligations.add_evdev_revoke(sid, key, fd, uid)
+                registry.schedule_recovery()
+                print(f"login1-stub: handoff fd={fd} ({key[0]}:{key[1]}) not adopted and "
+                      f"not inert — obligation", file=sys.stderr)
+                continue
         try:
             os.close(fd)
         except OSError:
@@ -5149,7 +5271,7 @@ def handoff_blob(registry):
     if holder is not None:
         legacy = _session_state(holder)
         legacy['devices'] = {k: fd for k, fd in legacy['devices'].items() if fd is not None}
-        for k in ('live', 'isolation_failed', 'released'):
+        for k in ('live', 'isolation_failed', 'released', 'uid', 'seat'):
             legacy.pop(k)
         if legacy['vt_fd'] is None:
             legacy.pop('vt_fd')
@@ -5184,7 +5306,7 @@ def _handoff_fds(registry):
             fds.append(o.vt_fd)
     for c in registry.coordinators.values():
         fds += [d['fd'] for d in c.obligations.security()
-                if d['kind'] == 'evdev_revoke' and d['fd'] is not None]
+                if d.get('fd') is not None]
     return fds
 
 
