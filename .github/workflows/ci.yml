@@ -53,8 +53,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Unused packages.microsoft.com source; its 403s fail apt-get update (see deb.yml armhf).
       - name: deps
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 busybox-static cpio
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*
+          sudo apt-get update && sudo apt-get install -y qemu-system-x86 busybox-static cpio
       - name: kvm
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
