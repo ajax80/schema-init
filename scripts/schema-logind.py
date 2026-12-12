@@ -5158,6 +5158,19 @@ class VarlinkServer:
 # exec has to return to a daemon whose watches still work.
 VT_SIGNALS = {signal.SIGUSR1, signal.SIGUSR2}
 _HANDOFF_RE = re.compile(r'^HANDOFF_VERSIONS = \{([0-9, ]+)\}$', re.M)
+# A build that sets this unblocks SIGHUP itself once its handler exists, so a
+# re-exec into it may carry SIGHUP blocked. Never into an older build: it would
+# keep SIGHUP blocked forever and every later HUP would stall.
+STARTUP_UNBLOCKS_SIGHUP = True
+_SIGHUP_RE = re.compile(r'^STARTUP_UNBLOCKS_SIGHUP = True$', re.M)
+
+
+def target_unblocks_sighup(path):
+    try:
+        with open(path) as f:
+            return bool(_SIGHUP_RE.search(f.read()))
+    except OSError:
+        return False
 
 
 def target_handoff_versions(path):
@@ -5356,7 +5369,7 @@ def reexec_registry(registry):
     if unstable:
         # the kernel may be waiting on a VT_RELDISP only we can send; the
         # watchdog bounds how long this lasts
-        print("login1-stub: VT transition in flight — deferring re-exec")
+        _say("login1-stub: VT transition in flight — deferring re-exec")
         if not _reexec_pending:
             _reexec_pending.append(GLib.timeout_add(VT_RELEASE_ACK_MS,
                                                     lambda: _reexec_later(registry)))
@@ -5366,41 +5379,62 @@ def reexec_registry(registry):
     if legacy:
         ok, why = legacy_safe(registry)
         if not ok:
-            print(f"login1-stub: re-exec REFUSED — {SCRIPT_PATH} is an older build that "
-                  f"cannot take this state ({why}); still running the current code, "
-                  f"a reboot rolls back", file=sys.stderr)
+            _say(f"login1-stub: re-exec REFUSED — {SCRIPT_PATH} is an older build that "
+                 f"cannot take this state ({why}); still running the current code, "
+                 f"a reboot rolls back", err=True)
             return
     keep = _handoff_fds(registry)
-    for fd in keep:
-        os.set_inheritable(fd, True)
-    os.environ[HANDOFF_ENV] = json.dumps(handoff_blob(registry))
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS)
-    stray = [t for t in vt_signal_unblocked_threads() if t != threading.get_native_id()]
-    if stray:
-        print(f"login1-stub: threads {stray} do not block SIGUSR1/SIGUSR2 — a VT "
-              f"signal during exec could land there", file=sys.stderr)
-    if legacy:
-        # an older build never unblocks them, and a blocked SIGUSR1 leaves the
-        # kernel waiting forever on our VT_RELDISP
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
-    interp = sys.executable or os.path.realpath('/proc/self/exe')
-    n = sum(len(o.devices) for o in registry.sessions.values())
-    print(f"login1-stub: re-exec {SCRIPT_PATH} via {interp} — handing off "
-          f"{len(registry.sessions)} session(s), {n} device(s)"
-          + (" (legacy handoff)" if legacy else ""))
-    sys.stdout.flush()
-    sys.stderr.flush()
+    old_mask = None
+    err = None
+    # Everything from the first inheritable fd to execv is undone in finally:
+    # execv only ever comes back by raising, and anything that raises before
+    # it (a failing flush, a bad blob) must not leave signals blocked, the
+    # handoff env set or session fds inheritable in a daemon that carries on.
     try:
+        for fd in keep:
+            os.set_inheritable(fd, True)
+        os.environ[HANDOFF_ENV] = json.dumps(handoff_blob(registry))
+        # SIGHUP too when the target will unblock it: python startup before its
+        # main() is the widest window, and exec resets the handler to SIG_DFL
+        hup = {signal.SIGHUP} if target_unblocks_sighup(SCRIPT_PATH) else set()
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS | hup)
+        stray = [t for t in vt_signal_unblocked_threads() if t != threading.get_native_id()]
+        if stray:
+            _say(f"login1-stub: threads {stray} do not block SIGUSR1/SIGUSR2 — a VT "
+                 f"signal during exec could land there", err=True)
+        if legacy:
+            # an older build never unblocks them, and a blocked SIGUSR1 leaves the
+            # kernel waiting forever on our VT_RELDISP
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
+        interp = sys.executable or os.path.realpath('/proc/self/exe')
+        n = sum(len(o.devices) for o in registry.sessions.values())
+        _say(f"login1-stub: re-exec {SCRIPT_PATH} via {interp} — handing off "
+             f"{len(registry.sessions)} session(s), {n} device(s)"
+             + (" (legacy handoff)" if legacy else ""))
         os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
     except Exception as e:
-        # execv only returns on failure, and we are still the intact old
-        # process: undo everything and carry on serving
-        print(f"login1-stub: re-exec FAILED ({e}) — continuing on old code",
-              file=sys.stderr)
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        err = e
+    finally:
+        if old_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         os.environ.pop(HANDOFF_ENV, None)
         for fd in keep:
-            os.set_inheritable(fd, False)
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                pass
+    _say(f"login1-stub: re-exec FAILED ({err!r}) — continuing on old code", err=True)
+
+
+# Diagnostics around a re-exec are best-effort: a broken log stream must not
+# abort the rollback or raise out of the SIGHUP callback.
+def _say(msg, err=False):
+    try:
+        stream = sys.stderr if err else sys.stdout
+        print(msg, file=stream)
+        stream.flush()
+    except Exception:
+        pass
 
 
 # Always True: a callback that raises or returns False loses the SIGHUP source,
@@ -5409,7 +5443,7 @@ def _reexec_via(registry):
     try:
         reexec_registry(registry)
     except Exception as e:
-        print(f"login1-stub: re-exec failed: {e!r}", file=sys.stderr)
+        _say(f"login1-stub: re-exec failed: {e!r}", err=True)
     return True
 
 
@@ -5425,7 +5459,10 @@ def main():
     # reconciled against the kernel: a switch that lands meanwhile (or during
     # the exec that started us) waits, queued, instead of hitting SIG_DFL.
     # Every helper thread started from here inherits the block for good.
-    signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS)
+    # SIGHUP likewise until its handler exists: a HUP during startup (or one
+    # that lands in the exec that started us) would otherwise hit SIG_DFL and
+    # kill logind under a live desktop. Unblocked on the main thread only.
+    signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS | {signal.SIGHUP})
     DBusGMainLoop(set_as_default=True)
 
     os.makedirs(_RUN_SYSTEMD + '/system', exist_ok=True)
@@ -5517,7 +5554,7 @@ def main():
     # the main loop, where no D-Bus reply is half-written and no VT release is
     # mid-flight, not from an async signal handler between two bytecodes.
     def hup_handler():
-        print("login1-stub: SIGHUP — re-exec requested")
+        _say("login1-stub: SIGHUP — re-exec requested")
         # Only one session can hold VT mediation and taken device fds, and only
         # those are what the handoff exists to preserve. Re-exec through that
         # session so its release-in-flight check is the one that runs; with no
@@ -5525,6 +5562,7 @@ def main():
         return _reexec_via(registry)
 
     unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, hup_handler)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP})
 
     signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
     if os.environ.get('SCHEMA_LOGIND_TEST_STOP_BEFORE_LOOP'):

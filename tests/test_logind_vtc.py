@@ -1441,7 +1441,7 @@ def test_retake_refused_when_old_fd_stays_live():
 import signal as _signal
 
 
-def _spawn_logind(extra_env=None):
+def _spawn_logind(extra_env=None, argv=None):
     d = tempfile.mkdtemp(prefix='vtc-daemon-')
     for sub in ('sessions', 'seats', 'users'):
         os.makedirs(os.path.join(d, sub))
@@ -1459,9 +1459,28 @@ def _spawn_logind(extra_env=None):
     env.update(extra_env or {})
     with open(os.path.join(d, 'kill'), 'w') as f:
         f.write('1\n')
-    p = subprocess.Popen([sys.executable, os.path.join(REPO, 'scripts', 'schema-logind.py')],
+    p = subprocess.Popen(argv or [sys.executable, os.path.join(REPO, 'scripts', 'schema-logind.py')],
                          env=env, stdout=open(log, 'w'), stderr=subprocess.STDOUT)
     return p, busd, log
+
+
+# Runs the real daemon's main() with SIGHUP's handler registration held back,
+# so a HUP lands in the startup window on any box. Only the first process is
+# slowed: a re-exec runs the script itself.
+SLOW_HUP_STARTUP = '''
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location('__logind__', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+sys.argv = sys.argv[1:]
+spec.loader.exec_module(m)
+real = m.unix_signal_add
+def slow(prio, sig, cb, *a):
+    if sig == m.signal.SIGHUP:
+        time.sleep(2)
+    return real(prio, sig, cb, *a)
+m.unix_signal_add = slow
+m.main()
+'''
 
 
 def _wait_log(log, text, secs=10):
@@ -1520,6 +1539,135 @@ def test_signal_during_exec():
         except subprocess.TimeoutExpired:
             p.kill()
         busd.terminate()
+
+
+# Runs the real daemon with stdout failing exactly once, on the SIGHUP
+# callback's first diagnostic: the callback must still re-exec and keep its
+# source. The re-exec'd process writes to the log normally.
+FLAKY_HUP_LOG = '''
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('__logind__', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+sys.argv = sys.argv[1:]
+spec.loader.exec_module(m)
+class Flaky:
+    def __init__(self, real):
+        self.real, self.armed = real, True
+    def write(self, s):
+        if self.armed and 'SIGHUP' in s:
+            self.armed = False
+            sys.stderr.write('TEST-FAULT-FIRED\\n')
+            sys.stderr.flush()
+            raise OSError(5, 'test: one-shot log failure')
+        return self.real.write(s)
+    def __getattr__(self, k):
+        return getattr(self.real, k)
+m.main.__globals__['sys'].stdout = Flaky(sys.stdout)
+m.main()
+'''
+
+
+def test_hup_callback_survives_a_failed_log_line():
+    script = os.path.join(REPO, 'scripts', 'schema-logind.py')
+    p, busd, log = _spawn_logind(argv=[sys.executable, '-c', FLAKY_HUP_LOG, script])
+    acq, off = "Successfully acquired 'org.freedesktop.login1'", 'handing off'
+    try:
+        ok = _wait_count(log, acq, 1)
+        pid = p.pid
+        p.send_signal(_signal.SIGHUP)        # its first log line fails
+        first = _wait_count(log, off, 1) and _wait_count(log, acq, 2)
+        p.send_signal(_signal.SIGHUP)
+        second = _wait_count(log, off, 2) and _wait_count(log, acq, 3)
+        # the injection must have fired, or a reworded log line would pass vacuously
+        check('re-exec: a failed log line in the SIGHUP callback still re-execs, and the next HUP works',
+              ok and first and second and p.poll() is None and p.pid == pid
+              and _count(log, 'TEST-FAULT-FIRED') == 1,
+              'off=%d acq=%d rc=%r tail=%r' % (_count(log, off), _count(log, acq), p.poll(),
+                                               open(log).read()[-200:]))
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        busd.terminate()
+
+
+def _count(log, text):
+    with open(log) as f:
+        return f.read().count(text)
+
+
+def _wait_count(log, text, n, secs=15):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if _count(log, text) >= n:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_hup_during_startup_is_queued():
+    # SIGHUP's handler only exists once startup reaches the main loop; a HUP
+    # before that (slow box, or a second HUP while a re-exec starts up) must
+    # wait for it, not hit SIG_DFL and take logind down under a live desktop
+    script = os.path.join(REPO, 'scripts', 'schema-logind.py')
+    p, busd, log = _spawn_logind(argv=[sys.executable, '-c', SLOW_HUP_STARTUP, script])
+    acq, req = "Successfully acquired 'org.freedesktop.login1'", 'SIGHUP — re-exec requested'
+    try:
+        ok = _wait_count(log, acq, 1)
+        pid = p.pid
+        p.send_signal(_signal.SIGHUP)        # inside the held-back window
+        first = _wait_count(log, req, 1) and _wait_count(log, acq, 2)
+        p.send_signal(_signal.SIGHUP)        # the re-exec'd daemon still takes HUPs
+        second = _wait_count(log, req, 2) and _wait_count(log, acq, 3)
+        check('startup: a HUP before the handler exists is queued, then re-execs',
+              ok and first and p.poll() is None, 'rc=%r tail=%r' % (p.poll(), open(log).read()[-300:]))
+        check('startup: the re-exec\'d daemon handles the next HUP, same pid',
+              second and p.poll() is None and p.pid == pid,
+              'acq=%d req=%d rc=%r' % (_count(log, acq), _count(log, req), p.poll()))
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        busd.terminate()
+
+
+def test_reexec_rollback_survives_any_failure_before_exec():
+    # whatever raises between the first inheritable fd and execv, the daemon
+    # that carries on must have its mask, env and fd flags back
+    blocked = lambda: set(_signal.pthread_sigmask(_signal.SIG_BLOCK, []))
+    base = blocked()
+
+    class Broken:
+        def write(self, *a):
+            raise OSError(errno.EIO, 'test: log stream broken')
+        flush = write
+
+    for label, patches in (
+            ('a failure after the mask', [Patch(L, vt_signal_unblocked_threads=lambda: 1 / 0)]),
+            ('broken stdout/stderr', [Patch(L.sys, stdout=Broken(), stderr=Broken())])):
+        r, a, b = _handoff_rig()
+        calls, fd = [], os.open('/dev/null', os.O_RDWR)
+        try:
+            with Patch(L, SCRIPT_PATH=_target({1, 2}, unblocks_hup=True),
+                       _handoff_fds=lambda reg: [fd]), Patch(L.os, execv=_exec_recorder(calls)):
+                for pt in patches:
+                    pt.__enter__()
+                try:
+                    kept = L._reexec_via(r.reg)
+                finally:
+                    for pt in reversed(patches):
+                        pt.__exit__(None, None, None)
+            check('re-exec rollback after %s: mask, env and fd flags restored, HUP source kept' % label,
+                  kept is True and blocked() == base and L.HANDOFF_ENV not in os.environ
+                  and not os.get_inheritable(fd),
+                  repr((kept, blocked() - base, L.HANDOFF_ENV in os.environ, os.get_inheritable(fd), calls)))
+        finally:
+            os.close(fd)
+            r.close()
 
 
 NULLKEY = (1, 3)        # /dev/null: a real char device an fd can be checked against
@@ -1590,12 +1738,14 @@ def test_legacy_fields_safe():
         r.close()
 
 
-def _target(versions):
-    path = os.path.join(TMP, 'target-%s.py' % ('none' if versions is None else 'v'))
+def _target(versions, unblocks_hup=False):
+    path = os.path.join(TMP, 'target-%s%s.py' % ('none' if versions is None else 'v', '-hup' if unblocks_hup else ''))
     with open(path, 'w') as f:
         f.write('#!/usr/bin/env python3\n')
         if versions is not None:
             f.write('HANDOFF_VERSIONS = {%s}\n' % ', '.join(map(str, sorted(versions))))
+        if unblocks_hup:
+            f.write('STARTUP_UNBLOCKS_SIGHUP = True\n')
     return path
 
 
@@ -2169,6 +2319,28 @@ def test_v2_target_execs_with_signals_blocked():
         r.close()
 
 
+def test_sighup_blocked_across_exec_only_into_a_build_that_unblocks_it():
+    def hup_recorder(calls):
+        def fake(*a):
+            calls.append(_signal.SIGHUP in _signal.pthread_sigmask(_signal.SIG_BLOCK, []))
+            raise OSError(errno.ENOENT, 'test: no exec')
+        return fake
+    for marker, want in ((True, [True]), (False, [False])):
+        r, a, b = _handoff_rig()
+        calls = []
+        try:
+            with Patch(L, SCRIPT_PATH=_target({1, 2}, unblocks_hup=marker)), Patch(L.os, execv=hup_recorder(calls)):
+                L.reexec_registry(r.reg)
+            after = _signal.SIGHUP in _signal.pthread_sigmask(_signal.SIG_BLOCK, [])
+            check('re-exec: SIGHUP %s across exec into a target %s the marker'
+                  % ('blocked' if marker else 'left alone', 'with' if marker else 'without'),
+                  calls == want and not after, repr((calls, after)))
+        finally:
+            r.close()
+    check('this build carries the marker its successor checks for',
+          L.target_unblocks_sighup(os.path.join(REPO, 'scripts', 'schema-logind.py')), '')
+
+
 def test_reexec_deferred_mid_transition():
     r = Rig([('113', 1001, 2), ('114', 1002, 3)], fg=2)
     calls = []
@@ -2263,6 +2435,9 @@ TESTS = [
     test_retake_refused_when_old_fd_stays_live,
     test_helper_threads_block_vt_signals,
     test_signal_during_exec,
+    test_hup_during_startup_is_queued,
+    test_reexec_rollback_survives_any_failure_before_exec,
+    test_hup_callback_survives_a_failed_log_line,
     test_v2_roundtrip_all_sessions,
     test_legacy_fields_safe,
     test_handoff_fds_sealed_before_anything_spawns,
@@ -2292,6 +2467,7 @@ TESTS = [
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,
     test_v2_target_execs_with_signals_blocked,
+    test_sighup_blocked_across_exec_only_into_a_build_that_unblocks_it,
     test_reexec_deferred_mid_transition,
 ]
 
