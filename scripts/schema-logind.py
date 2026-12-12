@@ -5158,6 +5158,19 @@ class VarlinkServer:
 # exec has to return to a daemon whose watches still work.
 VT_SIGNALS = {signal.SIGUSR1, signal.SIGUSR2}
 _HANDOFF_RE = re.compile(r'^HANDOFF_VERSIONS = \{([0-9, ]+)\}$', re.M)
+# A build that sets this unblocks SIGHUP itself once its handler exists, so a
+# re-exec into it may carry SIGHUP blocked. Never into an older build: it would
+# keep SIGHUP blocked forever and every later HUP would stall.
+STARTUP_UNBLOCKS_SIGHUP = True
+_SIGHUP_RE = re.compile(r'^STARTUP_UNBLOCKS_SIGHUP = True$', re.M)
+
+
+def target_unblocks_sighup(path):
+    try:
+        with open(path) as f:
+            return bool(_SIGHUP_RE.search(f.read()))
+    except OSError:
+        return False
 
 
 def target_handoff_versions(path):
@@ -5374,7 +5387,10 @@ def reexec_registry(registry):
     for fd in keep:
         os.set_inheritable(fd, True)
     os.environ[HANDOFF_ENV] = json.dumps(handoff_blob(registry))
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS)
+    # SIGHUP too when the target will unblock it: python startup before its
+    # main() is the widest window, and exec resets the handler to SIG_DFL
+    hup = {signal.SIGHUP} if target_unblocks_sighup(SCRIPT_PATH) else set()
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS | hup)
     stray = [t for t in vt_signal_unblocked_threads() if t != threading.get_native_id()]
     if stray:
         print(f"login1-stub: threads {stray} do not block SIGUSR1/SIGUSR2 — a VT "
@@ -5425,7 +5441,10 @@ def main():
     # reconciled against the kernel: a switch that lands meanwhile (or during
     # the exec that started us) waits, queued, instead of hitting SIG_DFL.
     # Every helper thread started from here inherits the block for good.
-    signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS)
+    # SIGHUP likewise until its handler exists: a HUP during startup (or one
+    # that lands in the exec that started us) would otherwise hit SIG_DFL and
+    # kill logind under a live desktop. Unblocked on the main thread only.
+    signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS | {signal.SIGHUP})
     DBusGMainLoop(set_as_default=True)
 
     os.makedirs(_RUN_SYSTEMD + '/system', exist_ok=True)
@@ -5524,7 +5543,10 @@ def main():
         # mediation anywhere, any session will do and there is nothing to lose.
         return _reexec_via(registry)
 
+    if os.environ.get('SCHEMA_LOGIND_TEST_STARTUP_DELAY'):
+        time.sleep(float(os.environ['SCHEMA_LOGIND_TEST_STARTUP_DELAY']))
     unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, hup_handler)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP})
 
     signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
     if os.environ.get('SCHEMA_LOGIND_TEST_STOP_BEFORE_LOOP'):

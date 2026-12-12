@@ -1522,6 +1522,29 @@ def test_signal_during_exec():
         busd.terminate()
 
 
+def test_hup_during_startup_is_queued():
+    # SIGHUP's handler only exists once startup reaches the main loop; a HUP
+    # before that (slow box, or a second HUP while a re-exec starts up) must
+    # wait for it, not hit SIG_DFL and take logind down under a live desktop
+    p, busd, log = _spawn_logind({'SCHEMA_LOGIND_TEST_STARTUP_DELAY': '2'})
+    try:
+        ok = _wait_log(log, 'Successfully acquired \'org.freedesktop.login1\'')
+        pid = p.pid
+        p.send_signal(_signal.SIGHUP)
+        handled = _wait_log(log, 'SIGHUP — re-exec requested', secs=15)
+        time.sleep(1.0)
+        check('startup: a HUP before the handler exists is queued, not fatal',
+              ok and handled and p.poll() is None and p.pid == pid,
+              'rc=%r tail=%r' % (p.poll(), open(log).read()[-300:]))
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        busd.terminate()
+
+
 NULLKEY = (1, 3)        # /dev/null: a real char device an fd can be checked against
 
 
@@ -1590,12 +1613,14 @@ def test_legacy_fields_safe():
         r.close()
 
 
-def _target(versions):
-    path = os.path.join(TMP, 'target-%s.py' % ('none' if versions is None else 'v'))
+def _target(versions, unblocks_hup=False):
+    path = os.path.join(TMP, 'target-%s%s.py' % ('none' if versions is None else 'v', '-hup' if unblocks_hup else ''))
     with open(path, 'w') as f:
         f.write('#!/usr/bin/env python3\n')
         if versions is not None:
             f.write('HANDOFF_VERSIONS = {%s}\n' % ', '.join(map(str, sorted(versions))))
+        if unblocks_hup:
+            f.write('STARTUP_UNBLOCKS_SIGHUP = True\n')
     return path
 
 
@@ -2169,6 +2194,28 @@ def test_v2_target_execs_with_signals_blocked():
         r.close()
 
 
+def test_sighup_blocked_across_exec_only_into_a_build_that_unblocks_it():
+    def hup_recorder(calls):
+        def fake(*a):
+            calls.append(_signal.SIGHUP in _signal.pthread_sigmask(_signal.SIG_BLOCK, []))
+            raise OSError(errno.ENOENT, 'test: no exec')
+        return fake
+    for marker, want in ((True, [True]), (False, [False])):
+        r, a, b = _handoff_rig()
+        calls = []
+        try:
+            with Patch(L, SCRIPT_PATH=_target({1, 2}, unblocks_hup=marker)), Patch(L.os, execv=hup_recorder(calls)):
+                L.reexec_registry(r.reg)
+            after = _signal.SIGHUP in _signal.pthread_sigmask(_signal.SIG_BLOCK, [])
+            check('re-exec: SIGHUP %s across exec into a target %s the marker'
+                  % ('blocked' if marker else 'left alone', 'with' if marker else 'without'),
+                  calls == want and not after, repr((calls, after)))
+        finally:
+            r.close()
+    check('this build carries the marker its successor checks for',
+          L.target_unblocks_sighup(os.path.join(REPO, 'scripts', 'schema-logind.py')), '')
+
+
 def test_reexec_deferred_mid_transition():
     r = Rig([('113', 1001, 2), ('114', 1002, 3)], fg=2)
     calls = []
@@ -2263,6 +2310,7 @@ TESTS = [
     test_retake_refused_when_old_fd_stays_live,
     test_helper_threads_block_vt_signals,
     test_signal_during_exec,
+    test_hup_during_startup_is_queued,
     test_v2_roundtrip_all_sessions,
     test_legacy_fields_safe,
     test_handoff_fds_sealed_before_anything_spawns,
@@ -2292,6 +2340,7 @@ TESTS = [
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,
     test_v2_target_execs_with_signals_blocked,
+    test_sighup_blocked_across_exec_only_into_a_build_that_unblocks_it,
     test_reexec_deferred_mid_transition,
 ]
 
