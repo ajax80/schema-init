@@ -15,5 +15,8 @@ for i in 1 2 3 4 5; do
 done
 expect "same pid, alive" kill -0 "$pid"
 expect "adopted each time" [ "$(grep -c 'adopted handoff' "$LOG")" -ge 5 ]
+# the pre-fix build still completed each switch, but only through the
+# pending-switch fallback after the kernel had forgotten the release
+expect "the kernel never forgot a pending release" not_logged "VT_RELDISP(1) failed: Invalid argument"
 expect "settled" settled_ok
 finish
