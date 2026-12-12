@@ -502,25 +502,48 @@ def test_evdev_obligation_owns_and_closes_fd():
 
 
 def test_drop_master_obligation_resolves_when_session_gone():
-    # VTC-671-02: the session ending proves nothing while another process
-    # still holds the drm file that DROP_MASTER failed on
+    # VTC-671-02: the session ending proves nothing while another process still
+    # holds the drm file DROP_MASTER failed on, and a /proc scan can't prove the
+    # last reference either (a file in flight over SCM_RIGHTS is in no fd
+    # table): only the kernel saying the card has no master resolves it
     ob = L.Obligations()
     src = os.open('/dev/null', os.O_RDWR)
     ob.add_drop_master('41', (226, 0), src)
     os.close(src)                                  # the session's own copy is gone
     faults({'DROP_MASTER': 'EIO'})
     try:
-        with Patch(L, drm_is_master=lambda fd: True, drm_file_held_elsewhere=lambda fd: True):
+        with Patch(L, drm_is_master=lambda fd: True, drm_file_held_elsewhere=lambda fd: True,
+                   drm_master_free=lambda key: True):
             ob.retry(lambda sid: None, None)
-            kept = not ob.empty()
-        with Patch(L, drm_is_master=lambda fd: True, drm_file_held_elsewhere=lambda fd: False):
+            held = not ob.empty()
+        with Patch(L, drm_is_master=lambda fd: True, drm_file_held_elsewhere=lambda fd: False,
+                   drm_master_free=lambda key: False):
+            ob.retry(lambda sid: None, None)
+            racy = not ob.empty()
+        with Patch(L, drm_is_master=lambda fd: True, drm_file_held_elsewhere=lambda fd: False,
+                   drm_master_free=lambda key: True):
             ob.retry(lambda sid: None, None)
         check('drop_master obligation: kept after the session is gone while its drm file is held elsewhere (VTC-671-02)',
-              kept)
-        check('drop_master obligation: resolved once ours is the last reference (closing it ends the file)',
+              held)
+        check('drop_master obligation: no fd table holds it, but the card still has a master: kept',
+              racy)
+        check('drop_master obligation: resolved once a fresh open of the card finds no master',
               ob.empty())
     finally:
         faults(None)
+
+
+def test_drop_master_obligation_keeps_every_file():
+    ob = L.Obligations()
+    a, b = os.open('/dev/null', os.O_RDWR), os.open('/dev/null', os.O_RDWR)
+    ob.add_drop_master('42', (226, 0), a)
+    ob.add_drop_master('42', (226, 0), b)          # a re-take's different file, failed too
+    ob.add_drop_master('42', (226, 0), os.dup(b))  # the same file again: one entry
+    owed = [d for d in ob.security() if d['kind'] == 'drop_master']
+    check('drop_master obligation: a second failed file for the same session device is tracked too, the same file once',
+          len(owed) == 2, repr(owed))
+    for f in (a, b):
+        os.close(f)
 
 
 def test_fdless_evdev_obligation_fails_closed():
@@ -2181,6 +2204,7 @@ TESTS = [
     test_trace_names_every_device_step,
     test_active_take_device_withheld_on_conflict,
     test_repeated_evdev_failures_keep_every_fd,
+    test_drop_master_obligation_keeps_every_file,
     test_unadopted_failed_revoke_becomes_obligation,
     test_adopted_vt_keeps_pending_switch,
     test_target_versions_parse,

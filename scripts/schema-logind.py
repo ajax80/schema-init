@@ -783,6 +783,21 @@ def drm_file_held_elsewhere(fd):
     return False
 
 
+# Kernel evidence that no file holds master on the card: a fresh open becomes
+# master only when none does (drm_master_open). Ours is let go at once.
+def drm_master_free(key):
+    fd, _ = open_device(*key)
+    if fd is None:
+        return False
+    try:
+        free = drm_is_master(fd) is True
+        if free:
+            drm_drop_master(fd)
+        return free
+    finally:
+        os.close(fd)
+
+
 def rdev_held_by_uid(uid, key):
     want = os.makedev(*key)
     for pid in os.listdir('/proc'):
@@ -817,9 +832,9 @@ class Obligations:
         self._acl = set()       # (uid, node)
         self._evdev = {}        # (sid, key) -> [fd we own and must revoke, or None (lost)]
         self._evdev_uid = {}    # (sid, key) -> uid of the session whose client held it
-        # (sid, key) -> our own dup of the drm file DROP_MASTER failed on (None:
-        # lost across a re-exec). Owned, so the session ending or closing its
-        # copy can't discard the evidence the obligation needs.
+        # (sid, key) -> [our own dup of each drm file DROP_MASTER failed on, or
+        # None: lost]. Owned, so the session ending or closing its copy can't
+        # discard the evidence the obligation needs.
         self._master = {}
         self._master_uid = {}
         self._work = []         # {'gen', 'kind', 'sid', 'target'}
@@ -847,26 +862,31 @@ class Obligations:
 
     def add_drop_master(self, sid, key, fd=None, uid=None):
         k = (sid, tuple(key))
-        if k in self._master and self._master[k] is not None:
-            return
-        own = None
-        if fd is not None:
-            try:
-                own = os.dup(fd)
-                os.set_inheritable(own, False)
-            except OSError:
-                own = None
-        self._master[k] = own
+        held = self._master.setdefault(k, [])
         self._master_uid[k] = uid
+        if fd is None:
+            if not held:
+                held.append(None)
+            return
+        me = os.getpid()
+        if any(f is not None and _kcmp_file(me, f, me, fd) for f in held):
+            return
+        try:
+            own = os.dup(fd)
+            os.set_inheritable(own, False)
+        except OSError:
+            own = None
+        if own is not None or not held:
+            held.append(own)
 
     def _drop_master_entry(self, k):
-        own = self._master.pop(k, None)
+        for own in self._master.pop(k, ()):
+            if own is not None:
+                try:
+                    os.close(own)
+                except OSError:
+                    pass
         self._master_uid.pop(k, None)
-        if own is not None:
-            try:
-                os.close(own)
-            except OSError:
-                pass
 
     def resolve_master_for(self, sid, keep=()):
         for k in [k for k in self._master if k[0] == sid and k[1] not in keep]:
@@ -891,7 +911,7 @@ class Obligations:
                 for (sid, k), fds in sorted(self._evdev.items()) for fd in fds]
         out += [{'kind': 'drop_master', 'sid': sid, 'key': list(k), 'fd': fd,
                  'uid': self._master_uid.get((sid, k))}
-                for (sid, k), fd in sorted(self._master.items())]
+                for (sid, k), fds in sorted(self._master.items()) for fd in fds]
         return out
 
     def conflicts_device(self, sid, uid, key, node):
@@ -945,27 +965,35 @@ class Obligations:
             else:
                 del self._evdev[(sid, key)]
                 self._evdev_uid.pop((sid, key), None)
-        for (sid, key), own in list(self._master.items()):
+        for (sid, key), fds in list(self._master.items()):
             sess = lookup(sid)
-            if own is None:
-                # lost across a re-exec: same fail-closed rule as a lost evdev fd
-                done = sess is None and not rdev_held_by_uid(self._master_uid.get((sid, key)), key)
-            else:
-                # a session gone proves nothing while its drm file lives on in
-                # another process; ours the last reference, closing it ends the
-                # file and its master with it
-                done = drm_drop_master(own).ok or drm_is_master(own) is False \
-                    or (sess is None and not drm_file_held_elsewhere(own))
-            if done:
-                self._drop_master_entry((sid, key))
-                fd = sess.devices.get(key) if sess is not None else None
-                if sess is not None and key in sess.released:
-                    sess.released.discard(key)
-                    sess.devices.pop(key, None)
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+            left = []
+            for own in fds:
+                if own is not None:
+                    if drm_drop_master(own).ok or drm_is_master(own) is False:
+                        os.close(own)
+                        continue
+                    if sess is not None or drm_file_held_elsewhere(own):
+                        left.append(own)
+                        continue
+                    # no fd table holds it but ours; a file in flight over
+                    # SCM_RIGHTS is in none, so let it go and ask the kernel
+                    os.close(own)
+                left.append(None)
+            if None in left and drm_master_free(key):
+                left = [f for f in left if f is not None]
+            if left:
+                self._master[(sid, key)] = left
+                continue
+            self._drop_master_entry((sid, key))
+            fd = sess.devices.get(key) if sess is not None else None
+            if sess is not None and key in sess.released:
+                sess.released.discard(key)
+                sess.devices.pop(key, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         return not self.empty()
 
     def to_json(self):
@@ -992,7 +1020,7 @@ class Obligations:
                     ob._evdev.setdefault(k, []).append(fd)
                     ob._evdev_uid[k] = uid
                 else:
-                    ob._master[k] = fd
+                    ob._master.setdefault(k, []).append(fd)
                     ob._master_uid[k] = uid
         return ob
 
