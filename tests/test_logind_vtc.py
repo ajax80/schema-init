@@ -1771,6 +1771,117 @@ def test_reopened_vt_restores_lost_mediation():
         r.close()
 
 
+def test_unplugged_device_obligations_resolve():
+    r = Rig([('140', 1001, 2)], fg=2)
+    try:
+        ob = r.co.obligations
+        efd = r._fd('140-ev')
+        ob.add_evdev_revoke('140', EVDEV, efd, 1001)
+        ob.add_drop_master('140', DRM)
+        r.reg.sessions['140'].devices[DRM] = r._fd('140-drm')
+
+        def ioctl(fd, req, arg=0):
+            # an unplugged device, or an evdev fd already revoked, is ENODEV
+            if req in (L.EVIOCREVOKE, L.DRM_IOCTL_DROP_MASTER, L.DRM_IOCTL_MODE_ATOMIC):
+                raise OSError(errno.ENODEV, 'gone')
+            return 0
+        with Patch(L.fcntl, ioctl=ioctl):
+            ob.retry(r.reg.sessions.get, r.co.auth)
+        check('obligation: ENODEV (unplugged or already revoked) resolves evdev and DRM obligations',
+              ob.empty(), repr(ob.security()))
+    finally:
+        r.close()
+
+
+def test_own_grant_clears_own_revoke_obligation():
+    node = os.path.join(TMP, 'grantnode')
+    open(node, 'w').close()
+    auth = L.SeatAuth('seat0')
+    auth.nodes = lambda: [node]
+    auth.obligations.add_acl_revoke(1001, node)
+    with Patch(L, setfacl_batch=lambda op, uid, nodes, dl: []):
+        auth.grant_uid(1001, time.monotonic() + 1, auth.withheld_for(1001))
+    check('grant: a landed grant clears that uid\'s own pending revoke of the node',
+          not auth.obligations.acl_revokes(), repr(auth.obligations.acl_revokes()))
+
+
+def test_vanished_acl_node_does_not_abort_retry():
+    r = Rig([('141', 1001, 2)], fg=2)
+    try:
+        ob = r.co.obligations
+        ob.add_acl_revoke(1001, os.path.join(TMP, 'vanished-node'))
+        ob.add_evdev_revoke('141', EVDEV, r._fd('141-ev'), 1001)
+        err = None
+        try:
+            ob.retry(r.reg.sessions.get, r.co.auth)
+        except Exception as e:
+            err = e
+        check('obligation: a vanished ACL node is dropped without aborting the rest of the retry',
+              err is None and ob.empty(), repr((err, ob.security())))
+    finally:
+        r.close()
+
+
+def test_released_drm_never_resumed():
+    r = Rig([('142', 1001, 2), ('143', 1002, 3)], fg=2)
+    try:
+        r.start('142')
+        o = r.reg.sessions['142']
+        real = r._ioctl
+
+        def ioctl(fd, req, arg=0):
+            if req == L.DRM_IOCTL_DROP_MASTER and r.fdsid.get(fd) == '142':
+                raise OSError(errno.EIO, 'test')
+            if req == L.DRM_IOCTL_MODE_ATOMIC:
+                return 0                                  # still master
+            return real(fd, req, arg)
+        with Patch(L.fcntl, ioctl=ioctl):
+            _within(_as_controller(o), lambda: o.ReleaseDevice(*DRM, sender=':1.1'))
+            r.co.on_release(); spin(0.6)
+            r.fg[0] = 3
+            r.co.on_acquire()
+            r.co.on_release(); spin(0.6)
+            r.fg[0] = 2
+            del r.log[:]
+            r.co.on_acquire()
+        owed = [d for d in r.co.obligations.security() if d['kind'] == 'drop_master']
+        check('ReleaseDevice: a released DRM fd that stayed master is never resumed, its obligation kept',
+              ('142', 'SET_MASTER') not in r.log and DRM not in o.live and owed, repr((r.log, owed)))
+    finally:
+        r.close()
+
+
+def test_registered_active_flag_settled_by_coordinator():
+    r = Rig([('144', 1001, 2), ('145', 1002, 3)], fg=2)
+    try:
+        r.start('144')
+        r.reg.sessions['145'].active = True        # ACTIVE=1 from its state file
+        r.co.on_release(); spin(0.6)
+        r.fg[0] = 4                                # a VT nobody owns
+        r.co.on_acquire()
+        check('active: a session the coordinator did not activate does not stay Active',
+              not r.reg.sessions['145'].active and not r.reg.sessions['144'].active)
+    finally:
+        r.close()
+
+
+def test_teardown_keeps_shared_vt_mediated():
+    r = Rig([('146', 1001, 2), ('147', 1001, 2)], fg=2)
+    try:
+        r.start('146')
+        a, b = r.reg.sessions['146'], r.reg.sessions['147']
+        if b.vt_fd is None:
+            b.vt_fd = r._fd('147-vt')
+        if a.vt_fd is None:
+            a.vt_fd = r._fd('146-vt')
+        del r.log[:]
+        a._teardown_vt_mediation()
+        check('VT: one session\'s teardown leaves a VT another session still mediates in VT_PROCESS',
+              not [e for e in r.log if e[1] == 'SETMODE'] and a.vt_fd is None, repr(r.log))
+    finally:
+        r.close()
+
+
 def test_target_versions_parse():
     check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
           L.target_handoff_versions(_target({1, 2})) == {1, 2}
@@ -1925,6 +2036,12 @@ TESTS = [
     test_adopted_active_session_paused_device_resumed,
     test_hung_up_vt_fd_reopened,
     test_reopened_vt_restores_lost_mediation,
+    test_unplugged_device_obligations_resolve,
+    test_own_grant_clears_own_revoke_obligation,
+    test_vanished_acl_node_does_not_abort_retry,
+    test_released_drm_never_resumed,
+    test_registered_active_flag_settled_by_coordinator,
+    test_teardown_keeps_shared_vt_mediated,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,

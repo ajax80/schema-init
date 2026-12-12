@@ -801,8 +801,8 @@ class Obligations:
     def add_drop_master(self, sid, key):
         self._master.add((sid, tuple(key)))
 
-    def resolve_master_for(self, sid):
-        self._master = {m for m in self._master if m[0] != sid}
+    def resolve_master_for(self, sid, keep=()):
+        self._master = {m for m in self._master if m[0] != sid or m[1] in keep}
 
     def add_work(self, gen, kind, sid, target):
         self._work.append({'gen': gen, 'kind': kind, 'sid': sid, 'target': target})
@@ -840,7 +840,7 @@ class Obligations:
         """Retry every security obligation once; `lookup(sid)` is the live
         session or None. Returns True while anything is left."""
         by_uid = {}
-        for u, n in self._acl:
+        for u, n in list(self._acl):
             if not os.path.exists(n):
                 self._acl.discard((u, n))
             else:
@@ -876,6 +876,13 @@ class Obligations:
             fd = sess.devices.get(key) if sess is not None else None
             if fd is None or drm_drop_master(fd).ok or drm_is_master(fd) is False:
                 self._master.discard((sid, key))
+                if sess is not None and key in sess.released:
+                    sess.released.discard(key)
+                    sess.devices.pop(key, None)
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
         return not self.empty()
 
     def to_json(self):
@@ -973,7 +980,11 @@ class SeatAuth:
                    if n not in withhold]
         failed = setfacl_batch('grant', uid, targets, deadline)
         landed = self.granted.setdefault(uid, set())
-        landed.update(n for n in targets if n not in failed)
+        for n in targets:
+            if n not in failed:
+                landed.add(n)
+                # a revoke of this uid still owed here would strip it again
+                self.obligations.resolve_acl_revoke(uid, n)
         return failed
 
     def node_for(self, key):
@@ -1483,12 +1494,17 @@ def drm_set_master(fd):
     return _ioctl_outcome('SET_MASTER', fd, DRM_IOCTL_SET_MASTER)
 
 
+# ENODEV: the device is unplugged (DRM, evdev) or this evdev fd is already
+# revoked. Either way the fd can't reach the hardware: inert, as wanted. Kept
+# a failure, an unplug would leave an obligation that never resolves.
 def drm_drop_master(fd):
-    return _ioctl_outcome('DROP_MASTER', fd, DRM_IOCTL_DROP_MASTER)
+    r = _ioctl_outcome('DROP_MASTER', fd, DRM_IOCTL_DROP_MASTER)
+    return OK if r.errno == errno.ENODEV else r
 
 
 def evdev_revoke(fd):
-    return _ioctl_outcome('EVIOCREVOKE', fd, EVIOCREVOKE)
+    r = _ioctl_outcome('EVIOCREVOKE', fd, EVIOCREVOKE)
+    return OK if r.errno == errno.ENODEV else r
 
 
 def drm_is_master(fd):
@@ -1497,7 +1513,7 @@ def drm_is_master(fd):
         fcntl.ioctl(fd, DRM_IOCTL_MODE_ATOMIC, req)
         return True
     except OSError as e:
-        if e.errno == errno.EACCES:
+        if e.errno in (errno.EACCES, errno.ENODEV):
             return False
         # past the master gate: the handler's own refusal of an empty commit
         if e.errno in (errno.EINVAL, errno.EOPNOTSUPP):
@@ -1530,6 +1546,7 @@ class Login1Session(dbus.service.Object):
         # (major, minor) -> fd, or None: revoked and closed, still taken, reopened at acquire
         self.devices = {}
         self.isolation_failed = set()
+        self.released = set()   # DRM the client released that is still master: never resumed
         self.live = set()           # keys resumed (DRM master held / evdev fd live)
         self.coordinator = coordinator
         # Unique bus name of the session's controller (TakeControl). Only it
@@ -1577,6 +1594,7 @@ class Login1Session(dbus.service.Object):
 
         live = {tuple(k) for k in state.get('live') or ()}
         self.isolation_failed = {tuple(k) for k in state.get('isolation_failed') or ()}
+        self.released = {tuple(k) for k in state.get('released') or ()}
         for key, fd in (state.get('devices') or {}).items():
             try:
                 major, minor = (int(p) for p in key.split(':'))
@@ -1794,9 +1812,14 @@ class Login1Session(dbus.service.Object):
     def _teardown_vt_mediation(self):
         if self.vt_fd is None:
             return
+        co = self.coordinator
+        shared = co is not None and any(
+            o is not self and o.vt_fd is not None and o.vtnr == self.vtnr
+            for o in co.registry.sessions.values())
         try:
-            fcntl.ioctl(self.vt_fd, VT_SETMODE,
-                        struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
+            if not shared:      # VT_AUTO here would unmediate the session still on it
+                fcntl.ioctl(self.vt_fd, VT_SETMODE,
+                            struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
         except Exception as e:
             print(f"login1-stub: restoring VT_AUTO failed: {e}", file=sys.stderr)
         try:
@@ -2051,6 +2074,7 @@ class Login1Session(dbus.service.Object):
                 self.coordinator.registry.schedule_recovery()
             elif key[0] == DRM_MAJOR and ob is not None:
                 ob.add_drop_master(self.sid, key)     # retried on the fd kept here
+                self.released.add(key)
                 self.coordinator.registry.schedule_recovery()
             else:
                 self.isolation_failed.add(key)
@@ -2399,6 +2423,7 @@ class SessionRegistry:
                 if co.is_stable():
                     try:
                         co.on_fg_changed(co.read_fg())
+                        co._settle_active()
                     except Exception as e:
                         print(f"login1-stub: VT converge failed: {e!r}", file=sys.stderr)
         self._write_derived()
@@ -2994,7 +3019,7 @@ class VTTransitionCoordinator:
         self.auth.adopt_owner(uid)
         if incoming.vt_fd is not None:
             self._reldisp(incoming.vt_fd, VT_ACKACQ)
-        self.obligations.resolve_master_for(incoming.sid)
+        self.obligations.resolve_master_for(incoming.sid, keep=incoming.released)
         for key in _drm_first(incoming.devices):
             if not self._still(fg):
                 return self._restart(incoming, _restarts)
@@ -3065,7 +3090,7 @@ class VTTransitionCoordinator:
     # granted to this uid, with no other user's unresolved obligation on it,
     # and whose own step (SET_MASTER / fresh open) succeeded.
     def _ready_device(self, s, key, gen):
-        if key in s.live:
+        if key in s.live or key in s.released:
             return
         node = self.auth.node_for(key)
         uid = s.record.uid
@@ -3125,7 +3150,15 @@ class VTTransitionCoordinator:
         for key in _drm_first(a.devices):
             self._ready_device(a, key, self.gen)
 
+    # A session's ACTIVE= comes from its state file at registration; only the
+    # coordinator decides who is active on its seat.
+    def _settle_active(self):
+        for o in list(self.registry.sessions.values()):
+            if o.record.seat == self.seat_id and o is not self.active and o.active:
+                o._set_active(False)
+
     def _publish(self):
+        self._settle_active()
         reg = self.registry
         reg._write_derived()
         if reg.seat is not None and reg.seat.seat_id == self.seat_id:
@@ -4998,6 +5031,7 @@ def _session_state(o):
         'devices': {f"{maj}:{mn}": fd for (maj, mn), fd in o.devices.items()},
         'live': [list(k) for k in sorted(o.live)],
         'isolation_failed': [list(k) for k in sorted(o.isolation_failed)],
+        'released': [list(k) for k in sorted(o.released)],
         'vt_fd': o.vt_fd,
     }
 
@@ -5083,7 +5117,7 @@ def handoff_blob(registry):
     if holder is not None:
         legacy = _session_state(holder)
         legacy['devices'] = {k: fd for k, fd in legacy['devices'].items() if fd is not None}
-        for k in ('live', 'isolation_failed'):
+        for k in ('live', 'isolation_failed', 'released'):
             legacy.pop(k)
         if legacy['vt_fd'] is None:
             legacy.pop('vt_fd')
@@ -5098,7 +5132,7 @@ def legacy_safe(registry):
         return False, '%d sessions hold devices or control' % len(holders)
     if any(fd is None for o in holders for fd in o.devices.values()):
         return False, 'a revoked device placeholder'
-    if any(o.isolation_failed for o in registry.sessions.values()):
+    if any(o.isolation_failed or o.released for o in registry.sessions.values()):
         return False, 'an unrevoked input device'
     for c in registry.coordinators.values():
         if not c.obligations.empty():
