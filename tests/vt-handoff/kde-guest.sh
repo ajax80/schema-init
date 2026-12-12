@@ -44,6 +44,11 @@ setup)
       /usr/local/bin/schema-dbus-session-run.sh /usr/local/bin/plasma-session-start.sh \
       </dev/null >/tmp/bob-session.log 2>&1 &
     for _ in $(seq 60); do [ -S /run/user/$U/wayland-0 ] && break; sleep 1; done
+    k=$(pgrep -u bob -x kwin_wayland | head -1)
+    if [ -z "$k" ] || tr '\0' '\n' < /proc/$k/environ | grep -q '^SUDO_'; then
+        echo "ENV-FAIL: bob's session has no kwin or inherited SUDO_* (not a login's environment)"
+        exit 1
+    fi
     echo "bob: VT $BVT, kwin $(pgrep -u bob -x kwin_wayland), fg $(cat /sys/class/tty/tty0/active)"
     ;;
 konsoles)

@@ -47,6 +47,7 @@ else
 fi
 g 'cat > /tmp/kde-guest.sh' < "$HERE/kde-guest.sh"
 root env TRACE="${TRACE:-}" bash /tmp/kde-guest.sh setup | tee "$OUT/setup.txt"
+grep -q '^ENV-FAIL' "$OUT/setup.txt" && { echo "FAIL: setup — see $OUT/setup.txt"; exit 1; }
 # first login (plasmashell, Welcome Center) on llvmpipe saturates the guest
 sleep 120
 root bash /tmp/kde-guest.sh konsoles

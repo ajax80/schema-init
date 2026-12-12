@@ -2051,6 +2051,63 @@ def test_adopted_vt_keeps_pending_switch():
         r.close()
 
 
+def test_kcmp_failure_never_merges_files():
+    # Charles r2: if equivalence can't be established, keep both references
+    me = os.getpid()
+    a = os.open('/dev/null', os.O_RDWR)
+    b = os.dup(a)
+    real = L._KCMP_NR
+    try:
+        L._KCMP_NR = 9999                          # ENOSYS from the kernel
+        enosys = L._kcmp_file(me, a, me, b)
+        ob = L.Obligations()
+        ob.add_drop_master('43', (226, 0), a)
+        ob.add_drop_master('43', (226, 0), b)
+        kept = len([d for d in ob.security() if d['kind'] == 'drop_master'])
+        held = L.drm_file_held_elsewhere(a)
+        L._KCMP_NR = None                          # arch without kcmp
+        noarch = L._kcmp_file(me, a, me, b)
+    finally:
+        L._KCMP_NR = real
+    check('kcmp ENOSYS or no syscall: equivalence unknown, never "the same" nor "different"',
+          enosys is None and noarch is None, repr((enosys, noarch)))
+    check('kcmp failing: two references to one file are both kept as obligations',
+          kept == 2, repr(kept))
+    check('kcmp failing: an fd of the same device elsewhere counts as held (fail closed)', held)
+    if os.geteuid() != 0:
+        check('kcmp EPERM (a process we may not inspect): unknown', L._kcmp_file(me, a, 1, 0) is None)
+    os.close(a)
+    os.close(b)
+
+
+def test_master_probe_verifies_and_relinquishes():
+    calls = []
+
+    def opened(*key):
+        fd = os.open('/dev/null', os.O_RDWR)
+        calls.append(('open', fd))
+        return fd, L.OK
+
+    def run(answer):
+        del calls[:]
+        with Patch(L, open_device=opened, drm_is_master=lambda fd: answer,
+                   drm_drop_master=lambda fd: calls.append(('drop', fd)) or L.OK):
+            free = L.drm_master_free((226, 0))
+        fd = calls[0][1]
+        try:
+            os.fstat(fd)
+            closed = False
+        except OSError:
+            closed = True
+        return free, [c[0] for c in calls], closed
+    check('master probe: inconclusive leaves the obligation (not free), probe fd closed',
+          run(None) == (False, ['open'], True), repr(run(None)))
+    check('master probe: a fresh open that is not master means a master exists',
+          run(False) == (False, ['open'], True), repr(run(False)))
+    check('master probe: verified master is relinquished before the fd is closed',
+          run(True) == (True, ['open', 'drop'], True), repr(run(True)))
+
+
 def test_target_versions_parse():
     check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
           L.target_handoff_versions(_target({1, 2})) == {1, 2}
@@ -2217,6 +2274,8 @@ TESTS = [
     test_drop_master_obligation_keeps_every_file,
     test_unadopted_failed_revoke_becomes_obligation,
     test_adopted_vt_keeps_pending_switch,
+    test_kcmp_failure_never_merges_files,
+    test_master_probe_verifies_and_relinquishes,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,
