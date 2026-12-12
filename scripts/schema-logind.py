@@ -1521,6 +1521,21 @@ def drm_is_master(fd):
         return None
 
 
+# Debug tracing of every device step of a VT transition, for timing a stall
+# against the compositor's log: one line per step, CLOCK_BOOTTIME (what Qt's
+# %{time boot} uses) and the generation. On when this root-owned file exists at
+# startup; a file, not an env var, because a HUP re-exec can't add env.
+TRACE_FILE = '/run/schema-logind-trace'
+TRACE = os.path.exists(TRACE_FILE)
+
+
+def vtrace(gen, sid, key, what):
+    if TRACE:
+        dev = f" dev={key[0]}:{key[1]}" if key else ""
+        print(f"login1-stub: TRACE t={time.clock_gettime(time.CLOCK_BOOTTIME):.6f} "
+              f"gen={gen} sid={sid}{dev} {what}", flush=True)
+
+
 def open_vt(vtnr):
     return os.open(f'/dev/tty{vtnr}', os.O_RDWR | os.O_NOCTTY)
 
@@ -2842,12 +2857,14 @@ class VTTransitionCoordinator:
             fd = d.devices.get(key)
             if key[0] == DRM_MAJOR:
                 r = drm_drop_master(fd)
+                vtrace(self.gen, d.sid, key, 'drop_master ' + ('ok' if r.ok else os.strerror(r.errno)))
                 if not r.ok:
                     print(f"login1-stub: DROP_MASTER failed on session {d.sid}: "
                           f"{os.strerror(r.errno)} — obligation", file=sys.stderr)
                     self.obligations.add_drop_master(d.sid, key)
             elif key[0] == INPUT_MAJOR and fd is not None:
                 r = evdev_revoke(fd)
+                vtrace(self.gen, d.sid, key, 'revoke ' + ('ok' if r.ok else os.strerror(r.errno)))
                 if r.ok:
                     os.close(fd)
                 else:
@@ -2862,6 +2879,7 @@ class VTTransitionCoordinator:
         # never races a device that is still live
         for key in _drm_first(paused):
             d.PauseDevice(dbus.UInt32(key[0]), dbus.UInt32(key[1]), kind)
+            vtrace(self.gen, d.sid, key, f'pause emitted ({kind})')
         d.live.clear()
         return paused
 
@@ -2892,6 +2910,7 @@ class VTTransitionCoordinator:
         self.gen += 1
         self.state, self.departing, self._from_vt = 'RELEASING', departing, fg
         print(f"login1-stub: VT release requested — session {departing.sid} leaves VT {fg}")
+        vtrace(self.gen, departing.sid, None, f'release VT {fg}')
         self._from_vt = fg or _session_vt(departing)
         self._arm_watchdog()
         departing.pending_acks = self._deactivate(departing, 'pause')
@@ -2908,10 +2927,13 @@ class VTTransitionCoordinator:
         if gen == self.gen and self.state == 'RELEASING':
             print(f"login1-stub: {len(self.departing.pending_acks)} device ack(s) missing — "
                   f"releasing anyway", file=sys.stderr)
+            vtrace(gen, self.departing.sid, None, 'ack deadline: ' +
+                   ','.join(f'{a}:{b}' for a, b in sorted(self.departing.pending_acks)))
             self._finish_release(gen)
         return False
 
     def on_ack(self, session, key):
+        vtrace(self.gen, session.sid, key, f'ack received (state {self.state})')
         if self.state != 'RELEASING' or session is not self.departing \
                 or key not in session.pending_acks:
             print(f"login1-stub: PauseDeviceComplete{key} outside a release — dropped")
@@ -3009,6 +3031,7 @@ class VTTransitionCoordinator:
             return self._restart(incoming, _restarts)
         print(f"login1-stub: VT {fg} acquired — session {incoming.sid} (uid "
               f"{incoming.record.uid})")
+        vtrace(gen, incoming.sid, None, f'acquire VT {fg}')
         uid = incoming.record.uid
         withhold = self.auth.withheld_for(uid)
         bad = self.auth.grant_uid(uid, time.monotonic() + ACL_STEP_BUDGET_S, withhold)
@@ -3028,6 +3051,7 @@ class VTTransitionCoordinator:
             return self._restart(incoming, _restarts)
         self.active = incoming
         incoming._set_active(True)
+        vtrace(gen, incoming.sid, None, 'active')
         self._publish()
         self.registry.schedule_recovery()
 
@@ -3098,11 +3122,14 @@ class VTTransitionCoordinator:
                 (node is not None and node not in self.auth.granted.get(uid, ())):
             self.obligations.add_work(gen, 'resume', s.sid, list(key))
             print(f"login1-stub: {key} for session {s.sid} withheld (not authorized yet)")
+            vtrace(gen, s.sid, key, 'withheld: ' + ('obligation conflict' if
+                   self.obligations.conflicts_device(s.sid, uid, key, node) else 'grant not landed'))
             return
         major, minor = key
         if major == DRM_MAJOR:
             fd = s.devices.get(key)
             r = drm_set_master(fd) if fd is not None else Outcome(False, errno.EBADF)
+            vtrace(gen, s.sid, key, 'set_master ' + ('ok' if r.ok else os.strerror(r.errno)))
             if not r.ok:
                 self.obligations.add_work(gen, 'set_master', s.sid, list(key))
                 print(f"login1-stub: SET_MASTER failed for session {s.sid}: "
@@ -3115,6 +3142,7 @@ class VTTransitionCoordinator:
                 os.close(old)
                 s.devices[key] = None
             fd, r = open_device(major, minor)
+            vtrace(gen, s.sid, key, 'reopen ' + ('ok' if r.ok else os.strerror(r.errno)))
             if not r.ok:
                 self.obligations.add_work(gen, 'reopen', s.sid, list(key))
                 print(f"login1-stub: reopening {key} failed: {os.strerror(r.errno)}",
@@ -3126,6 +3154,7 @@ class VTTransitionCoordinator:
         if fd is None:
             return
         s.ResumeDevice(dbus.UInt32(major), dbus.UInt32(minor), dbus.types.UnixFd(fd))
+        vtrace(gen, s.sid, key, f'resume emitted fd={fd}')
         s.live.add(key)
 
     def retry_work(self):

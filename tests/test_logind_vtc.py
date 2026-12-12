@@ -1886,6 +1886,26 @@ def test_teardown_keeps_shared_vt_mediated():
         r.close()
 
 
+def test_trace_names_every_device_step():
+    import contextlib, io
+    r = Rig([('150', 1001, 2), ('151', 1002, 3)], fg=2)
+    try:
+        r.start('150')
+        out = io.StringIO()
+        with Patch(L, TRACE=True), contextlib.redirect_stdout(out):
+            r.co.on_release(); spin(0.6)
+            r.fg[0] = 3
+            r.co.on_acquire()
+        lines = [l for l in out.getvalue().splitlines() if 'TRACE' in l]
+        want = ['sid=150 dev=226:0 drop_master ok', 'sid=150 dev=226:0 pause emitted',
+                'sid=151 dev=226:0 set_master ok', 'sid=151 dev=226:0 resume emitted fd=']
+        check('trace: one boottime-stamped line per device step, with the generation (Troy/Claire plan)',
+              all(any(w in l for l in lines) for w in want)
+              and all(' t=' in l and ' gen=' in l for l in lines), '\n'.join(lines))
+    finally:
+        r.close()
+
+
 def test_target_versions_parse():
     check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
           L.target_handoff_versions(_target({1, 2})) == {1, 2}
@@ -2046,6 +2066,7 @@ TESTS = [
     test_released_drm_never_resumed,
     test_registered_active_flag_settled_by_coordinator,
     test_teardown_keeps_shared_vt_mediated,
+    test_trace_names_every_device_step,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,
