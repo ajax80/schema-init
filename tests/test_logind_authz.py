@@ -318,7 +318,8 @@ def session(uid, controller=None, unknown=False, alive=(), owner=1000, composito
     rec = m.SessionRecord("1", {"UID": str(owner)} if owner is not None else None,
                           synthesised=owner is None)
     o = types.SimpleNamespace(_connection=Bus(uid, alive), controller=controller,
-                              controller_unknown=unknown, devices={}, vtnr=1, record=rec)
+                              controller_unknown=unknown, devices={}, vtnr=1, record=rec,
+                              coordinator=None, isolation_failed=set())
     o._setup_vt_mediation = o._teardown_vt_mediation = lambda: None
     o._require_controller = lambda snd, what: S._require_controller(o, snd, what)
     o._controller_alive = lambda: S._controller_alive(o)

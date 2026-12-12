@@ -25,6 +25,7 @@ import socket
 import pwd
 import glob
 import errno
+import collections
 
 def read_file_line(path):
     try:
@@ -332,6 +333,7 @@ ACTIVE_VT_PATH = os.environ.get('SCHEMA_LOGIND_ACTIVE_VT', '/sys/class/tty/tty0/
 VT_POLL_MS = 250
 DRM_MAJOR = 226
 VT_ACTIVATE = 0x5606
+VT_GETMODE = 0x5601
 VT_SETMODE = 0x5602
 VT_RELDISP = 0x5605
 VT_AUTO = 0
@@ -340,6 +342,14 @@ VT_ACKACQ = 2
 VT_RELEASE_ACK_MS = 500
 DRM_IOCTL_SET_MASTER = 0x641E
 DRM_IOCTL_DROP_MASTER = 0x641F
+# master-only ioctl: EACCES = not master, EINVAL (magic 0) = master (libdrm drmIsMaster)
+# DRM_IOCTL_MODE_ATOMIC is DRM_MASTER-gated: a TEST_ONLY commit of nothing has
+# no effect, and the gate's EACCES is the one reliable "not master" answer.
+# AUTH_MAGIC is not: on 6.19 it succeeds on a fd that isn't master.
+DRM_IOCTL_MODE_ATOMIC = 0xC03864BC
+DRM_MODE_ATOMIC_TEST_ONLY = 0x0100
+EVIOCREVOKE = 0x40044591
+INPUT_MAJOR = 13
 SESSION_IFACE = 'org.freedesktop.login1.Session'
 SEAT_IFACE = 'org.freedesktop.login1.Seat'
 MANAGER_IFACE = 'org.freedesktop.login1.Manager'
@@ -676,25 +686,480 @@ def uaccess_seat_nodes(seat_id='seat0'):
     return out
 
 
-def apply_uaccess_acl(nodes, new_uid, revoke=()):
-    """Grant the active user rw on each node and revoke the previous user's —
-    the setfacl half of devnode_acl_all. Non-fatal per node: a device that
-    vanished mid-scan must not abort the rest."""
-    # new_uid None = revoke-only (nobody active). Failed nodes are returned so
-    # the caller retries them instead of caching them as granted.
+ACL_STEP_BUDGET_S = 1.0
+ACL_CHUNK = 64      # nodes per setfacl call, far under ARG_MAX
+
+
+def _setfacl(args, deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False
+    try:
+        return subprocess.run(['setfacl'] + args, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=left).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# Does `node`'s access ACL have an entry for `uid`? None when it can't be read:
+# callers treat that as "may have one" and fail closed.
+def acl_has_uid(node, uid):
+    try:
+        raw = os.getxattr(node, 'system.posix_acl_access')
+    except OSError as e:
+        return False if e.errno == errno.ENODATA else None
+    for off in range(4, len(raw) - 7, 8):
+        tag, _perm, ident = struct.unpack_from('<HHI', raw, off)
+        if tag == 0x02 and ident == uid:        # ACL_USER
+            return True
+    return False
+
+
+# One ACL step = one absolute deadline: every subprocess gets only what's left,
+# so a hung or slow setfacl can't hold a VT switch past the budget. A failed
+# batch falls back to per-node calls to name exactly the nodes that failed;
+# whatever the budget doesn't reach counts as failed.
+def setfacl_batch(op, uid, nodes, deadline):
+    spec = ['-m', 'u:%d:rw' % uid] if op == 'grant' else ['-x', 'u:%d' % uid]
     failed = []
-    for n in nodes:
-        rc = 0
-        if new_uid is not None:
-            rc |= subprocess.run(['setfacl', '-m', 'u:%d:rw' % new_uid, n],
-                                 stderr=subprocess.DEVNULL).returncode
-        for u in revoke:
-            if u != new_uid:
-                rc |= subprocess.run(['setfacl', '-x', 'u:%d' % u, n],
-                                     stderr=subprocess.DEVNULL).returncode
-        if rc:
-            failed.append(n)
+    for i in range(0, len(nodes), ACL_CHUNK):
+        chunk = nodes[i:i + ACL_CHUNK]
+        if _setfacl(spec + chunk, deadline):
+            continue
+        for n in chunk:
+            if not _setfacl(spec + [n], deadline):
+                failed.append(n)
     return failed
+
+
+FAST_RETRY_MS = 100
+FAST_RETRY_WINDOW_S = 5.0
+
+
+# Does any process of `uid` (None: of anyone) hold an open fd on char device `key`? Only asked
+# for an evdev obligation that lost its fd across a re-exec, which should not
+# happen at all, so the /proc walk never runs on a healthy box.
+_KCMP_NR = {'x86_64': 312, 'aarch64': 272, 'armv7l': 378, 'armv6l': 378}.get(os.uname().machine)
+_KCMP_FILE = 0
+
+
+def _kcmp_file(pid1, fd1, pid2, fd2):
+    """True/False: same open file description; None: can't tell."""
+    if _KCMP_NR is None:
+        return None
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    r = libc.syscall(_KCMP_NR, pid1, pid2, _KCMP_FILE, fd1, fd2)
+    return None if r < 0 else r == 0
+
+
+# Does any fd but `fd` itself refer to the same drm open file? kcmp() answers
+# for every driver (virtio-gpu has no drm-client-id in fdinfo). Unknown counts
+# as held: fail closed.
+def drm_file_held_elsewhere(fd):
+    try:
+        want = os.fstat(fd).st_rdev
+    except OSError:
+        return True
+    me = os.getpid()
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            fds = os.listdir(f'/proc/{pid}/fd')
+        except OSError:
+            continue
+        for f in fds:
+            if int(pid) == me and int(f) == fd:
+                continue
+            try:
+                if os.stat(f'/proc/{pid}/fd/{f}').st_rdev != want:
+                    continue
+            except OSError:
+                continue
+            same = _kcmp_file(me, fd, int(pid), int(f))
+            if same is None or same:
+                return True
+    return False
+
+
+# Kernel evidence that no file holds master on the card: a fresh open becomes
+# master only when none does (drm_master_open). Ours is let go at once.
+def drm_master_free(key):
+    fd, _ = open_device(*key)
+    if fd is None:
+        return False
+    try:
+        free = drm_is_master(fd) is True
+        if free:
+            drm_drop_master(fd)
+        return free
+    finally:
+        os.close(fd)
+
+
+def rdev_held_by_uid(uid, key):
+    want = os.makedev(*key)
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            if uid is not None and os.stat('/proc/' + pid).st_uid != uid:
+                continue
+            fds = os.listdir('/proc/%s/fd' % pid)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                st = os.stat('/proc/%s/fd/%s' % (pid, fd))
+            except OSError:
+                continue
+            if stat.S_ISCHR(st.st_mode) and st.st_rdev == want:
+                return True
+    return False
+
+
+class Obligations:
+    """A seat's security obligations and its pending work.
+
+    Obligations (a revoke that did not land) are kept until verified
+    resolved, across generations, session end and re-exec: never dropped to
+    make progress. Pending work (a grant, SET_MASTER, reopen or resume still
+    owed to the incoming session) is bound to the generation that wanted it
+    and dropped as soon as ownership moves on."""
+
+    def __init__(self):
+        self._acl = set()       # (uid, node)
+        self._evdev = {}        # (sid, key) -> [fd we own and must revoke, or None (lost)]
+        self._evdev_uid = {}    # (sid, key) -> uid of the session whose client held it
+        # (sid, key) -> [our own dup of each drm file DROP_MASTER failed on, or
+        # None: lost]. Owned, so the session ending or closing its copy can't
+        # discard the evidence the obligation needs.
+        self._master = {}
+        self._master_uid = {}
+        self._work = []         # {'gen', 'kind', 'sid', 'target'}
+
+    def add_acl_revoke(self, uid, node):
+        self._acl.add((uid, node))
+
+    def resolve_acl_revoke(self, uid, node):
+        self._acl.discard((uid, node))
+
+    def acl_revokes(self):
+        return set(self._acl)
+
+    # The obligation takes ownership of the fd: the session forgets it (its
+    # device becomes None) so a retake or session end can't close it before
+    # the revoke lands.
+    # One entry per client: closing an earlier unrevoked fd is not a revoke
+    # while the compositor still holds its dup.
+    def add_evdev_revoke(self, sid, key, fd, uid=None):
+        k = (sid, tuple(key))
+        self._evdev_uid[k] = uid
+        fds = self._evdev.setdefault(k, [])
+        if fd is None or fd not in fds:
+            fds.append(fd)
+
+    def add_drop_master(self, sid, key, fd=None, uid=None):
+        k = (sid, tuple(key))
+        held = self._master.setdefault(k, [])
+        self._master_uid[k] = uid
+        if fd is None:
+            if not held:
+                held.append(None)
+            return
+        me = os.getpid()
+        if any(f is not None and _kcmp_file(me, f, me, fd) for f in held):
+            return
+        try:
+            own = os.dup(fd)
+            os.set_inheritable(own, False)
+        except OSError:
+            own = None
+        if own is not None or None not in held:
+            held.append(own)
+
+    def _drop_master_entry(self, k):
+        for own in self._master.pop(k, ()):
+            if own is not None:
+                try:
+                    os.close(own)
+                except OSError:
+                    pass
+        self._master_uid.pop(k, None)
+
+    def resolve_master_for(self, sid, keep=()):
+        for k in [k for k in self._master if k[0] == sid and k[1] not in keep]:
+            self._drop_master_entry(k)
+
+    def add_work(self, gen, kind, sid, target):
+        self._work.append({'gen': gen, 'kind': kind, 'sid': sid, 'target': target})
+
+    def drop_stale_work(self, gen):
+        self._work = [w for w in self._work if w['gen'] >= gen]
+
+    def drop_work_for(self, sid):
+        self._work = [w for w in self._work if w['sid'] != sid]
+
+    def work(self):
+        return list(self._work)
+
+    def security(self):
+        out = [{'kind': 'acl_revoke', 'uid': u, 'node': n} for u, n in sorted(self._acl)]
+        out += [{'kind': 'evdev_revoke', 'sid': sid, 'key': list(k), 'fd': fd,
+                 'uid': self._evdev_uid.get((sid, k))}
+                for (sid, k), fds in sorted(self._evdev.items()) for fd in fds]
+        out += [{'kind': 'drop_master', 'sid': sid, 'key': list(k), 'fd': fd,
+                 'uid': self._master_uid.get((sid, k))}
+                for (sid, k), fds in sorted(self._master.items()) for fd in fds]
+        return out
+
+    def conflicts_device(self, sid, uid, key, node):
+        key = tuple(key)
+        if any(u != uid and n == node for u, n in self._acl):
+            return True
+        if any(s != sid and k == key for s, k in self._evdev):
+            return True
+        return any(s != sid and k == key for s, k in self._master)
+
+    def empty(self):
+        return not (self._acl or self._evdev or self._master)
+
+    def retry(self, lookup, auth):
+        """Retry every security obligation once; `lookup(sid)` is the live
+        session or None. Returns True while anything is left."""
+        by_uid = {}
+        for u, n in list(self._acl):
+            if not os.path.exists(n):
+                self._acl.discard((u, n))
+            else:
+                by_uid.setdefault(u, []).append(n)
+        if by_uid:
+            deadline = time.monotonic() + ACL_STEP_BUDGET_S
+            for u, nodes in by_uid.items():
+                bad = set(setfacl_batch('revoke', u, sorted(nodes), deadline))
+                for n in nodes:
+                    if n not in bad or acl_has_uid(n, u) is False:
+                        self._acl.discard((u, n))
+                        if auth is not None:
+                            auth.granted.get(u, set()).discard(n)
+        for (sid, key), fds in list(self._evdev.items()):
+            uid = self._evdev_uid.get((sid, key))
+            left = []
+            for fd in fds:
+                if fd is None:
+                    # Lost across a re-exec: nothing left to revoke with. Fail
+                    # closed: it stands while any process of that uid (or, uid
+                    # unknown, anyone) still has the device open.
+                    if lookup(sid) is not None or rdev_held_by_uid(uid, key):
+                        left.append(fd)
+                elif evdev_revoke(fd).ok:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                else:
+                    left.append(fd)
+            if left:
+                self._evdev[(sid, key)] = left
+            else:
+                del self._evdev[(sid, key)]
+                self._evdev_uid.pop((sid, key), None)
+        for (sid, key), fds in list(self._master.items()):
+            sess = lookup(sid)
+            left = []
+            for own in fds:
+                if own is not None:
+                    if drm_drop_master(own).ok or drm_is_master(own) is False:
+                        os.close(own)
+                        continue
+                    if sess is not None or drm_file_held_elsewhere(own):
+                        left.append(own)
+                        continue
+                    # no fd table holds it but ours; a file in flight over
+                    # SCM_RIGHTS is in none, so let it go and ask the kernel
+                    os.close(own)
+                left.append(None)
+            if None in left and drm_master_free(key):
+                left = [f for f in left if f is not None]
+            if left:
+                self._master[(sid, key)] = left
+                continue
+            self._drop_master_entry((sid, key))
+            fd = sess.devices.get(key) if sess is not None else None
+            if sess is not None and key in sess.released:
+                sess.released.discard(key)
+                sess.devices.pop(key, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        return not self.empty()
+
+    def to_json(self):
+        return self.security()
+
+    @classmethod
+    def from_json(cls, blob, fd_check=None):
+        fd_check = fd_check or fd_matches_device
+        ob = cls()
+        for d in blob or ():
+            kind = d.get('kind')
+            if kind == 'acl_revoke':
+                ob._acl.add((int(d['uid']), d['node']))
+            elif kind in ('evdev_revoke', 'drop_master'):
+                key = tuple(int(x) for x in d['key'])
+                fd = d.get('fd')
+                if fd is not None and fd_check(fd, *key):
+                    os.set_inheritable(fd, False)
+                else:
+                    fd = None
+                k = (str(d['sid']), key)
+                uid = int(d['uid']) if d.get('uid') is not None else None
+                if kind == 'evdev_revoke':
+                    ob._evdev.setdefault(k, []).append(fd)
+                    ob._evdev_uid[k] = uid
+                else:
+                    ob._master.setdefault(k, []).append(fd)
+                    ob._master_uid[k] = uid
+        return ob
+
+
+class SeatAuth:
+    """Ordered, bounded uaccess ACL steps for one seat. It never picks the
+    user: the caller says who owns the seat (the coordinator)."""
+
+    def __init__(self, seat_id):
+        self.seat_id = seat_id
+        self.obligations = Obligations()
+        self.granted = {}       # uid -> nodes whose grant landed
+        self.owner = None       # uid the seat's nodes were last granted to
+        self.fp = {}            # node -> (ino, mtime_ns) as last granted
+        self.retry = None       # (uid, monotonic) earliest retry after a failed step
+        self._nodes = None
+        self._udev_mtime = None
+        self.enum_at = 0
+        self.enum_due = None
+
+    # Every udev DB write wakes a sync (up to 50/s in a storm); a full
+    # enumeration can fall through to an os.walk of /dev, so it is held to
+    # the old 4 Hz and the deadline owes the last one.
+    def nodes(self):
+        try:
+            udev_mtime = os.stat(UDEV_DATA_DIR).st_mtime_ns
+        except OSError:
+            udev_mtime = None
+        now = time.monotonic()
+        if self._nodes is None:
+            stale = True
+        elif udev_mtime != self._udev_mtime:
+            due = self.enum_at + UACCESS_ENUM_GAP_S
+            stale = now >= due
+            if not stale:
+                self.enum_due = due
+        else:
+            stale = False
+        if stale:
+            self._nodes = uaccess_seat_nodes(self.seat_id)
+            self._udev_mtime = udev_mtime
+            self.enum_at = now
+            self.enum_due = None
+        return self._nodes
+
+    def next_deadline(self):
+        due = [t for t in (self.enum_due, self.retry and self.retry[1]) if t]
+        return min(due) if due else None
+
+    def withheld_for(self, uid):
+        return {n for u, n in self.obligations.acl_revokes() if u != uid}
+
+    def revoke_uid(self, uid, deadline, nodes=None):
+        targets = sorted(set(self.nodes() if nodes is None else nodes)
+                         | self.granted.get(uid, set()))
+        failed = setfacl_batch('revoke', uid, targets, deadline)
+        for n in targets:
+            # a uid with no entry has nothing to revoke: a failure there is
+            # not an obligation, or it would withhold the node from everyone
+            if n in failed and acl_has_uid(n, uid) is not False:
+                self.obligations.add_acl_revoke(uid, n)
+            else:
+                self.obligations.resolve_acl_revoke(uid, n)
+                self.granted.get(uid, set()).discard(n)
+        if not self.granted.get(uid):
+            self.granted.pop(uid, None)
+        return failed
+
+    def grant_uid(self, uid, deadline, withhold=(), nodes=None):
+        targets = [n for n in (self.nodes() if nodes is None else nodes)
+                   if n not in withhold]
+        failed = setfacl_batch('grant', uid, targets, deadline)
+        landed = self.granted.setdefault(uid, set())
+        for n in targets:
+            if n not in failed:
+                landed.add(n)
+                # a revoke of this uid still owed here would strip it again
+                self.obligations.resolve_acl_revoke(uid, n)
+        return failed
+
+    def node_for(self, key):
+        want = os.makedev(*key)
+        for n in self.nodes():
+            try:
+                st = os.stat(n)
+            except OSError:
+                continue
+            if stat.S_ISCHR(st.st_mode) and st.st_rdev == want:
+                return n
+        return None
+
+    # The coordinator granted `uid` directly: record it as the owner, with
+    # the nodes that landed, so the next reconcile is a no-op.
+    def adopt_owner(self, uid):
+        self.owner = uid
+        landed = self.granted.get(uid, set())
+        self.fp = {n: sig for n, sig in _uaccess_fingerprint(self.nodes()).items()
+                   if n in landed}
+
+    def _resolve_vanished(self):
+        for u, n in self.obligations.acl_revokes():
+            if not os.path.exists(n):
+                self.obligations.resolve_acl_revoke(u, n)
+
+    def reconcile(self, active_uid):
+        """Bring the seat's ACLs to `active_uid` (None: nobody): revoke every
+        other uid first, then grant; on the same uid, only nodes that appeared
+        or were re-created (nvidia re-mknod, late coldplug, replug)."""
+        nodes = self.nodes()
+        self._resolve_vanished()
+        fp = _uaccess_fingerprint(nodes)
+        others = ({self.owner} | set(self.granted)
+                  | {u for u, _ in self.obligations.acl_revokes()}) - {None, active_uid}
+        if self.owner == active_uid and self.fp == fp and not others:
+            # a kept retry would hold a past deadline and a 4 Hz timer forever
+            self.retry = None
+            return
+        if self.retry and self.retry[0] == active_uid and time.monotonic() < self.retry[1]:
+            return
+        deadline = time.monotonic() + ACL_STEP_BUDGET_S
+        failed = []
+        for u in sorted(others):
+            failed += self.revoke_uid(u, deadline)
+        if active_uid is not None:
+            if self.owner != active_uid or others:
+                targets = list(fp)
+            else:
+                targets = [n for n, sig in fp.items() if self.fp.get(n) != sig]
+            bad = self.grant_uid(active_uid, deadline, self.withheld_for(active_uid), targets)
+            failed += bad
+            fp = {n: sig for n, sig in fp.items()
+                  if n not in bad and n not in self.withheld_for(active_uid)}
+        self.retry = (active_uid, time.monotonic() + UACCESS_RETRY_S) if failed else None
+        self.owner = active_uid
+        self.fp = fp if active_uid is not None else {}
+
+    def idle(self):
+        return (self.owner is None and not self.granted and self.retry is None
+                and self.obligations.empty())
 
 
 def _uaccess_fingerprint(nodes):
@@ -736,6 +1201,11 @@ def session_file_for(sid):
 # preserves every fd we mark inheritable. The device map travels through the
 # environment. Upgrading the bridge = `kill -HUP`, never `restart`.
 HANDOFF_ENV = 'SCHEMA_LOGIND_HANDOFF'
+# The handoff formats this build reads. Kept on one line of its own: the
+# running daemon greps it out of the file it is about to exec, so it can refuse
+# a downgrade that would lose state instead of attempting it. A build with this
+# line also restores the SIGUSR1/SIGUSR2 mask it inherits.
+HANDOFF_VERSIONS = {1, 2}
 TTY_MAJOR = 4
 SCRIPT_PATH = os.path.abspath(__file__)
 
@@ -861,9 +1331,7 @@ class SessionRecord:
             return self.data['STATE']
         # A synthesised record stands in for a session the legacy login script
         # created and never described. It is by definition the live one — the
-        # single-session bridge hardcoded active=True for exactly that reason,
-        # and starting it 'online' would leave on_vt_changed() with nothing to
-        # transition away from, so the first PauseDevice never fires.
+        # single-session bridge hardcoded active=True for exactly that reason.
         return 'active' if self.synthesised else 'online'
 
     @property
@@ -1103,14 +1571,113 @@ def vt_activate(vtnr):
         os.close(fd)
 
 
+Outcome = collections.namedtuple('Outcome', 'ok errno')
+OK = Outcome(True, 0)
+FAULTS_ENV = 'SCHEMA_LOGIND_FAULTS'
+
+
+# Test hook for the VM rig and unit tests: an errno to inject for a named
+# primitive. Re-read on every call so a rig can flip it live; production never
+# sets the env var.
+def fault(name):
+    path = os.environ.get(FAULTS_ENV)
+    if not path:
+        return 0
+    try:
+        with open(path) as f:
+            val = json.load(f).get(name)
+    except (OSError, ValueError, AttributeError):
+        return 0
+    if not val:
+        return 0
+    return getattr(errno, str(val), 0) or (int(val) if str(val).isdigit() else errno.EIO)
+
+
+def _ioctl_outcome(name, fd, req, arg=0):
+    err = fault(name)
+    if err:
+        return Outcome(False, err)
+    try:
+        fcntl.ioctl(fd, req, arg)
+        return OK
+    except OSError as e:
+        return Outcome(False, e.errno or errno.EIO)
+
+
+def drm_set_master(fd):
+    return _ioctl_outcome('SET_MASTER', fd, DRM_IOCTL_SET_MASTER)
+
+
+# ENODEV: the device is unplugged (DRM, evdev) or this evdev fd is already
+# revoked. Either way the fd can't reach the hardware: inert, as wanted. Kept
+# a failure, an unplug would leave an obligation that never resolves.
+def drm_drop_master(fd):
+    r = _ioctl_outcome('DROP_MASTER', fd, DRM_IOCTL_DROP_MASTER)
+    return OK if r.errno == errno.ENODEV else r
+
+
+def evdev_revoke(fd):
+    r = _ioctl_outcome('EVIOCREVOKE', fd, EVIOCREVOKE)
+    return OK if r.errno == errno.ENODEV else r
+
+
+def drm_is_master(fd):
+    req = bytearray(struct.pack('IIQQQQQQ', DRM_MODE_ATOMIC_TEST_ONLY, 0, 0, 0, 0, 0, 0, 0))
+    try:
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_ATOMIC, req)
+        return True
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.ENODEV):
+            return False
+        # past the master gate: the handler's own refusal of an empty commit
+        if e.errno in (errno.EINVAL, errno.EOPNOTSUPP):
+            return True
+        return None
+
+
+# Debug tracing of every device step of a VT transition, for timing a stall
+# against the compositor's log: one line per step, CLOCK_BOOTTIME (what Qt's
+# %{time boot} uses) and the generation. On when this root-owned file exists at
+# startup; a file, not an env var, because a HUP re-exec can't add env.
+TRACE_FILE = '/run/schema-logind-trace'
+TRACE = os.path.exists(TRACE_FILE)
+
+
+def vtrace(gen, sid, key, what):
+    if TRACE:
+        dev = f" dev={key[0]}:{key[1]}" if key else ""
+        print(f"login1-stub: TRACE t={time.clock_gettime(time.CLOCK_BOOTTIME):.6f} "
+              f"gen={gen} sid={sid}{dev} {what}", flush=True)
+
+
+def open_vt(vtnr):
+    return os.open(f'/dev/tty{vtnr}', os.O_RDWR | os.O_NOCTTY)
+
+
+def open_device(major, minor):
+    if major == INPUT_MAJOR:
+        err = fault('REOPEN')
+        if err:
+            return None, Outcome(False, err)
+    try:
+        return os.open(f"/dev/char/{major}:{minor}",
+                       os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK), OK
+    except OSError as e:
+        return None, Outcome(False, e.errno or errno.EIO)
+
+
 class Login1Session(dbus.service.Object):
-    def __init__(self, bus, record, handoff=None, reexec=False):
-        self.before_resume = None   # set by the registry: seat ACLs for this session
+    def __init__(self, bus, record, handoff=None, reexec=False, coordinator=None):
         self.record = record
         self.sid = record.sid
         self.path = session_path_for(self.sid)
         dbus.service.Object.__init__(self, bus, self.path)
+        # (major, minor) -> fd, or None: revoked and closed, still taken, reopened at acquire
         self.devices = {}
+        self.isolation_failed = set()
+        self.released = set()   # DRM the client released that is still master: never resumed
+        self.live = set()           # keys resumed (DRM master held / evdev fd live)
+        self.coordinator = coordinator
         # Unique bus name of the session's controller (TakeControl). Only it
         # gets device fds, as with real logind: with Yama ptrace_scope=1 a
         # same-uid process can't read the compositor's input, and handing it
@@ -1133,7 +1700,6 @@ class Login1Session(dbus.service.Object):
         self.active = record.active
         self.vt_fd = None
         self.pending_acks = set()
-        self.release_timer = None
         self.locked_hint = False
         self.idle_hint = False
         self.idle_since = 0
@@ -1155,14 +1721,22 @@ class Login1Session(dbus.service.Object):
         # a bridge older than controller tracking handed this over
         self.controller_unknown = not self.controller
 
+        live = {tuple(k) for k in state.get('live') or ()}
+        self.isolation_failed = {tuple(k) for k in state.get('isolation_failed') or ()}
+        self.released = {tuple(k) for k in state.get('released') or ()}
         for key, fd in (state.get('devices') or {}).items():
             try:
                 major, minor = (int(p) for p in key.split(':'))
             except ValueError:
                 continue
+            if fd is None:
+                self.devices[(major, minor)] = None     # revoked, reopened at acquire
+                continue
             if fd_matches_device(fd, major, minor):
                 os.set_inheritable(fd, False)
                 self.devices[(major, minor)] = fd
+                if (major, minor) in live or ('live' not in state and self.active):
+                    self.live.add((major, minor))   # still in use across the exec
             else:
                 # Cleared but deliberately NOT closed: we just established that
                 # this fd is not what the blob claimed, so we have no idea what
@@ -1184,11 +1758,16 @@ class Login1Session(dbus.service.Object):
             # and re-states the signal numbers; the signal handlers themselves did
             # NOT survive exec and must be re-armed or the next ctrl-alt-F<n>
             # would leave the kernel waiting for a VT_RELDISP nobody sends.
-            self._arm_vt_signals()
+            if self.coordinator is not None:
+                self.coordinator.arm_signals()
+            # Only if the mode was lost: VT_SETMODE resets the kernel's pending
+            # switch (vt_newvt), and one may have begun during the exec.
             mode = struct.pack('bbhhh', VT_PROCESS, 0,
                                signal.SIGUSR1, signal.SIGUSR2, 0)
             try:
-                fcntl.ioctl(self.vt_fd, VT_SETMODE, mode)
+                cur = struct.unpack('bbhhh', fcntl.ioctl(self.vt_fd, VT_GETMODE, bytes(8)))
+                if (cur[0], cur[2], cur[3]) != (VT_PROCESS, signal.SIGUSR1, signal.SIGUSR2):
+                    fcntl.ioctl(self.vt_fd, VT_SETMODE, mode)
             except Exception as e:
                 print(f"login1-stub: re-arming VT_SETMODE failed: {e}",
                       file=sys.stderr)
@@ -1199,61 +1778,6 @@ class Login1Session(dbus.service.Object):
         print(f"login1-stub: adopted handoff — VT {self.vtnr}, "
               f"{len(self.devices)} device(s), mediation "
               f"{'live' if self.vt_fd is not None else 'LOST'}, active={self.active}")
-
-    def reexec(self):
-        """Replace ourselves with a fresh interpreter, keeping fds and pid."""
-        if self.release_timer is not None or self.pending_acks:
-            # Master is already dropped and the kernel is blocked waiting for
-            # VT_RELDISP. Exec now and the new process has no pending release to
-            # answer: the switch never completes and the screen stays dark.
-            print("login1-stub: VT release in flight — deferring re-exec")
-            GLib.timeout_add(VT_RELEASE_ACK_MS, self._reexec_retry)
-            return
-
-        state = {
-            'sid': self.sid,
-            'vtnr': self.vtnr,
-            'active': self.active,
-            'locked_hint': self.locked_hint,
-            'idle_hint': self.idle_hint,
-            'idle_since': self.idle_since,
-            'controller': self.controller,
-            'devices': {f"{maj}:{minor}": fd
-                        for (maj, minor), fd in self.devices.items()},
-        }
-        keep = list(self.devices.values())
-        if self.vt_fd is not None:
-            state['vt_fd'] = self.vt_fd
-            keep.append(self.vt_fd)
-        # TakeDevice() opens O_CLOEXEC and Python marks its fds non-inheritable
-        # anyway (PEP 446), so without this every fd we are trying to save is
-        # closed by the exec itself.
-        for fd in keep:
-            os.set_inheritable(fd, True)
-
-        os.environ[HANDOFF_ENV] = json.dumps(state)
-        # PID 1 execs us as bare "python3" with no PATH, so Python cannot
-        # resolve its own binary and sys.executable is ''. /proc/self/exe is
-        # the interpreter regardless of how argv[0] was spelled.
-        interp = sys.executable or os.path.realpath('/proc/self/exe')
-        print(f"login1-stub: re-exec {SCRIPT_PATH} via {interp} — handing off "
-              f"{len(self.devices)} device(s) + VT {self.vtnr}")
-        sys.stdout.flush()
-        sys.stderr.flush()
-        try:
-            os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
-        except Exception as e:
-            # execv only returns on failure, and we are still the intact old
-            # process: undo the inheritable flags and carry on serving.
-            print(f"login1-stub: re-exec FAILED ({e}) — continuing on old code",
-                  file=sys.stderr)
-            os.environ.pop(HANDOFF_ENV, None)
-            for fd in keep:
-                os.set_inheritable(fd, False)
-
-    def _reexec_retry(self):
-        self.reexec()
-        return False
 
     # -- session-device handoff ---------------------------------------------
 
@@ -1271,15 +1795,16 @@ class Login1Session(dbus.service.Object):
 
     def _drm_master(self, major, fd, acquire):
         """Drop or reacquire DRM master on a taken device. No-op for non-DRM."""
-        if major != DRM_MAJOR:
-            return
-        req = DRM_IOCTL_SET_MASTER if acquire else DRM_IOCTL_DROP_MASTER
-        try:
-            fcntl.ioctl(fd, req, 0)
-            print(f"login1-stub: {'SET' if acquire else 'DROP'}_MASTER ok on fd={fd}")
-        except Exception as e:
-            print(f"login1-stub: {'SET' if acquire else 'DROP'}_MASTER failed on "
-                  f"fd={fd}: {e}", file=sys.stderr)
+        if major != DRM_MAJOR or fd is None:
+            return OK
+        r = drm_set_master(fd) if acquire else drm_drop_master(fd)
+        word = 'SET' if acquire else 'DROP'
+        if r.ok:
+            print(f"login1-stub: {word}_MASTER ok on fd={fd}")
+        else:
+            print(f"login1-stub: {word}_MASTER failed on fd={fd}: {os.strerror(r.errno)}",
+                  file=sys.stderr)
+        return r
 
     def _set_active(self, active):
         if self.active == active:
@@ -1337,12 +1862,13 @@ class Login1Session(dbus.service.Object):
 
     def shutdown(self):
         """Session is gone: drop mediation, close taken devices, leave the bus."""
-        self.before_resume = None
         try:
             self._teardown_vt_mediation()
         except Exception:
             pass
         for fd in list(self.devices.values()):
+            if fd is None:
+                continue
             try:
                 os.close(fd)
             except OSError:
@@ -1352,50 +1878,6 @@ class Login1Session(dbus.service.Object):
             self.remove_from_connection()
         except Exception:
             pass
-
-    def on_vt_changed(self, new_vt):
-        """Active VT moved. Pause or resume every device this session took."""
-        vtnr = self.vtnr if self.vtnr is not None else self.record.vtnr
-        if not vtnr or new_vt == 0:
-            return
-        should_be_active = (new_vt == vtnr)
-        if should_be_active == self.active:
-            return
-
-        if not should_be_active:
-            print(f"login1-stub: VT {new_vt} != session VT {vtnr} — pausing "
-                  f"{len(self.devices)} device(s)")
-            self._set_active(False)
-            for (major, minor), fd in self.devices.items():
-                self._drm_master(major, fd, acquire=False)
-                self.PauseDevice(dbus.UInt32(major), dbus.UInt32(minor), 'gone')
-        else:
-            print(f"login1-stub: VT {new_vt} == session VT {vtnr} — resuming "
-                  f"{len(self.devices)} device(s)")
-            # same ACL-before-resume order as _on_vt_acquire (Charles VT-03)
-            if self.before_resume is not None:
-                try:
-                    self.before_resume(new_vt)
-                except Exception as e:
-                    print(f"login1-stub: seat ACL before resume failed: {e!r}", file=sys.stderr)
-            for (major, minor), fd in self.devices.items():
-                self._drm_master(major, fd, acquire=True)
-                self.ResumeDevice(dbus.UInt32(major), dbus.UInt32(minor),
-                                  dbus.types.UnixFd(fd))
-            self._set_active(True)
-
-    def poll_active_vt(self):
-        # Only a fallback for when VT_PROCESS could not be set up. While a
-        # release is pending the sysfs VT has not moved yet, so polling would
-        # see "still my VT", decide the session is active and resume devices in
-        # the middle of handing them over.
-        if self.vt_fd is not None:
-            return True
-        try:
-            self.on_vt_changed(read_active_vt())
-        except Exception as e:
-            print(f"login1-stub: VT poll error: {e}", file=sys.stderr)
-        return True
 
     # -- VT_PROCESS mediation -----------------------------------------------
     #
@@ -1410,40 +1892,28 @@ class Login1Session(dbus.service.Object):
         if self.vtnr is None or self.vt_fd is not None:
             return
         try:
-            fd = os.open(f'/dev/tty{self.vtnr}', os.O_RDWR | os.O_NOCTTY)
+            fd = open_vt(self.vtnr)
         except Exception as e:
             print(f"login1-stub: VT mediation open failed: {e}", file=sys.stderr)
             return
         mode = struct.pack('bbhhh', VT_PROCESS, 0, signal.SIGUSR1, signal.SIGUSR2, 0)
-        # Handlers before VT_PROCESS: with no other session mediating, SIGUSR1/2
-        # are at SIG_DFL, and a switch in between would kill the daemon.
-        self._arm_vt_signals()
+        # Handlers before VT_PROCESS: at SIG_DFL a switch would kill the daemon.
+        # The coordinator's pair is armed at startup; this is belt and braces.
+        if self.coordinator is None:
+            os.close(fd)
+            print("login1-stub: no VT coordinator for this seat — not mediating",
+                  file=sys.stderr)
+            return
+        self.coordinator.arm_signals()
         try:
             fcntl.ioctl(fd, VT_SETMODE, mode)
         except Exception as e:
-            self._disarm_vt_signals()
             os.close(fd)
             print(f"login1-stub: VT_SETMODE(VT_PROCESS) failed: {e}", file=sys.stderr)
             return
         self.vt_fd = fd
         self._disarm_vt_flow_control(fd)
         print(f"login1-stub: VT {self.vtnr} now mediated (VT_PROCESS)")
-
-    def _arm_vt_signals(self):
-        self._disarm_vt_signals()
-        self._vt_sig_srcs = [
-            unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_vt_release),
-            unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._on_vt_acquire)]
-
-    # Every mediated session has its own pair, and GLib runs all of them per
-    # signal; without this an ended session's pair lived on, and a
-    # ReleaseControl + TakeControl added a second pair to the same session.
-    # Removing the last pair puts back SIG_DFL, as at startup: by then no VT is
-    # in VT_PROCESS for us, so the kernel sends neither signal.
-    def _disarm_vt_signals(self):
-        for src in getattr(self, '_vt_sig_srcs', ()):
-            GLib.source_remove(src)
-        self._vt_sig_srcs = []
 
     def _disarm_vt_flow_control(self, fd):
         # The session VT stays in KD_TEXT with a live line discipline
@@ -1475,12 +1945,14 @@ class Login1Session(dbus.service.Object):
     def _teardown_vt_mediation(self):
         if self.vt_fd is None:
             return
+        co = self.coordinator
+        shared = co is not None and any(
+            o is not self and o.vt_fd is not None and o.vtnr == self.vtnr
+            for o in co.registry.sessions.values())
         try:
-            fcntl.ioctl(self.vt_fd, VT_SETMODE,
-                        struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
-            # only now: still in VT_PROCESS, the kernel keeps signalling, and
-            # SIG_DFL for SIGUSR1/2 would kill the daemon on the next switch
-            self._disarm_vt_signals()
+            if not shared:      # VT_AUTO here would unmediate the session still on it
+                fcntl.ioctl(self.vt_fd, VT_SETMODE,
+                            struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
         except Exception as e:
             print(f"login1-stub: restoring VT_AUTO failed: {e}", file=sys.stderr)
         try:
@@ -1489,90 +1961,6 @@ class Login1Session(dbus.service.Object):
             pass
         self.vt_fd = None
         print("login1-stub: VT mediation released (VT_AUTO restored)")
-
-    def _reldisp(self, arg):
-        if self.vt_fd is None:
-            return
-        if self.release_timer is not None:
-            GLib.source_remove(self.release_timer)
-            self.release_timer = None
-        self.pending_acks.clear()
-        try:
-            fcntl.ioctl(self.vt_fd, VT_RELDISP, arg)
-            print(f"login1-stub: VT_RELDISP({arg}) — switch allowed to proceed")
-        except Exception as e:
-            print(f"login1-stub: VT_RELDISP({arg}) failed: {e}", file=sys.stderr)
-
-    def _release_ack_timeout(self):
-        self.release_timer = None
-        print(f"login1-stub: {len(self.pending_acks)} device ack(s) missing — "
-              f"releasing anyway", file=sys.stderr)
-        self._reldisp(1)
-        return False
-
-    def _on_vt_release(self, *_):
-        if self.vt_fd is None:      # armed ahead of VT_PROCESS, or an ended session
-            return True
-        # The chord can arrive twice: the kernel's own VT handler signals us,
-        # and the compositor independently calls Seat.SwitchTo for the same
-        # keypress. Re-running the pause would overwrite the pending ack timer
-        # (leaking it) and re-drop an already-dropped master.
-        if self.release_timer is not None or not self.active:
-            print("login1-stub: VT release already in flight — ignoring duplicate")
-            return True
-        print(f"login1-stub: VT release requested — pausing {len(self.devices)} device(s)")
-        # Anything that escapes here would leave the kernel waiting forever for a
-        # VT_RELDISP that never comes, with DRM master already dropped: a black
-        # screen with no way back. Releasing the VT always wins over reporting.
-        try:
-            self._set_active(False)
-            self.pending_acks = set(self.devices.keys())
-            for (major, minor), fd in self.devices.items():
-                self._drm_master(major, fd, acquire=False)
-                self.PauseDevice(dbus.UInt32(major), dbus.UInt32(minor), 'pause')
-        except Exception as e:
-            print(f"login1-stub: pause failed ({e}) — releasing VT anyway",
-                  file=sys.stderr)
-            self._reldisp(1)
-            return True
-        if self.pending_acks:
-            self.release_timer = GLib.timeout_add(VT_RELEASE_ACK_MS,
-                                                  self._release_ack_timeout)
-        else:
-            self._reldisp(1)
-        return True
-
-    def _on_vt_acquire(self, *_):
-        # The signal source outlives the session (it is never removed): an
-        # ended session must not resume or grant on a later switch.
-        if self.vt_fd is None:
-            return True
-        # SIGUSR2 is process-wide: every mediated session's handler runs on
-        # every acquire. Only the session whose VT is now in front may ack,
-        # take DRM master, resume or go active; a background one doing so
-        # could win master before the real owner (Charles VT-01).
-        # Unknown (0): proceed, as before this check; refusing would leave the
-        # real owner black with nothing to retry it.
-        fg = foreground_vt(self.vt_fd)
-        if fg and fg != self.vtnr:
-            return True
-        print(f"login1-stub: VT acquired — resuming {len(self.devices)} device(s)")
-        self._reldisp(VT_ACKACQ)
-        # Before ResumeDevice, as systemd-logind's seat_set_active does: KWin
-        # 6.8 re-adds its GPU on resume by open()ing the card node as the user,
-        # and with the ACL still revoked from the VT we left it stays GPU-less
-        # (the kernel console shows through). The sync would grant it too late.
-        if self.before_resume is not None:
-            try:
-                self.before_resume(fg)
-            except Exception as e:
-                print(f"login1-stub: seat ACL before resume failed: {e!r}", file=sys.stderr)
-        for (major, minor), fd in self.devices.items():
-            self._drm_master(major, fd, acquire=True)
-            self.ResumeDevice(dbus.UInt32(major), dbus.UInt32(minor),
-                              dbus.types.UnixFd(fd))
-        self._set_active(True)
-        return True
 
     @dbus.service.method(SESSION_IFACE, in_signature='', out_signature='', sender_keyword='sender')
     def Activate(self, sender=None):
@@ -1653,6 +2041,8 @@ class Login1Session(dbus.service.Object):
             self.vtnr = read_active_vt() or None
             print(f"login1-stub: session VT captured as {self.vtnr}")
         self._setup_vt_mediation()
+        if self.coordinator is not None:
+            self.coordinator.on_take_control(self)
 
     @dbus.service.method('org.freedesktop.login1.Session', in_signature='', out_signature='', sender_keyword='sender')
     def ReleaseControl(self, sender=None):
@@ -1729,24 +2119,77 @@ class Login1Session(dbus.service.Object):
         print(f"login1-stub: Session.TakeDevice({major}, {minor}) requested")
         key = (major, minor)
         if key in self.devices:
+            old = self.devices[key]
+            if old is not None and not self._retire_device(key, old):
+                raise dbus.exceptions.DBusException(
+                    f"Device {major}:{minor} is taken and its old fd cannot be deactivated",
+                    name='org.freedesktop.login1.DeviceIsTaken')
             print(f"login1-stub: Device {major}:{minor} already taken, closing existing")
-            try:
-                os.close(self.devices.pop(key))
-            except Exception:
-                pass
+            self.live.discard(key)
+            self.devices.pop(key)
+            if old is not None:
+                try:
+                    os.close(old)
+                except OSError:
+                    pass
 
-        device_path = f"/dev/char/{major}:{minor}"
-        try:
-            fd = os.open(device_path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
-            self.devices[key] = fd
-            print(f"login1-stub: Opened {device_path} as fd={fd}")
-            return dbus.types.UnixFd(fd), dbus.Boolean(False)
-        except Exception as e:
-            print(f"login1-stub: Failed to open {device_path}: {e}", file=sys.stderr)
+        if self.coordinator is not None and self.coordinator.device_should_start_inactive(self, key):
+            return self.take_device_inactive(key), dbus.Boolean(True)
+        fd, r = open_device(major, minor)
+        if not r.ok:
+            print(f"login1-stub: Failed to open {major}:{minor}: {os.strerror(r.errno)}",
+                  file=sys.stderr)
             raise dbus.exceptions.DBusException(
-                f"Failed to open device {device_path}: {e}",
-                name='org.freedesktop.login1.FailedToOpenDevice'
-            )
+                f"Failed to open device {major}:{minor}: {os.strerror(r.errno)}",
+                name='org.freedesktop.login1.FailedToOpenDevice')
+        self.devices[key] = fd
+        self.live.add(key)
+        print(f"login1-stub: Opened {major}:{minor} as fd={fd}")
+        return dbus.types.UnixFd(fd), dbus.Boolean(False)
+
+    # The caller holds a dup of every fd we hand out, and closing ours does
+    # nothing to it: an fd we let go of is made inert first, or a later pause
+    # would have nothing left to revoke (systemd: session_device_stop).
+    def _retire_device(self, key, fd):
+        if key[0] == DRM_MAJOR:
+            return drm_drop_master(fd).ok or drm_is_master(fd) is False
+        if key[0] == INPUT_MAJOR:
+            return evdev_revoke(fd).ok
+        return True
+
+    # KWin uses TakeDevice's fd at once, so a session that isn't the active
+    # owner can't be given a deferred open: it gets a live fd only once that
+    # fd is verifiably inert (not DRM master / evdev revoked), else nothing.
+    def take_device_inactive(self, key):
+        major, minor = key
+        fd, r = open_device(major, minor)
+        if not r.ok:
+            raise dbus.exceptions.DBusException(
+                f"Failed to open device {major}:{minor}: {os.strerror(r.errno)}",
+                name='org.freedesktop.login1.FailedToOpenDevice')
+        if major == DRM_MAJOR:
+            inert = drm_drop_master(fd).ok or drm_is_master(fd) is False
+        elif major == INPUT_MAJOR:
+            inert = evdev_revoke(fd).ok
+        else:
+            inert = True
+        if not inert:
+            os.close(fd)
+            print(f"login1-stub: {major}:{minor} could not be made inactive — refused",
+                  file=sys.stderr)
+            raise dbus.exceptions.DBusException(
+                f"Device {major}:{minor} could not be deactivated",
+                name='org.freedesktop.login1.DeviceIsTaken')
+        ufd = dbus.types.UnixFd(fd)     # dups: the caller's copy is independent of ours
+        if major == INPUT_MAJOR:
+            # a revoked evdev fd is dead for good: our copy is closed, and a
+            # None placeholder makes acquire reopen a live one
+            os.close(fd)
+            self.devices[key] = None
+        else:
+            self.devices[key] = fd
+        print(f"login1-stub: {major}:{minor} handed out inactive")
+        return ufd
 
     @dbus.service.method('org.freedesktop.login1.Session', in_signature='uu', out_signature='', sender_keyword='sender')
     def ReleaseDevice(self, major, minor, sender=None):
@@ -1754,7 +2197,25 @@ class Login1Session(dbus.service.Object):
         self._require_controller(sender, "ReleaseDevice")
         print(f"login1-stub: Session.ReleaseDevice({major}, {minor}) requested")
         key = (major, minor)
-        fd = self.devices.pop(key, None)
+        fd = self.devices.get(key)
+        self.live.discard(key)
+        if fd is not None and not self._retire_device(key, fd):
+            ob = self.coordinator.obligations if self.coordinator is not None else None
+            if key[0] == INPUT_MAJOR and ob is not None:
+                self.devices.pop(key)
+                ob.add_evdev_revoke(self.sid, key, fd, self.record.uid)   # owns fd now
+                self.coordinator.registry.schedule_recovery()
+            elif key[0] == DRM_MAJOR and ob is not None:
+                ob.add_drop_master(self.sid, key, fd, self.record.uid)
+                self.released.add(key)
+                self.coordinator.registry.schedule_recovery()
+            else:
+                self.isolation_failed.add(key)
+            print(f"login1-stub: released {major}:{minor} could not be deactivated",
+                  file=sys.stderr)
+            return
+        self.devices.pop(key, None)
+        self.isolation_failed.discard(key)
         if fd is not None:
             try:
                 os.close(fd)
@@ -1767,9 +2228,8 @@ class Login1Session(dbus.service.Object):
         authz_check(self._connection, sender, "PauseDeviceComplete", self._owner())
         self._require_controller(sender, "PauseDeviceComplete")
         print(f"login1-stub: Session.PauseDeviceComplete({major}, {minor}) requested")
-        self.pending_acks.discard((major, minor))
-        if not self.pending_acks and self.release_timer is not None:
-            self._reldisp(1)
+        if self.coordinator is not None:
+            self.coordinator.on_ack(self, (int(major), int(minor)))
 
     @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='ss', out_signature='v')
     def Get(self, interface_name, property_name):
@@ -1837,15 +2297,11 @@ class SessionRegistry:
         self.manager = None     # Login1Manager, attached by main()
         self._sigs = {}         # sid -> record signature at last sync
         self._derived = {}      # path -> last content written
-        self._last_vt = None
-        self._seat_active_uid = {}   # seat_id -> uid last granted uaccess ACLs
-        self._seat_uaccess_fp = {}   # seat_id -> {path: (ino, mtime_ns)} last granted
-        self._seat_uaccess_nodes = {}  # seat_id -> cached node paths
-        self._seat_udev_mtime = {}   # seat_id -> udev-DB mtime at last enumeration
-        self._seat_uaccess_retry = {}  # seat_id -> (uid, monotonic) earliest retry after a failure
-        self._seat_uaccess_stale = {}  # seat_id -> uids that may still hold ACLs after a failed step
-        self._seat_enum_at = {}      # seat_id -> monotonic of the last udev-DB enumeration
-        self._seat_enum_due = {}     # seat_id -> monotonic a deferred enumeration is owed at
+        self.auth = {}               # seat_id -> SeatAuth
+        # Only seat0 has VTs; seats without VTs keep the flag-based answer.
+        self.coordinators = {'seat0': VTTransitionCoordinator(self, 'seat0')}
+        self._recovery_timer = None
+        self._recovery_started = 0.0
         self.supervisors = None      # UserSupervisors, attached by main()
         self._supervisor_deadline = None   # monotonic, from the last reconcile
         # A sync outside the reconciler (a lookup, a D-Bus call). EventDriver
@@ -1858,12 +2314,13 @@ class SessionRegistry:
         return self.sessions.get(str(sid))
 
     def fingerprint(self):
-        return (tuple(sorted(self._sigs.items())), self._last_vt,
+        vt = tuple((k, c.state, c.gen, c.active.sid if c.active else None)
+                   for k, c in sorted(self.coordinators.items()))
+        return (tuple(sorted(self._sigs.items())), vt,
                 tuple(sorted(self._derived.items())))
 
     def next_deadline(self):
-        due = [t for _, t in self._seat_uaccess_retry.values()]
-        due += self._seat_enum_due.values()
+        due = [t for t in (a.next_deadline() for a in self.auth.values()) if t]
         if self._supervisor_deadline is not None:
             due.append(self._supervisor_deadline)
         return min(due) if due else None
@@ -1938,6 +2395,12 @@ class SessionRegistry:
                 if o.record.seat == seat_id]
 
     def active_session_for_seat(self, seat_id):
+        co = getattr(self, 'coordinators', {}).get(seat_id)
+        if co is not None:
+            a = co.active
+            if a is not None and self.sessions.get(a.sid) is a:
+                return a.sid, a.path
+            return '', '/'
         # A session counts only while its VT is in front (Charles VT-04): an
         # unmediated one (a tty login) is never cleared while poll() defers to
         # mediation, and a mediated flag can go stale. Release clears the
@@ -2041,18 +2504,29 @@ class SessionRegistry:
             obj = self.sessions.pop(sid)
             self._sigs.pop(sid, None)
             path = obj.path
+            if obj.coordinator is not None:
+                try:
+                    obj.coordinator.on_session_removed(obj)
+                except Exception as e:
+                    print(f"login1-stub: coordinator on removal of {sid}: {e!r}",
+                          file=sys.stderr)
             obj.shutdown()
             print(f"login1-stub: session {sid} gone")
             if self.manager:
                 self.manager.SessionRemoved(sid, path)
 
+        added = False
         for sid, rec in records.items():
             obj = self.sessions.get(sid)
             if obj is None:
-                adopt = handoff if (handoff or {}).get(
-                    'sid', LEGACY_SESSION_ID) == sid else None
-                obj = Login1Session(self.bus, rec, adopt, reexec=handoff is not None)
-                obj.before_resume = lambda fg, o=obj: self._grant_on_acquire(o, fg)
+                if (handoff or {}).get('v') == 2:
+                    adopt = next((e for e in handoff['sessions'] if e['sid'] == sid), None)
+                else:
+                    adopt = handoff if (handoff or {}).get(
+                        'sid', LEGACY_SESSION_ID) == sid else None
+                obj = Login1Session(self.bus, rec, adopt, reexec=handoff is not None,
+                                    coordinator=getattr(self, 'coordinators', {}).get(rec.seat))
+                added = True
                 self.sessions[sid] = obj
                 self._sigs[sid] = rec.signature()
                 if self.manager:
@@ -2071,6 +2545,20 @@ class SessionRegistry:
                          if k in changed}, [])
 
         self._sync_users()
+        if (handoff or {}).get('v') == 2:
+            self._adopt_coordinators(handoff)
+        if handoff:
+            release_unadopted(self, handoff)
+        # A new session on the front VT is the seat's at once: the autologin
+        # script asks GetSession once and then reads the seat, with no wait.
+        if added:
+            for co in getattr(self, 'coordinators', {}).values():
+                if co.is_stable():
+                    try:
+                        co.on_fg_changed(co.read_fg())
+                        co._settle_active()
+                    except Exception as e:
+                        print(f"login1-stub: VT converge failed: {e!r}", file=sys.stderr)
         self._write_derived()
         if self.supervisors:
             # A bug here must never stop the session projection above, and a
@@ -2123,12 +2611,14 @@ class SessionRegistry:
                 active_uid = self.sessions[active_sid].record.uid
                 body.append('ACTIVE=%s' % active_sid)
                 body.append('ACTIVE_UID=%d' % active_uid)
-            self._reconcile_uaccess(seat_id, active_uid if active_sid else None)
+            co = getattr(self, 'coordinators', {}).get(seat_id)
+            # mid-transition the coordinator owns every ACL step
+            if co is None or co.is_stable():
+                self._reconcile_uaccess(seat_id, active_uid if active_sid else None)
             body.append('SESSIONS=%s' % ' '.join(s for s, _ in members))
             body.append('UIDS=%s' % ' '.join(str(u) for u in uids))
             self._write_if_changed(SEATS_DIR + '/' + seat_id, '\n'.join(body) + '\n')
-        for seat_id in [s for s in set(self._seat_active_uid) | set(self._seat_uaccess_stale)
-                        if s not in seats]:
+        for seat_id in [s for s in self.auth if s not in seats]:
             self._reconcile_uaccess(seat_id, None)
 
         for uid in self.uids():
@@ -2151,98 +2641,76 @@ class SessionRegistry:
                 body.append('DISPLAY=%s' % display)
             self._write_if_changed(USERS_DIR + '/%d' % uid, '\n'.join(body) + '\n')
 
-    # fg: the foreground VT the caller already decided on, so the resume and
-    # the grant can't disagree; 0 (unknown) grants nothing.
-    def _grant_on_acquire(self, obj, fg):
-        if obj.record.seat and obj.vtnr and fg == obj.vtnr:
-            self._reconcile_uaccess(obj.record.seat, obj.record.uid, force=True)
+    def _adopt_coordinators(self, handoff):
+        for seat_id, c in (handoff.get('coordinators') or {}).items():
+            co = self.coordinators.get(seat_id)
+            if co is None:
+                continue
+            co.vt_owner = {int(vt): sid for vt, sid in (c.get('vt_owner') or {}).items()}
+            co.gen = int(c.get('gen', 0))
+            co.active = self.sessions.get(c.get('active') or '')
+            co.state = 'DEGRADED' if c.get('state') == 'DEGRADED' else 'STABLE'
+            co.auth.obligations = Obligations.from_json(c.get('obligations'))
+            if not co.is_stable():
+                # it can't wait on a recovery that might never come: start
+                # from the kernel's state, retried on the watchdog's backoff
+                co.on_fg_changed(co.read_fg())
+                if not co.is_stable():
+                    co._arm_watchdog()
+            else:
+                co.retry_work()
+        self.schedule_recovery()
 
-    def _reconcile_uaccess(self, seat_id, active_uid, force=False):
-        """Re-grant the seat's uaccess devices to whoever is active now.
+    # -- recovery: obligations and pending work ------------------------------
 
-        Coldplug ran before login, so without this the device sits owned by no
-        one; this is logind's half of the systemd uaccess contract. systemd
-        re-runs uaccess on every device event, so keying only on the active uid
-        misses a node that appears or is re-created afterward (nvidia re-mknod,
-        late coldplug, replug) at the same uid. But re-enumerating the udev DB
-        every cycle can fall through to an os.walk of /dev — the ambient spin
-        this project exists to avoid — so re-enumerate only when the udev DB
-        mtime moves, re-stat the cached node paths cheaply each cycle to catch
-        an in-place re-mknod, and setfacl only the nodes that actually changed.
-        """
-        try:
-            udev_mtime = os.stat(UDEV_DATA_DIR).st_mtime_ns
-        except OSError:
-            udev_mtime = None
-        # Every udev DB write wakes a sync (up to 50/s in a storm); a full
-        # enumeration is held to the old 4 Hz, and the deadline owes the last one.
-        now = time.monotonic()
-        if seat_id not in self._seat_uaccess_nodes:
-            stale_db = True
-        elif udev_mtime != self._seat_udev_mtime.get(seat_id):
-            due = self._seat_enum_at.get(seat_id, 0) + UACCESS_ENUM_GAP_S
-            stale_db = now >= due
-            if not stale_db:
-                self._seat_enum_due[seat_id] = due
-        else:
-            stale_db = False
-        if stale_db:
-            self._seat_uaccess_nodes[seat_id] = uaccess_seat_nodes(seat_id)
-            self._seat_udev_mtime[seat_id] = udev_mtime
-            self._seat_enum_at[seat_id] = now
-            self._seat_enum_due.pop(seat_id, None)
-        nodes = self._seat_uaccess_nodes[seat_id]
+    def recovery_owed(self):
+        return any(not a.obligations.empty() or a.obligations.work()
+                   for a in self.auth.values())
 
-        fp = _uaccess_fingerprint(nodes)
-        old = self._seat_active_uid.get(seat_id)
-        prev = self._seat_uaccess_fp.get(seat_id)
-        stale = self._seat_uaccess_stale.get(seat_id, set())
-        revoke = (stale | {old}) - {None, active_uid}
-        if old == active_uid and prev == fp and not revoke:
-            # Nothing left to do (the failed node may be gone from the DB):
-            # a kept retry would hold a past deadline and a 4 Hz timer forever.
-            self._seat_uaccess_retry.pop(seat_id, None)
+    def retry_recovery(self):
+        for auth in list(self.auth.values()):
+            try:
+                auth.obligations.retry(self.get, auth)
+            except Exception as e:
+                print(f"login1-stub: recovery retry failed on {auth.seat_id}: {e!r}",
+                      file=sys.stderr)
+        for c in getattr(self, 'coordinators', {}).values():
+            c.retry_work()
+        return self.recovery_owed()
+
+    # Fast retries (FAST_RETRY_MS) for FAST_RETRY_WINDOW_S after a failure,
+    # then only the existing RECONCILE_S safety net: no timer at all while
+    # nothing is owed (#644's idle cost).
+    def schedule_recovery(self):
+        if self._recovery_timer is not None or not self.recovery_owed():
             return
-        if old != active_uid or revoke:
-            targets = list(fp)                    # login / switch / logout / stale: all
-        else:
-            prev = prev or {}
-            targets = [n for n, sig in fp.items() if prev.get(n) != sig]
-        retry = self._seat_uaccess_retry.get(seat_id)
-        # force: a VT acquire about to resume a compositor that open()s the card
-        # itself; waiting out the gate would leave it GPU-less
-        if not force and retry and retry[0] == active_uid and time.monotonic() < retry[1]:
-            return
+        self._recovery_started = time.monotonic()
+        self._recovery_timer = GLib.timeout_add(FAST_RETRY_MS, self._fast_retry)
+
+    def _fast_retry(self):
+        owed = self.retry_recovery()
+        if owed and time.monotonic() - self._recovery_started < FAST_RETRY_WINDOW_S:
+            return True
+        self._recovery_timer = None
+        return False
+
+    def _reconcile_uaccess(self, seat_id, active_uid):
+        auth = self.auth.get(seat_id)
+        if auth is None:
+            if active_uid is None:
+                return
+            auth = self.auth[seat_id] = SeatAuth(seat_id)
         try:
-            failed = apply_uaccess_acl(targets, active_uid, sorted(revoke))
+            auth.reconcile(active_uid)
         except Exception as e:
-            # e.g. setfacl not installed: gate it like a failure, or this
-            # re-execs and logs on every sync.
-            print(f"login1-stub: uaccess re-scan failed on {seat_id}: {e}",
+            print(f"login1-stub: uaccess reconcile failed on {seat_id}: {e!r}",
                   file=sys.stderr)
-            self._seat_uaccess_retry[seat_id] = (active_uid,
-                                                 time.monotonic() + UACCESS_RETRY_S)
-            return
-        # The step happened, failures or not: active_uid now holds what took,
-        # so it's the uid to revoke later. Revokes that may not have landed
-        # stay in `stale` and failed nodes stay out of fp, so the next pass
-        # (after the gate) repeats exactly the unfinished work.
-        if failed:
-            self._seat_uaccess_retry[seat_id] = (active_uid,
-                                                 time.monotonic() + UACCESS_RETRY_S)
-            self._seat_uaccess_stale[seat_id] = revoke
-            fp = {n: sig for n, sig in fp.items() if n not in failed}
-        else:
-            self._seat_uaccess_retry.pop(seat_id, None)
-            self._seat_uaccess_stale.pop(seat_id, None)
-        if active_uid is None:
-            for cache in (self._seat_active_uid, self._seat_uaccess_fp,
-                          self._seat_uaccess_nodes, self._seat_udev_mtime,
-                          self._seat_enum_at, self._seat_enum_due):
-                cache.pop(seat_id, None)
-        else:
-            self._seat_active_uid[seat_id] = active_uid
-            self._seat_uaccess_fp[seat_id] = fp
+            auth.retry = (active_uid, time.monotonic() + UACCESS_RETRY_S)
+        # nobody active and nothing owed: forget a seat without VTs (a
+        # coordinator's seat is kept; owner None already makes the next
+        # login a full grant)
+        if auth.idle() and seat_id not in getattr(self, 'coordinators', {}):
+            self.auth.pop(seat_id, None)
 
     def _write_if_changed(self, path, content):
         # Compared against what we last wrote rather than re-read: this runs on
@@ -2269,37 +2737,597 @@ class SessionRegistry:
         """The one reconciler: the directory, then the active VT. EventDriver
         calls it on change and every RECONCILE_S; legacy mode every 250 ms."""
         self.sync()
-
-        # A session that holds VT_PROCESS mediation is authoritative and the
-        # sysfs VT has not moved yet while a release is in flight. Polling
-        # through that window would see "still my VT", call the session active
-        # and resume devices in the middle of handing them over.
-        for obj in self.sessions.values():
-            if obj.vt_fd is not None:
-                return True
-
-        try:
-            vt = read_active_vt()
-        except Exception as e:
-            print(f"login1-stub: VT poll error: {e}", file=sys.stderr)
-            return True
-        self.on_vt_changed(vt)
+        for co in self.coordinators.values():
+            try:
+                co.on_fg_changed(co.read_fg())
+            except Exception as e:
+                print(f"login1-stub: VT poll error: {e!r}", file=sys.stderr)
         return True
 
-    def on_vt_changed(self, new_vt):
-        if not new_vt:
+
+# -- VT transition coordinator --------------------------------------------------
+#
+# One owner per seat for the whole VT handoff. Kernel VT/DRM ownership and seat
+# ACL ownership used to be two independent state machines (per-session signal
+# handlers vs the registry's reconcile loop), and every fix patched one
+# interleaving (Charles, 12-11). Here one object takes the signal, decides who
+# is leaving and who is arriving, orders the ACL and device steps, and is the
+# only thing that says which session is active.
+#
+# The kernel facts it rests on: SIGUSR1/SIGUSR2 don't say which VT (all
+# mediated VTs are ours); during a release VT_GETSTATE still reports the
+# departing VT, at acquire the new one; GLib can coalesce signals, so identity
+# always comes from the foreground read, never from the signal count.
+
+VT_WATCHDOG_MS = VT_RELEASE_ACK_MS + 2000
+DEGRADED_BACKOFF_MS = (250, 500, 1000, 2000, 5000)
+ACQUIRE_RESTARTS = 3
+
+
+def _session_vt(o):
+    return o.vtnr or o.record.vtnr or None
+
+
+# The VT a session may OWN: what the login path wrote (root-written state
+# file), or for the legacy synthesised record the VT it was given. A VT
+# captured at TakeControl is the caller's claim and opens mediation only.
+def _owned_vt(o):
+    return o.record.vtnr or (o.vtnr if o.record.synthesised else None)
+
+
+def _drm_first(keys):
+    return sorted(keys, key=lambda k: (k[0] != DRM_MAJOR, k))
+
+
+class VTTransitionCoordinator:
+
+    def __init__(self, registry, seat_id='seat0'):
+        self.registry = registry
+        self.seat_id = seat_id
+        self.state = 'STABLE'
+        self.gen = 0
+        self.active = None
+        self.vt_owner = {}          # vt -> sid: the last TakeControl on that VT while in front
+        self.departing = None
+        self._from_vt = 0
+        self._ack_timer = None
+        self._watchdog = None
+        self._backoff = 0
+        self._srcs = []
+
+    @property
+    def auth(self):
+        auth = self.registry.auth.get(self.seat_id)
+        if auth is None:
+            auth = self.registry.auth[self.seat_id] = SeatAuth(self.seat_id)
+        return auth
+
+    @property
+    def obligations(self):
+        return self.auth.obligations
+
+    def is_stable(self):
+        return self.state == 'STABLE'
+
+    # The one per-device gate, for resume and for TakeDevice alike: a device
+    # another uid's unresolved revoke covers, or whose grant hasn't landed, is
+    # never handed out live, foreground or not (VTC-671-01).
+    def withheld_reason(self, s, key):
+        node = self.auth.node_for(key)
+        if self.obligations.conflicts_device(s.sid, s.record.uid, key, node):
+            return 'obligation conflict'
+        if node is not None and node not in self.auth.granted.get(s.record.uid, ()):
+            return 'grant not landed'
+        return None
+
+    def device_should_start_inactive(self, session, key=None):
+        if not (session is self.active and self.state == 'STABLE'):
+            return True
+        if key is not None and self.withheld_reason(session, key):
+            # owed readiness: retry_work resumes it once the gate clears
+            self.registry.schedule_recovery()
+            return True
+        return False
+
+    # -- signals ------------------------------------------------------------
+
+    # Once, at daemon start, never removed: with no VT in VT_PROCESS the kernel
+    # sends neither signal, and removing the pair would restore SIG_DFL (a
+    # switch would then kill the daemon).
+    def arm_signals(self):
+        if self._srcs:
             return
-        for obj in self.sessions.values():
-            obj.on_vt_changed(new_vt)
-        if new_vt != self._last_vt:
-            self._last_vt = new_vt
-            self._write_derived()
-            if self.seat:
-                sid, path = self.active_session_for_seat(self.seat.seat_id)
-                self.seat.PropertiesChanged(SEAT_IFACE, {
-                    'ActiveSession': dbus.Struct(
-                        (dbus.String(sid), dbus.ObjectPath(path)), signature='so'),
-                }, [])
+        self._srcs = [unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._sig_release),
+                      unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._sig_acquire)]
+
+    # Always True: returning False or raising would lose the source, and the
+    # kernel would then wait forever on a VT_RELDISP nobody sends.
+    def _sig_release(self, *_):
+        try:
+            self.on_release()
+        except Exception as e:
+            print(f"login1-stub: VT release failed ({e!r}) — releasing VT anyway",
+                  file=sys.stderr)
+            self._reldisp(self._fd_for_vt(self.read_fg()), 1)
+        return True
+
+    def _sig_acquire(self, *_):
+        try:
+            self.on_acquire()
+        except Exception as e:
+            print(f"login1-stub: VT acquire failed: {e!r}", file=sys.stderr)
+        return True
+
+    # -- kernel reads -------------------------------------------------------
+
+    def _mediated(self):
+        return [o for o in self.registry.sessions.values()
+                if o.record.seat == self.seat_id and o.vt_fd is not None]
+
+    def read_fg(self):
+        if fault('FG'):
+            return 0
+        med = self._mediated()
+        return foreground_vt(med[0].vt_fd if med else None)
+
+    def _fd_for_vt(self, vt):
+        for o in self._mediated():
+            if _session_vt(o) == vt:
+                return o.vt_fd
+        return None
+
+    def _reldisp(self, fd, arg):
+        if fd is None:
+            for o in self._mediated():
+                if self._reldisp(o.vt_fd, arg).ok:
+                    return OK
+            return Outcome(False, errno.EBADF)
+        r = _ioctl_outcome('RELDISP', fd, VT_RELDISP, arg)
+        if r.errno == errno.EIO:
+            fresh = self._reopen_vt(fd)
+            if fresh is not None:
+                r = _ioctl_outcome('RELDISP', fresh, VT_RELDISP, arg)
+        if r.ok:
+            print(f"login1-stub: VT_RELDISP({arg}) ok")
+        else:
+            print(f"login1-stub: VT_RELDISP({arg}) failed: {os.strerror(r.errno)}",
+                  file=sys.stderr)
+        return r
+
+    # A getty's vhangup() on a session's VT hangs up every fd open on it, ours
+    # included: each VT ioctl then fails EIO, and a switch waiting on our
+    # VT_RELDISP would wait forever. VT_PROCESS belongs to the VT and this
+    # process, not the fd, so a fresh fd answers for it. Only re-state the
+    # mode if it was lost: VT_SETMODE cancels a pending switch (vt_newvt = -1)
+    # and the RELDISP it waits for would then fail EINVAL.
+    def _reopen_vt(self, dead):
+        o = next((x for x in self._mediated() if x.vt_fd == dead), None)
+        if o is None or not o.vtnr:
+            return None
+        try:
+            fd = open_vt(o.vtnr)
+        except OSError as e:
+            print(f"login1-stub: VT {o.vtnr} fd hung up, reopen failed: {e}", file=sys.stderr)
+            return None
+        mode = struct.pack('bbhhh', VT_PROCESS, 0, signal.SIGUSR1, signal.SIGUSR2, 0)
+        try:
+            if struct.unpack('bbhhh', fcntl.ioctl(fd, VT_GETMODE, bytes(8)))[0] != VT_PROCESS:
+                fcntl.ioctl(fd, VT_SETMODE, mode)
+        except OSError as e:
+            os.close(fd)
+            print(f"login1-stub: VT {o.vtnr} reopened but its mode could not be kept: {e}", file=sys.stderr)
+            return None
+        o.vt_fd = fd
+        try:
+            os.close(dead)
+        except OSError:
+            pass
+        print(f"login1-stub: VT {o.vtnr} mediation fd was hung up — reopened")
+        return fd
+
+    # -- ownership ------------------------------------------------------------
+
+    def owner_of(self, vt):
+        if not vt:
+            return None
+        sessions = self.registry.sessions
+        sid = self.vt_owner.get(vt)
+        if sid in sessions and _owned_vt(sessions[sid]) == vt:
+            return sessions[sid]
+        cands = [o for o in sessions.values()
+                 if o.record.seat == self.seat_id and _owned_vt(o) == vt]
+        if len({o.record.uid for o in cands}) != 1:
+            # none, or two users on one VT with no recorded transfer: nobody,
+            # never "newest wins"
+            return None
+        return next((o for o in cands if o.vt_fd is not None), cands[0])
+
+    # A TakeControl on the front VT transfers it (the user's KWin after the
+    # greeter) — but only for a session the login path itself put on that VT:
+    # a VT captured at TakeControl is the caller's claim, and would let a
+    # background session take someone else's seat.
+    def on_take_control(self, session):
+        fg = self.read_fg()
+        if not fg or _owned_vt(session) != fg:
+            return
+        self.vt_owner[fg] = session.sid
+        if self.state == 'STABLE':
+            self.on_fg_changed(fg)
+
+    def on_session_removed(self, session):
+        self.obligations.drop_work_for(session.sid)
+        self.vt_owner = {vt: s for vt, s in self.vt_owner.items() if s != session.sid}
+        if session is self.departing:
+            if self.state == 'RELEASING':
+                self._finish_release(self.gen)
+            self.departing = None
+        if session is self.active:
+            self._deactivate(session, 'gone')
+            self.active = None
+            self._publish()
+        self.registry.schedule_recovery()
+
+    # -- release --------------------------------------------------------------
+
+    # Isolation before anything else: the departing uid loses its ACLs before
+    # master is dropped (the kernel makes the next opener of the card master),
+    # then master goes and evdev clients are revoked. Failures become
+    # obligations; nothing here waits on the compositor.
+    def _deactivate(self, d, kind, revoke_acl=True):
+        d._set_active(False)
+        if self.active is d:
+            self.active = None
+        if revoke_acl:
+            self.auth.owner, self.auth.fp = None, {}
+            self.auth.revoke_uid(d.record.uid, time.monotonic() + ACL_STEP_BUDGET_S)
+        paused = set()
+        # A DRM fd held but never resumed can still be master: the first open
+        # of a card makes it master, and an obligation is dropped once its
+        # session is incoming again. Paused means not master, whatever we think.
+        for key, fd in d.devices.items():
+            if key[0] == DRM_MAJOR and key not in d.live and fd is not None \
+                    and drm_is_master(fd) is not False and not drm_drop_master(fd).ok:
+                self.obligations.add_drop_master(d.sid, key, fd, d.record.uid)
+        for key in _drm_first(d.live):
+            fd = d.devices.get(key)
+            if key[0] == DRM_MAJOR:
+                r = drm_drop_master(fd)
+                vtrace(self.gen, d.sid, key, 'drop_master ' + ('ok' if r.ok else os.strerror(r.errno)))
+                if not r.ok:
+                    print(f"login1-stub: DROP_MASTER failed on session {d.sid}: "
+                          f"{os.strerror(r.errno)} — obligation", file=sys.stderr)
+                    self.obligations.add_drop_master(d.sid, key, fd, d.record.uid)
+            elif key[0] == INPUT_MAJOR and fd is not None:
+                r = evdev_revoke(fd)
+                vtrace(self.gen, d.sid, key, 'revoke ' + ('ok' if r.ok else os.strerror(r.errno)))
+                if r.ok:
+                    os.close(fd)
+                else:
+                    print(f"login1-stub: EVIOCREVOKE failed on session {d.sid} "
+                          f"{key}: {os.strerror(r.errno)} — isolation NOT established",
+                          file=sys.stderr)
+                    d.isolation_failed.add(key)
+                    self.obligations.add_evdev_revoke(d.sid, key, fd, d.record.uid)
+                d.devices[key] = None
+            paused.add(key)
+        # only once every device is inert: the compositor's pause handling
+        # never races a device that is still live
+        for key in _drm_first(paused):
+            d.PauseDevice(dbus.UInt32(key[0]), dbus.UInt32(key[1]), kind)
+            vtrace(self.gen, d.sid, key, f'pause emitted ({kind})')
+        d.live.clear()
+        return paused
+
+    def on_release(self):
+        if self.state == 'RELEASING':
+            # the chord arrives twice: the kernel's own handler and the
+            # compositor's Seat.SwitchTo for the same keypress
+            print("login1-stub: VT release already in flight — ignoring duplicate")
+            return
+        fg = self.read_fg()
+        if self.state == 'SWITCH_PENDING':
+            # VT2→VT3→VT4: VT3 was never resumed, let it go at once
+            print(f"login1-stub: VT release during a pending switch — releasing VT {fg} at once")
+            self._reldisp(self._fd_for_vt(fg), 1)
+            self._from_vt = fg
+            return
+        departing = self.owner_of(fg) if fg else self.active
+        if departing is None or departing.vt_fd is None:
+            print("login1-stub: VT release with no mediated owner in front — releasing")
+            self.gen += 1
+            if self.active is not None:
+                self._deactivate(self.active, 'pause')
+            self._reldisp(self._fd_for_vt(fg), 1)
+            self.state, self._from_vt = 'SWITCH_PENDING', fg
+            self._arm_watchdog()
+            self.registry.schedule_recovery()
+            return
+        self.gen += 1
+        self.state, self.departing, self._from_vt = 'RELEASING', departing, fg
+        print(f"login1-stub: VT release requested — session {departing.sid} leaves VT {fg}")
+        vtrace(self.gen, departing.sid, None, f'release VT {fg}')
+        self._from_vt = fg or _session_vt(departing)
+        self._arm_watchdog()
+        departing.pending_acks = self._deactivate(departing, 'pause')
+        if departing.pending_acks:
+            gen = self.gen
+            self._ack_timer = GLib.timeout_add(VT_RELEASE_ACK_MS,
+                                               lambda: self._ack_timeout(gen))
+        else:
+            self._finish_release(self.gen)
+        self.registry.schedule_recovery()
+
+    def _ack_timeout(self, gen):
+        self._ack_timer = None
+        if gen == self.gen and self.state == 'RELEASING':
+            print(f"login1-stub: {len(self.departing.pending_acks)} device ack(s) missing — "
+                  f"releasing anyway", file=sys.stderr)
+            vtrace(gen, self.departing.sid, None, 'ack deadline: ' +
+                   ','.join(f'{a}:{b}' for a, b in sorted(self.departing.pending_acks)))
+            self._finish_release(gen)
+        return False
+
+    def on_ack(self, session, key):
+        vtrace(self.gen, session.sid, key, f'ack received (state {self.state})')
+        if self.state != 'RELEASING' or session is not self.departing \
+                or key not in session.pending_acks:
+            print(f"login1-stub: PauseDeviceComplete{key} outside a release — dropped")
+            return
+        session.pending_acks.discard(key)
+        if not session.pending_acks:
+            self._finish_release(self.gen)
+
+    def _finish_release(self, gen):
+        if gen != self.gen or self.state != 'RELEASING':
+            return
+        if self._ack_timer is not None:
+            GLib.source_remove(self._ack_timer)
+            self._ack_timer = None
+        d = self.departing
+        d.pending_acks.clear()
+        self._reldisp(d.vt_fd if d.vt_fd is not None else self._fd_for_vt(self._from_vt), 1)
+        self.state = 'SWITCH_PENDING'
+        self._arm_watchdog()
+
+    # -- acquire --------------------------------------------------------------
+
+    def on_acquire(self):
+        fg = self.read_fg()
+        if self.state == 'RELEASING':
+            print("login1-stub: VT acquire while a release is pending — ignored")
+            return
+        if not fg:
+            print("login1-stub: VT acquire with the foreground unreadable — nobody granted")
+            if self.active is not None:
+                self._deactivate(self.active, 'gone')
+            if self.state == 'STABLE':
+                self.state = 'SWITCH_PENDING'
+            self._arm_watchdog()
+            return
+        if self.state == 'STABLE' and self.active is not None \
+                and _session_vt(self.active) == fg:
+            self._reldisp(self.active.vt_fd, VT_ACKACQ)
+            return
+        if self.state == 'STABLE' and self.active is not None:
+            self._deactivate(self.active, 'gone')
+        self.acquire(fg)
+
+    def on_fg_changed(self, vt):
+        if not vt or self.state == 'RELEASING':
+            return
+        if self.state == 'SWITCH_PENDING':
+            if vt != self._from_vt:
+                self.acquire(vt)
+            return
+        if self.state == 'DEGRADED':
+            self.acquire(vt)
+            return
+        owner = self.owner_of(vt)
+        if owner is self.active:
+            return
+        if self.active is not None:
+            a = self.active
+            if _session_vt(a) == vt:
+                # a TakeControl transfer on the same VT: the user keeps their
+                # ACLs when it is the same user
+                print(f"login1-stub: VT {vt} transferred from session {a.sid}")
+                self._deactivate(a, 'pause',
+                                 revoke_acl=owner is None or owner.record.uid != a.record.uid)
+            else:
+                # an unmediated change: the switch already happened, nothing to wait for
+                print(f"login1-stub: VT {vt} in front (unmediated) — session {a.sid} leaves")
+                self._deactivate(a, 'gone')
+        self.acquire(vt)
+
+    # The kernel can move again while setfacl runs: the front VT is re-read
+    # before the grant, after it, before each device step and before going
+    # active. A stale acquisition is dropped at the first boundary that sees
+    # the move, and what it already did (grants, master, reopened fds) is
+    # undone as release input, never left behind untracked.
+    def acquire(self, fg, _restarts=0):
+        self._cancel_timers()
+        self.gen += 1
+        gen = self.gen
+        self.obligations.drop_stale_work(gen)
+        self.departing = None
+        incoming = self.owner_of(fg)
+        # one owner: anyone else still active, or still holding live devices
+        # (a re-exec, a missed signal), is released first
+        for o in list(self.registry.sessions.values()):
+            if o is not incoming and o.record.seat == self.seat_id and (o.live or o is self.active):
+                self._deactivate(o, 'gone')
+        self.state = 'STABLE'
+        if incoming is None:
+            self.active = None
+            print(f"login1-stub: VT {fg} acquired — no session owns it")
+            self._publish()
+            return
+        if not self._still(fg):
+            return self._restart(incoming, _restarts)
+        print(f"login1-stub: VT {fg} acquired — session {incoming.sid} (uid "
+              f"{incoming.record.uid})")
+        vtrace(gen, incoming.sid, None, f'acquire VT {fg}')
+        uid = incoming.record.uid
+        withhold = self.auth.withheld_for(uid)
+        bad = self.auth.grant_uid(uid, time.monotonic() + ACL_STEP_BUDGET_S, withhold)
+        if not self._still(fg):
+            return self._restart(incoming, _restarts)
+        for n in sorted(set(bad) | withhold):
+            self.obligations.add_work(gen, 'grant', incoming.sid, n)
+        self.auth.adopt_owner(uid)
+        if incoming.vt_fd is not None:
+            self._reldisp(incoming.vt_fd, VT_ACKACQ)
+        self.obligations.resolve_master_for(incoming.sid, keep=incoming.released)
+        for key in _drm_first(incoming.devices):
+            if not self._still(fg):
+                return self._restart(incoming, _restarts)
+            self._ready_device(incoming, key, gen)
+        if not self._still(fg):
+            return self._restart(incoming, _restarts)
+        self.active = incoming
+        incoming._set_active(True)
+        vtrace(gen, incoming.sid, None, 'active')
+        self._publish()
+        self.registry.schedule_recovery()
+
+    def _still(self, fg):
+        return self.read_fg() == fg
+
+    def _restart(self, abandoned, restarts):
+        print(f"login1-stub: VT moved during the acquire of session {abandoned.sid} — "
+              f"abandoned", file=sys.stderr)
+        self._deactivate(abandoned, 'pause')
+        fg = self.read_fg()
+        if fg and restarts < ACQUIRE_RESTARTS:
+            return self.acquire(fg, restarts + 1)
+        self.state = 'SWITCH_PENDING'
+        self._from_vt = 0
+        self._arm_watchdog()
+
+    # -- watchdog -------------------------------------------------------------
+
+    def _cancel_timers(self):
+        for name in ('_ack_timer', '_watchdog'):
+            t = getattr(self, name)
+            if t is not None:
+                GLib.source_remove(t)
+                setattr(self, name, None)
+        self._backoff = 0
+
+    def _arm_watchdog(self, ms=VT_WATCHDOG_MS):
+        if self._watchdog is not None:
+            GLib.source_remove(self._watchdog)
+        self._watchdog = GLib.timeout_add(ms, self._on_watchdog)
+
+    # Every transient state ends here at the latest. Re-release if the kernel
+    # may still be waiting on us; take whatever is in front once it can be
+    # read (the departing VT itself if the switch never happened). Neither
+    # possible: DEGRADED — no grants, nobody active, retried on a backoff.
+    def _on_watchdog(self):
+        self._watchdog = None
+        if self.state == 'STABLE':
+            return False
+        if self.state == 'RELEASING':
+            self._finish_release(self.gen)
+        fg = self.read_fg()
+        if fg:
+            print(f"login1-stub: VT watchdog — VT {fg} in front, settling "
+                  f"(was {self.state})", file=sys.stderr)
+            self.acquire(fg)
+            return False
+        r = self._reldisp(self._fd_for_vt(self._from_vt), 1)
+        if not r.ok and self.state != 'DEGRADED':
+            print("login1-stub: VT DEGRADED — foreground unreadable and VT_RELDISP "
+                  "failing; no grants until it clears", file=sys.stderr)
+            self.state = 'DEGRADED'
+        ms = DEGRADED_BACKOFF_MS[min(self._backoff, len(DEGRADED_BACKOFF_MS) - 1)]
+        self._backoff += 1
+        self._watchdog = GLib.timeout_add(ms, self._on_watchdog)
+        return False
+
+    # The device-readiness gate: ResumeDevice only for a device whose node is
+    # granted to this uid, with no other user's unresolved obligation on it,
+    # and whose own step (SET_MASTER / fresh open) succeeded.
+    def _ready_device(self, s, key, gen):
+        if key in s.live or key in s.released:
+            return
+        why = self.withheld_reason(s, key)
+        if why:
+            self.obligations.add_work(gen, 'resume', s.sid, list(key))
+            print(f"login1-stub: {key} for session {s.sid} withheld (not authorized yet)")
+            vtrace(gen, s.sid, key, 'withheld: ' + why)
+            return
+        major, minor = key
+        if major == DRM_MAJOR:
+            fd = s.devices.get(key)
+            r = drm_set_master(fd) if fd is not None else Outcome(False, errno.EBADF)
+            vtrace(gen, s.sid, key, 'set_master ' + ('ok' if r.ok else os.strerror(r.errno)))
+            if not r.ok:
+                self.obligations.add_work(gen, 'set_master', s.sid, list(key))
+                print(f"login1-stub: SET_MASTER failed for session {s.sid}: "
+                      f"{os.strerror(r.errno)} — DRM stays paused", file=sys.stderr)
+                return
+        elif major == INPUT_MAJOR:
+            old = s.devices.get(key)
+            if old is not None:
+                evdev_revoke(old)
+                os.close(old)
+                s.devices[key] = None
+            fd, r = open_device(major, minor)
+            vtrace(gen, s.sid, key, 'reopen ' + ('ok' if r.ok else os.strerror(r.errno)))
+            if not r.ok:
+                self.obligations.add_work(gen, 'reopen', s.sid, list(key))
+                print(f"login1-stub: reopening {key} failed: {os.strerror(r.errno)}",
+                      file=sys.stderr)
+                return
+            s.devices[key] = fd
+            s.isolation_failed.discard(key)
+        fd = s.devices.get(key)
+        if fd is None:
+            return
+        s.ResumeDevice(dbus.UInt32(major), dbus.UInt32(minor), dbus.types.UnixFd(fd))
+        vtrace(gen, s.sid, key, f'resume emitted fd={fd}')
+        s.live.add(key)
+
+    def retry_work(self):
+        a = self.active
+        if self.state != 'STABLE' or a is None:
+            return
+        items = [w for w in self.obligations.work() if w['sid'] == a.sid]
+        # work isn't carried across a re-exec: a paused device of the active
+        # session is owed readiness whether or not a record says so
+        if not items and set(a.devices) <= a.live:
+            return
+        self.obligations.drop_work_for(a.sid)
+        uid = a.record.uid
+        grants = [w['target'] for w in items if w['kind'] == 'grant']
+        if grants:
+            withhold = self.auth.withheld_for(uid)
+            bad = self.auth.grant_uid(uid, time.monotonic() + ACL_STEP_BUDGET_S,
+                                      withhold, [n for n in grants if os.path.exists(n)])
+            for n in sorted((set(bad) | withhold) & set(grants)):
+                self.obligations.add_work(self.gen, 'grant', a.sid, n)
+            self.auth.adopt_owner(uid)
+        for key in _drm_first(a.devices):
+            self._ready_device(a, key, self.gen)
+
+    # A session's ACTIVE= comes from its state file at registration; only the
+    # coordinator decides who is active on its seat.
+    def _settle_active(self):
+        for o in list(self.registry.sessions.values()):
+            if o.record.seat == self.seat_id and o is not self.active and o.active:
+                o._set_active(False)
+
+    def _publish(self):
+        self._settle_active()
+        reg = self.registry
+        reg._write_derived()
+        if reg.seat is not None and reg.seat.seat_id == self.seat_id:
+            sid, path = reg.active_session_for_seat(self.seat_id)
+            reg.seat.PropertiesChanged(SEAT_IFACE, {
+                'ActiveSession': dbus.Struct(
+                    (dbus.String(sid), dbus.ObjectPath(path)), signature='so'),
+            }, [])
 
 
 # -- event sources (#644) -----------------------------------------------------
@@ -2639,6 +3667,11 @@ class EventDriver:
             self.sync_now()
         except Exception as e:
             print('login1-stub: reconcile failed: %r' % e, file=sys.stderr)
+        try:
+            if self.registry.recovery_owed():
+                self.registry.retry_recovery()
+        except Exception as e:
+            print('login1-stub: recovery failed: %r' % e, file=sys.stderr)
         if self.mode == 'event' and time.monotonic() - self._reported >= REPORT_S:
             self._reported = time.monotonic()
             print('login1-stub: event counters %s' % self._report())
@@ -4123,26 +5156,260 @@ class VarlinkServer:
 
 # Event fds are not closed first: CLOEXEC drops them on success, and a failed
 # exec has to return to a daemon whose watches still work.
-def _exec_self():
+VT_SIGNALS = {signal.SIGUSR1, signal.SIGUSR2}
+_HANDOFF_RE = re.compile(r'^HANDOFF_VERSIONS = \{([0-9, ]+)\}$', re.M)
+
+
+def target_handoff_versions(path):
+    try:
+        with open(path) as f:
+            m = _HANDOFF_RE.search(f.read())
+    except OSError:
+        return None
+    return {int(x) for x in m.group(1).split(',') if x.strip()} if m else None
+
+
+def vt_signal_unblocked_threads():
+    """tids of this process's threads that would take SIGUSR1/SIGUSR2."""
+    bits = (1 << (signal.SIGUSR1 - 1)) | (1 << (signal.SIGUSR2 - 1))
+    out = []
+    for tid in sorted(os.listdir('/proc/self/task'), key=int):
+        try:
+            with open('/proc/self/task/%s/status' % tid) as f:
+                blk = next(ln for ln in f if ln.startswith('SigBlk:'))
+        except (OSError, StopIteration):
+            continue
+        if int(blk.split()[1], 16) & bits != bits:
+            out.append(int(tid))
+    return out
+
+
+def _session_state(o):
+    return {
+        'sid': o.sid, 'vtnr': o.vtnr, 'active': o.active,
+        'uid': o.record.uid, 'seat': o.record.seat,
+        'locked_hint': o.locked_hint, 'idle_hint': o.idle_hint,
+        'idle_since': o.idle_since, 'controller': o.controller,
+        'devices': {f"{maj}:{mn}": fd for (maj, mn), fd in o.devices.items()},
+        'live': [list(k) for k in sorted(o.live)],
+        'isolation_failed': [list(k) for k in sorted(o.isolation_failed)],
+        'released': [list(k) for k in sorted(o.released)],
+        'vt_fd': o.vt_fd,
+    }
+
+
+def _blob_fds(blob):
+    """(fd, (major, minor)) for every fd a handoff blob names; vt fds carry
+    (TTY_MAJOR, vtnr)."""
+    entries = blob.get('sessions') if blob.get('v') == 2 else [blob]
+    for e in entries or ():
+        for key, fd in (e.get('devices') or {}).items():
+            if isinstance(fd, int):
+                try:
+                    yield fd, tuple(int(p) for p in key.split(':'))
+                except ValueError:
+                    pass
+        if isinstance(e.get('vt_fd'), int):
+            yield e['vt_fd'], (TTY_MAJOR, e.get('vtnr') or 0)
+    for c in (blob.get('coordinators') or {}).values():
+        for d in c.get('obligations') or ():
+            if isinstance(d.get('fd'), int):
+                yield d['fd'], tuple(d.get('key') or ())
+
+
+# Before anything can spawn: a handoff fd that is never adopted must not leak
+# into a child as a live device.
+def seal_handoff_fds(blob):
+    for fd, _ in _blob_fds(blob or {}):
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
+
+
+# A session that ended during the exec was never adopted, but its compositor
+# may still hold dups of what we gave it: make them inert, then close ours.
+def release_unadopted(registry, blob):
+    kept = set()
+    for o in registry.sessions.values():
+        kept |= {fd for fd in o.devices.values() if fd is not None}
+        if o.vt_fd is not None:
+            kept.add(o.vt_fd)
+    for c in registry.coordinators.values():
+        kept |= {d['fd'] for d in c.obligations.security()
+                 if d.get('fd') is not None}
+    owner = {}
+    for e in (blob.get('sessions') if blob.get('v') == 2 else [blob]) or ():
+        for fd in (e.get('devices') or {}).values():
+            if isinstance(fd, int):
+                owner[fd] = (str(e.get('sid')), e.get('uid'), e.get('seat') or 'seat0')
+    for fd, key in _blob_fds(blob):
+        if fd in kept or len(key) != 2 or not fd_matches_device(fd, *key):
+            continue        # unverified: closing it could take out stderr
+        if key[0] == TTY_MAJOR:
+            # VT mode belongs to the VT, not the fd: leave it to an adopted
+            # session that mediates the same VT
+            if not any(o.vt_fd is not None and o.vtnr == key[1]
+                       for o in registry.sessions.values()):
+                try:
+                    fcntl.ioctl(fd, VT_SETMODE, struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
+                except OSError:
+                    pass
+        elif key[0] in (DRM_MAJOR, INPUT_MAJOR):
+            inert = (drm_drop_master(fd).ok or drm_is_master(fd) is False) \
+                if key[0] == DRM_MAJOR else evdev_revoke(fd).ok
+            sid, uid, seat = owner.get(fd, ('?', None, 'seat0'))
+            co = registry.coordinators.get(seat) or next(iter(registry.coordinators.values()), None)
+            if not inert and co is not None:
+                # its client may still hold a live dup: owed, never just closed
+                if key[0] == DRM_MAJOR:
+                    co.obligations.add_drop_master(sid, key, fd, uid)
+                    os.close(fd)        # the obligation holds its own dup
+                else:
+                    co.obligations.add_evdev_revoke(sid, key, fd, uid)
+                registry.schedule_recovery()
+                print(f"login1-stub: handoff fd={fd} ({key[0]}:{key[1]}) not adopted and "
+                      f"not inert — obligation", file=sys.stderr)
+                continue
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        print(f"login1-stub: handoff fd={fd} ({key[0]}:{key[1]}) not adopted — released")
+
+
+def handoff_blob(registry):
+    """v2: every session, the coordinators and their obligations. The legacy
+    top-level fields describe only the mediating session and only devices
+    with real fds: an older build's parser fstat()s every value."""
+    blob = {
+        'v': 2,
+        'sessions': [_session_state(o) for o in registry.sessions.values()],
+        'coordinators': {k: {'vt_owner': {str(vt): sid for vt, sid in c.vt_owner.items()},
+                             'active': c.active.sid if c.active else None,
+                             'gen': c.gen, 'state': c.state,
+                             'obligations': c.obligations.to_json()}
+                         for k, c in registry.coordinators.items()},
+    }
+    # An old build adopts one session: the front one, when it mediates; the
+    # first mediating one would follow os.listdir order.
+    primary = registry.primary()
+    holder = primary if primary is not None and primary.vt_fd is not None else \
+        next((o for o in registry.sessions.values() if o.vt_fd is not None), None) or primary
+    if holder is not None:
+        legacy = _session_state(holder)
+        legacy['devices'] = {k: fd for k, fd in legacy['devices'].items() if fd is not None}
+        for k in ('live', 'isolation_failed', 'released', 'uid', 'seat'):
+            legacy.pop(k)
+        if legacy['vt_fd'] is None:
+            legacy.pop('vt_fd')
+        blob.update(legacy)
+    return blob
+
+
+def legacy_safe(registry):
+    holders = [o for o in registry.sessions.values()
+               if o.vt_fd is not None or o.controller or o.devices]
+    if len(holders) > 1:
+        return False, '%d sessions hold devices or control' % len(holders)
+    if any(fd is None for o in holders for fd in o.devices.values()):
+        return False, 'a revoked device placeholder'
+    if any(o.isolation_failed or o.released for o in registry.sessions.values()):
+        return False, 'an unrevoked input device'
+    for c in registry.coordinators.values():
+        if not c.obligations.empty():
+            return False, 'unresolved security obligations'
+        if c.obligations.work():
+            return False, 'pending device work'
+        if c.state != 'STABLE':
+            return False, 'a VT transition (%s)' % c.state
+    return True, ''
+
+
+def _handoff_fds(registry):
+    fds = []
+    for o in registry.sessions.values():
+        fds += [fd for fd in o.devices.values() if fd is not None]
+        if o.vt_fd is not None:
+            fds.append(o.vt_fd)
+    for c in registry.coordinators.values():
+        fds += [d['fd'] for d in c.obligations.security()
+                if d.get('fd') is not None]
+    return fds
+
+
+_reexec_pending = []
+
+
+def _reexec_later(registry):
+    _reexec_pending.clear()
+    reexec_registry(registry)
+    return False
+
+
+# Replace ourselves with a fresh interpreter, keeping the pid, every session's
+# fds and the coordinators' state. VT signals are blocked across the exec: the
+# mask survives it and a pending signal stays queued, so a switch that lands
+# mid-exec is handled by the new process instead of killing it at SIG_DFL.
+def reexec_registry(registry):
+    unstable = [c for c in registry.coordinators.values() if c.state in ('RELEASING', 'SWITCH_PENDING')]
+    if unstable:
+        # the kernel may be waiting on a VT_RELDISP only we can send; the
+        # watchdog bounds how long this lasts
+        print("login1-stub: VT transition in flight — deferring re-exec")
+        if not _reexec_pending:
+            _reexec_pending.append(GLib.timeout_add(VT_RELEASE_ACK_MS,
+                                                    lambda: _reexec_later(registry)))
+        return
+    versions = target_handoff_versions(SCRIPT_PATH)
+    legacy = versions is None or 2 not in versions
+    if legacy:
+        ok, why = legacy_safe(registry)
+        if not ok:
+            print(f"login1-stub: re-exec REFUSED — {SCRIPT_PATH} is an older build that "
+                  f"cannot take this state ({why}); still running the current code, "
+                  f"a reboot rolls back", file=sys.stderr)
+            return
+    keep = _handoff_fds(registry)
+    for fd in keep:
+        os.set_inheritable(fd, True)
+    os.environ[HANDOFF_ENV] = json.dumps(handoff_blob(registry))
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS)
+    stray = [t for t in vt_signal_unblocked_threads() if t != threading.get_native_id()]
+    if stray:
+        print(f"login1-stub: threads {stray} do not block SIGUSR1/SIGUSR2 — a VT "
+              f"signal during exec could land there", file=sys.stderr)
+    if legacy:
+        # an older build never unblocks them, and a blocked SIGUSR1 leaves the
+        # kernel waiting forever on our VT_RELDISP
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
     interp = sys.executable or os.path.realpath('/proc/self/exe')
+    n = sum(len(o.devices) for o in registry.sessions.values())
+    print(f"login1-stub: re-exec {SCRIPT_PATH} via {interp} — handing off "
+          f"{len(registry.sessions)} session(s), {n} device(s)"
+          + (" (legacy handoff)" if legacy else ""))
+    sys.stdout.flush()
+    sys.stderr.flush()
     try:
         os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
-    except OSError as e:
+    except Exception as e:
+        # execv only returns on failure, and we are still the intact old
+        # process: undo everything and carry on serving
         print(f"login1-stub: re-exec FAILED ({e}) — continuing on old code",
               file=sys.stderr)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        os.environ.pop(HANDOFF_ENV, None)
+        for fd in keep:
+            os.set_inheritable(fd, False)
 
 
 # Always True: a callback that raises or returns False loses the SIGHUP source,
 # and the next HUP would then kill logind instead of re-exec'ing it.
 def _reexec_via(registry):
-    holder = next((o for o in registry.sessions.values()
-                   if o.vt_fd is not None), None) or registry.primary()
-    if holder is None:
-        print("login1-stub: no session to re-exec through — exec'ing bare",
-              file=sys.stderr)
-        _exec_self()
-        return True
-    holder.reexec()
+    try:
+        reexec_registry(registry)
+    except Exception as e:
+        print(f"login1-stub: re-exec failed: {e!r}", file=sys.stderr)
     return True
 
 
@@ -4153,6 +5420,12 @@ def main():
     sys.stderr.reconfigure(line_buffering=True)
     # Popped first thing so it cannot leak into the subprocesses we spawn.
     handoff = load_handoff()
+    seal_handoff_fds(handoff)
+    # VT signals stay blocked until the coordinator's sources exist and have
+    # reconciled against the kernel: a switch that lands meanwhile (or during
+    # the exec that started us) waits, queued, instead of hitting SIG_DFL.
+    # Every helper thread started from here inherits the block for good.
+    signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS)
     DBusGMainLoop(set_as_default=True)
 
     os.makedirs(_RUN_SYSTEMD + '/system', exist_ok=True)
@@ -4192,6 +5465,8 @@ def main():
     supervisors = UserSupervisors()
     supervisors.adopt()
     registry.supervisors = supervisors
+    for co in registry.coordinators.values():
+        co.arm_signals()
     registry.sync(handoff)
     registry.manager = manager
 
@@ -4251,6 +5526,13 @@ def main():
 
     unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, hup_handler)
 
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
+    if os.environ.get('SCHEMA_LOGIND_TEST_STOP_BEFORE_LOOP'):
+        print('VT_SIGNAL_THREADS ' + json.dumps({
+            'main': threading.get_native_id(),
+            'threads': len(os.listdir('/proc/self/task')),
+            'unblocked': vt_signal_unblocked_threads()}))
+        return
     loop.run()
 
 if __name__ == '__main__':
