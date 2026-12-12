@@ -1556,6 +1556,8 @@ class Flaky:
     def write(self, s):
         if self.armed and 'SIGHUP' in s:
             self.armed = False
+            sys.stderr.write('TEST-FAULT-FIRED\\n')
+            sys.stderr.flush()
             raise OSError(5, 'test: one-shot log failure')
         return self.real.write(s)
     def __getattr__(self, k):
@@ -1576,8 +1578,10 @@ def test_hup_callback_survives_a_failed_log_line():
         first = _wait_count(log, off, 1) and _wait_count(log, acq, 2)
         p.send_signal(_signal.SIGHUP)
         second = _wait_count(log, off, 2) and _wait_count(log, acq, 3)
+        # the injection must have fired, or a reworded log line would pass vacuously
         check('re-exec: a failed log line in the SIGHUP callback still re-execs, and the next HUP works',
-              ok and first and second and p.poll() is None and p.pid == pid,
+              ok and first and second and p.poll() is None and p.pid == pid
+              and _count(log, 'TEST-FAULT-FIRED') == 1,
               'off=%d acq=%d rc=%r tail=%r' % (_count(log, off), _count(log, acq), p.poll(),
                                                open(log).read()[-200:]))
     finally:
