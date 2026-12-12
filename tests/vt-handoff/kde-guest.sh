@@ -11,6 +11,7 @@ setup)
     L=/usr/local/bin/schema-logind.py
     pid=$(pgrep -f "^/usr/bin/python3 $L")
     cp -p $L $L.bak; install -m 0755 /tmp/branch-logind.py $L
+    [ -n "$TRACE" ] && : > /run/schema-logind-trace
     kill -HUP "$pid"; sleep 4
     echo "upgrade: pid $pid -> $(pgrep -f "^/usr/bin/python3 $L"), adopted=$(grep -c 'adopted handoff' /var/log/schema-init/schema-logind.log)"
     useradd -m bob; U=$(id -u bob)
@@ -30,6 +31,7 @@ setup)
       XDG_RUNTIME_DIR=/run/user/$U XDG_DATA_DIRS=/usr/local/share:/usr/share \
       XDG_CONFIG_DIRS=/etc/xdg:/usr/share/kde-settings/kde-profile/default/xdg XDG_MENU_PREFIX=plasma- \
       QT_LOGGING_RULES="kwin_wayland_drm.debug=true;kwin_core.debug=true" \
+      QT_MESSAGE_PATTERN="%{time boot} %{category}: %{message}" \
       XDG_SESSION_ID=$SID LANG=en_US.UTF-8 PLASMA_USE_SYSTEMD_SCOPE=0 XDG_CURRENT_DESKTOP=KDE \
       XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=user XDG_SESSION_DESKTOP=KDE XDG_SEAT=seat0 XDG_VTNR=$BVT \
       DESKTOP_SESSION=plasma KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 KDE_SESSION_UID=$U \
@@ -63,6 +65,54 @@ diag)    # state while a desktop fails to come back
     done
     ps -eo pid,user,%cpu,comm --sort=-%cpu | head -6
     tail -30 /var/log/schema-init/schema-logind.log | grep -av Inhibit
+    ;;
+sampler)    # every 100 ms on CLOCK_BOOTTIME: fg VT, DRM master, card fds' client ids
+    mount -t debugfs none /sys/kernel/debug 2>/dev/null
+    setsid python3 - "$A" >/tmp/sampler.log 2>&1 </dev/null <<'PY' &
+import glob, os, pwd, sys, time
+def card_fds(pid):
+    out = []
+    for f in glob.glob(f"/proc/{pid}/fd/*"):
+        try:
+            if os.readlink(f).startswith("/dev/dri/card"):
+                cid = [l.split()[1] for l in open(f"/proc/{pid}/fdinfo/{os.path.basename(f)}") if l.startswith("drm-client-id")]
+                out.append(f"{os.path.basename(f)}:{cid[0] if cid else '?'}")
+        except OSError:
+            pass
+    return ",".join(sorted(out))
+def pids(user, comm):
+    uid = pwd.getpwnam(user).pw_uid if user != "root" else 0
+    r = []
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                if os.stat(f"/proc/{p}").st_uid == uid and open(f"/proc/{p}/comm").read().strip() == comm:
+                    r.append(p)
+            except OSError:
+                pass
+    return r
+end = time.monotonic() + 1500
+while time.monotonic() < end:
+    t = time.clock_gettime(time.CLOCK_BOOTTIME)
+    fg = open("/sys/class/tty/tty0/active").read().strip()
+    masters = []
+    for c in glob.glob("/sys/kernel/debug/dri/*/clients"):
+        for l in open(c).read().splitlines()[1:]:
+            f = l.split()
+            if len(f) >= 9 and f[3] == "y":
+                masters.append(f"{f[0]}/{f[1]}#{f[-1]}")
+    logind = [p for p in pids("root", "python3") if b"schema-logind" in open(f"/proc/{p}/cmdline", "rb").read()]
+    row = [f"{t:.3f}", fg, "master=" + ";".join(sorted(set(masters)))]
+    row += [f"logind={card_fds(p)}" for p in logind]
+    row += [f"kwin-{u}={card_fds(p)}" for u in ("bob", sys.argv[1]) for p in pids(u, "kwin_wayland")]
+    print(" ".join(row), flush=True)
+    time.sleep(0.1)
+PY
+    ;;
+collect)
+    d=/tmp/kde-artifacts; rm -rf $d; mkdir -p $d
+    cp /var/log/schema-init/schema-logind.log /tmp/sampler.log /home/bob/kwin-debug.log /tmp/bob-session.log $d/ 2>/dev/null
+    chmod -R a+rX $d
     ;;
 typed)
     for u in bob "$A"; do echo "$u: $(tr -d '\n' < /tmp/typed-$u)"; done

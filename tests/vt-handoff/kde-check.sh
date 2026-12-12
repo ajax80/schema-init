@@ -23,7 +23,7 @@ shot() { rm -f "$OUT/$1.ppm"; mon "screendump $OUT/$1.ppm"; for _ in $(seq 25); 
 # compositor a few percent
 lit() { magick "$OUT/$1.ppm" -colorspace gray -threshold 9% -format '%[fx:int(100*mean)]' info:; }
 
-OUT=$RUN/kde; rm -rf "$OUT"; mkdir -p "$OUT"
+OUT=${OUT:-$RUN/kde}; rm -rf "$OUT"; mkdir -p "$OUT"
 [ -f "$RUN/qemu.pid" ] && kill "$(cat "$RUN/qemu.pid")" 2>/dev/null && sleep 2
 rm -f "$RUN/overlay.qcow2" "$RUN/mon.sock"
 qemu-img create -q -f qcow2 -b "$DISK" -F qcow2 "$RUN/overlay.qcow2" || exit 1
@@ -46,12 +46,13 @@ else
     g 'cat > /tmp/branch-logind.py' < "$REPO/scripts/schema-logind.py"
 fi
 g 'cat > /tmp/kde-guest.sh' < "$HERE/kde-guest.sh"
-root bash /tmp/kde-guest.sh setup | tee "$OUT/setup.txt"
+root env TRACE="${TRACE:-}" bash /tmp/kde-guest.sh setup | tee "$OUT/setup.txt"
 # first login (plasmashell, Welcome Center) on llvmpipe saturates the guest
 sleep 120
 root bash /tmp/kde-guest.sh konsoles
 sleep 8
 BVT=$(g cat /tmp/bob-vt)
+[ -n "${TRACE:-}" ] && root bash /tmp/kde-guest.sh sampler
 fails=0; res=()
 for i in $(seq 1 12); do
     for vt in 1 "$BVT"; do
@@ -83,6 +84,10 @@ root grep -ac "Traceback" /var/log/schema-init/schema-logind.log | sed 's/^/trac
 # a compositor that stops answering D-Bus misses the ack deadline; logind
 # releases anyway (VTC-09), and a slow return to it is that compositor's stall
 root grep -a "ack(s) missing" /var/log/schema-init/schema-logind.log | sort | uniq -c | sed 's/^/acks: /'
+if [ -n "${TRACE:-}" ]; then
+    root bash /tmp/kde-guest.sh collect
+    g 'tar -C /tmp -cf - kde-artifacts' | tar -C "$OUT" -xf -
+fi
 for f in "$OUT"/*.ppm; do magick "$f" "${f%.ppm}.png" 2>/dev/null && rm -f "$f"; done
 echo "fails=$fails"
 [ "$fails" = 0 ]

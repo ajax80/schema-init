@@ -1,7 +1,7 @@
 #!/bin/bash
 # Host side of the VT coordinator matrix.
 #
-#   SUDO_PASS=… tests/vt-handoff/run-matrix.sh          all 34 cases
+#   SUDO_PASS=… tests/vt-handoff/run-matrix.sh          every case
 #   ONLY=05 SUDO_PASS=… tests/vt-handoff/run-matrix.sh  one case
 #
 # Boots a throwaway overlay of an installed schema-init KDE disk (DISK, the
