@@ -111,8 +111,11 @@ jobs:
           fetch-depth: 0
       # 26.04 split qemu-user-static: qemu-user ships the static binaries,
       # qemu-user-binfmt registers them (fix-binary, so the chroot needs no copy).
+      # The runner image's packages.microsoft.com source is unused here, and its
+      # 403s failed apt-get update and the whole job (run 48845668969).
       - name: host deps
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*
           sudo apt-get update && sudo apt-get install -y qemu-user qemu-user-binfmt debootstrap
           cat /proc/sys/fs/binfmt_misc/qemu-arm
       - id: week
