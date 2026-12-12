@@ -876,7 +876,7 @@ class Obligations:
             os.set_inheritable(own, False)
         except OSError:
             own = None
-        if own is not None or not held:
+        if own is not None or None not in held:
             held.append(own)
 
     def _drop_master_entry(self, k):

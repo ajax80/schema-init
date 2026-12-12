@@ -542,6 +542,16 @@ def test_drop_master_obligation_keeps_every_file():
     owed = [d for d in ob.security() if d['kind'] == 'drop_master']
     check('drop_master obligation: a second failed file for the same session device is tracked too, the same file once',
           len(owed) == 2, repr(owed))
+    c = os.open('/dev/null', os.O_RDWR)
+
+    def nodup(fd):
+        raise OSError(errno.EMFILE, 'test')
+    with Patch(L.os, dup=nodup):
+        ob.add_drop_master('42', (226, 0), c)     # can't keep a dup of a third file
+    owed = [d for d in ob.security() if d['kind'] == 'drop_master']
+    check('drop_master obligation: a file it could not dup still stands, as lost',
+          len(owed) == 3 and owed[-1]['fd'] is None, repr(owed))
+    os.close(c)
     for f in (a, b):
         os.close(f)
 
