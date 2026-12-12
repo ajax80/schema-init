@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.39
+Version:        0.4.40
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -597,6 +597,23 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Sat Dec 12 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.40-1
+- Safe multi-user VT switching in schema-logind (#671): one VT transition
+  coordinator owns release, acquire and device authority, with one signal
+  pair, generations and bounded setfacl; a background session can't ack,
+  take DRM master or resume devices (#670), seat ACLs are granted before
+  ResumeDevice so the compositor can reopen the card on return (#668), and
+  a session's VT signal sources go with its mediation (#669)
+- schema-logind survives a SIGHUP at any point of a live upgrade: one that
+  lands before the handler exists (startup, or across the re-exec) is
+  queued instead of killing the daemon, a failed re-exec rolls back fully,
+  and its diagnostics can't break the HUP path (#678)
+- schema-logind event-driver leftovers from #659 (#667)
+- ISO installs mark plasma-setup done when Anaconda made the user, so a
+  stock-systemd boot of the fallback entry lands on the real login (#643)
+- Test rig and CI: the vt-handoff rig keeps the sudo password out of every
+  argv (#673); CI drops the runner's unused Microsoft apt source (#672)
+
 * Thu Dec 10 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.39-1
 - Idle wake-ups (#644): the init stack now idles at stock systemd's rate
   (DBox A/B: 2.10 vs 2.21 ctxt/s; was 6.15 vs 2.14):
