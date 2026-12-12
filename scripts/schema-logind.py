@@ -333,6 +333,7 @@ ACTIVE_VT_PATH = os.environ.get('SCHEMA_LOGIND_ACTIVE_VT', '/sys/class/tty/tty0/
 VT_POLL_MS = 250
 DRM_MAJOR = 226
 VT_ACTIVATE = 0x5606
+VT_GETMODE = 0x5601
 VT_SETMODE = 0x5602
 VT_RELDISP = 0x5605
 VT_AUTO = 0
@@ -2721,7 +2722,9 @@ class VTTransitionCoordinator:
     # A getty's vhangup() on a session's VT hangs up every fd open on it, ours
     # included: each VT ioctl then fails EIO, and a switch waiting on our
     # VT_RELDISP would wait forever. VT_PROCESS belongs to the VT and this
-    # process, not the fd, so a fresh fd answers for it.
+    # process, not the fd, so a fresh fd answers for it. Only re-state the
+    # mode if it was lost: VT_SETMODE cancels a pending switch (vt_newvt = -1)
+    # and the RELDISP it waits for would then fail EINVAL.
     def _reopen_vt(self, dead):
         o = next((x for x in self._mediated() if x.vt_fd == dead), None)
         if o is None or not o.vtnr:
@@ -2733,10 +2736,11 @@ class VTTransitionCoordinator:
             return None
         mode = struct.pack('bbhhh', VT_PROCESS, 0, signal.SIGUSR1, signal.SIGUSR2, 0)
         try:
-            fcntl.ioctl(fd, VT_SETMODE, mode)
+            if struct.unpack('bbhhh', fcntl.ioctl(fd, VT_GETMODE, bytes(8)))[0] != VT_PROCESS:
+                fcntl.ioctl(fd, VT_SETMODE, mode)
         except OSError as e:
             os.close(fd)
-            print(f"login1-stub: VT {o.vtnr} reopened but VT_SETMODE failed: {e}", file=sys.stderr)
+            print(f"login1-stub: VT {o.vtnr} reopened but its mode could not be kept: {e}", file=sys.stderr)
             return None
         o.vt_fd = fd
         try:

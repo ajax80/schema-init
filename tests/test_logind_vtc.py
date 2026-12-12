@@ -14,6 +14,8 @@ import pwd
 import subprocess
 import sys
 import tempfile
+import signal
+import struct
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1710,12 +1712,15 @@ def test_adopted_active_session_paused_device_resumed():
 
 
 def test_hung_up_vt_fd_reopened():
+    # vhangup() leaves the VT in VT_PROCESS for us with the switch still
+    # pending; a VT_SETMODE would cancel it (vt_newvt = -1) and RELDISP EINVAL
     r = Rig([('127', 1001, 2)], fg=2)
     try:
         r.start('127')
         o = r.reg.sessions['127']
         dead = o.vt_fd
         fresh = []
+        pending = [True]
 
         def open_vt(vtnr):
             fd = r._fd('127-new')
@@ -1723,15 +1728,45 @@ def test_hung_up_vt_fd_reopened():
             return fd
 
         def ioctl(fd, req, arg=0):
-            if fd == dead and req in (L.VT_RELDISP, L.VT_SETMODE):
-                raise OSError(errno.EIO, 'hung up')     # getty's vhangup() on that tty
+            if fd == dead and req in (L.VT_RELDISP, L.VT_SETMODE, L.VT_GETMODE):
+                raise OSError(errno.EIO, 'hung up')
+            if req == L.VT_GETMODE:
+                return struct.pack('bbhhh', L.VT_PROCESS, 0, signal.SIGUSR1, signal.SIGUSR2, 0)
+            if req == L.VT_SETMODE:
+                pending[0] = False
+            if req == L.VT_RELDISP and arg == 1 and not pending[0]:
+                raise OSError(errno.EINVAL, 'no switch pending')
             return r._ioctl(fd, req, arg)
         with Patch(L, open_vt=open_vt), Patch(L.fcntl, ioctl=ioctl):
             got = r.co._reldisp(dead, 1)
-        check('VT: a hung-up mediation fd is reopened, VT_PROCESS re-stated, RELDISP retried (KDE check wedge)',
+        check('VT: a hung-up mediation fd is reopened and RELDISP retried, the pending switch kept (KDE check wedge)',
               got.ok and fresh and fresh[0][0] == 2 and o.vt_fd == fresh[0][1]
-              and ('127-new', 'SETMODE') in r.log and ('127-new', 'RELDISP(1)') in r.log,
+              and ('127-new', 'SETMODE') not in r.log and ('127-new', 'RELDISP(1)') in r.log,
               repr((got, fresh, o.vt_fd, r.log)))
+    finally:
+        r.close()
+
+
+def test_reopened_vt_restores_lost_mediation():
+    r = Rig([('128', 1001, 2)], fg=2)
+    try:
+        r.start('128')
+        o = r.reg.sessions['128']
+        dead = o.vt_fd
+
+        def open_vt(vtnr):
+            return r._fd('128-new')
+
+        def ioctl(fd, req, arg=0):
+            if fd == dead:
+                raise OSError(errno.EIO, 'hung up')
+            if req == L.VT_GETMODE:
+                return struct.pack('bbhhh', L.VT_AUTO, 0, 0, 0, 0)
+            return r._ioctl(fd, req, arg)
+        with Patch(L, open_vt=open_vt), Patch(L.fcntl, ioctl=ioctl):
+            r.co._reldisp(dead, 1)
+        check('VT: a reopened VT that lost VT_PROCESS gets it re-stated',
+              ('128-new', 'SETMODE') in r.log, repr(r.log))
     finally:
         r.close()
 
@@ -1889,6 +1924,7 @@ TESTS = [
     test_failed_revoke_without_entry_owes_nothing,
     test_adopted_active_session_paused_device_resumed,
     test_hung_up_vt_fd_reopened,
+    test_reopened_vt_restores_lost_mediation,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,
