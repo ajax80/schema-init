@@ -1541,6 +1541,54 @@ def test_signal_during_exec():
         busd.terminate()
 
 
+# Runs the real daemon with stdout failing exactly once, on the SIGHUP
+# callback's first diagnostic: the callback must still re-exec and keep its
+# source. The re-exec'd process writes to the log normally.
+FLAKY_HUP_LOG = '''
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('__logind__', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+sys.argv = sys.argv[1:]
+spec.loader.exec_module(m)
+class Flaky:
+    def __init__(self, real):
+        self.real, self.armed = real, True
+    def write(self, s):
+        if self.armed and 'SIGHUP' in s:
+            self.armed = False
+            raise OSError(5, 'test: one-shot log failure')
+        return self.real.write(s)
+    def __getattr__(self, k):
+        return getattr(self.real, k)
+m.main.__globals__['sys'].stdout = Flaky(sys.stdout)
+m.main()
+'''
+
+
+def test_hup_callback_survives_a_failed_log_line():
+    script = os.path.join(REPO, 'scripts', 'schema-logind.py')
+    p, busd, log = _spawn_logind(argv=[sys.executable, '-c', FLAKY_HUP_LOG, script])
+    acq, off = "Successfully acquired 'org.freedesktop.login1'", 'handing off'
+    try:
+        ok = _wait_count(log, acq, 1)
+        pid = p.pid
+        p.send_signal(_signal.SIGHUP)        # its first log line fails
+        first = _wait_count(log, off, 1) and _wait_count(log, acq, 2)
+        p.send_signal(_signal.SIGHUP)
+        second = _wait_count(log, off, 2) and _wait_count(log, acq, 3)
+        check('re-exec: a failed log line in the SIGHUP callback still re-execs, and the next HUP works',
+              ok and first and second and p.poll() is None and p.pid == pid,
+              'off=%d acq=%d rc=%r tail=%r' % (_count(log, off), _count(log, acq), p.poll(),
+                                               open(log).read()[-200:]))
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        busd.terminate()
+
+
 def _count(log, text):
     with open(log) as f:
         return f.read().count(text)
@@ -2385,6 +2433,7 @@ TESTS = [
     test_signal_during_exec,
     test_hup_during_startup_is_queued,
     test_reexec_rollback_survives_any_failure_before_exec,
+    test_hup_callback_survives_a_failed_log_line,
     test_v2_roundtrip_all_sessions,
     test_legacy_fields_safe,
     test_handoff_fds_sealed_before_anything_spawns,

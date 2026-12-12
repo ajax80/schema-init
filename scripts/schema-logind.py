@@ -5369,7 +5369,7 @@ def reexec_registry(registry):
     if unstable:
         # the kernel may be waiting on a VT_RELDISP only we can send; the
         # watchdog bounds how long this lasts
-        print("login1-stub: VT transition in flight — deferring re-exec")
+        _say("login1-stub: VT transition in flight — deferring re-exec")
         if not _reexec_pending:
             _reexec_pending.append(GLib.timeout_add(VT_RELEASE_ACK_MS,
                                                     lambda: _reexec_later(registry)))
@@ -5379,9 +5379,9 @@ def reexec_registry(registry):
     if legacy:
         ok, why = legacy_safe(registry)
         if not ok:
-            print(f"login1-stub: re-exec REFUSED — {SCRIPT_PATH} is an older build that "
-                  f"cannot take this state ({why}); still running the current code, "
-                  f"a reboot rolls back", file=sys.stderr)
+            _say(f"login1-stub: re-exec REFUSED — {SCRIPT_PATH} is an older build that "
+                 f"cannot take this state ({why}); still running the current code, "
+                 f"a reboot rolls back", err=True)
             return
     keep = _handoff_fds(registry)
     old_mask = None
@@ -5554,7 +5554,7 @@ def main():
     # the main loop, where no D-Bus reply is half-written and no VT release is
     # mid-flight, not from an async signal handler between two bytecodes.
     def hup_handler():
-        print("login1-stub: SIGHUP — re-exec requested")
+        _say("login1-stub: SIGHUP — re-exec requested")
         # Only one session can hold VT mediation and taken device fds, and only
         # those are what the handoff exists to preserve. Re-exec through that
         # session so its release-in-flight check is the one that runs; with no
