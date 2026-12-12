@@ -17,10 +17,11 @@ DISK=${DISK:-$HOME/Ocean/vm/isotest/isotest.qcow2}
 RUN=${RUN:-$(dirname "$DISK")/vtc}
 PORT=${PORT:-2224}
 GUSER=${GUSER:-ajax80}
-PASS=${SUDO_PASS:?SUDO_PASS = the guest user\'s sudo password}
+PASS=${SUDO_PASS:?SUDO_PASS = the guest user\'s sudo password}; unset SUDO_PASS; export -n PASS
 OLD_REV=${OLD_REV:-256bdba}
 SSHO=(-o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "$PORT")
 g() { ssh -o BatchMode=yes "${SSHO[@]}" "$GUSER@127.0.0.1" "$@"; }
+. "$HERE/host-sudo.sh"
 
 if [ "${REUSE:-0}" != 1 ]; then
     [ -f "$RUN/qemu.pid" ] && kill "$(cat "$RUN/qemu.pid")" 2>/dev/null && sleep 2
@@ -36,7 +37,7 @@ if [ "${REUSE:-0}" != 1 ]; then
         -monitor unix:"$RUN/mon.sock",server,nowait -serial file:"$RUN/serial.log" \
         -pidfile "$RUN/qemu.pid" -daemonize || exit 1
     for _ in $(seq 1 60); do
-        sshpass -p "$PASS" ssh-copy-id "${SSHO[@]}" "$GUSER@127.0.0.1" >/dev/null 2>&1 && break
+        copy_id "${SSHO[@]}" "$GUSER@127.0.0.1" >/dev/null 2>&1 && break
         sleep 4
     done
     g true || { echo "guest never answered ssh" >&2; exit 1; }
@@ -48,16 +49,16 @@ cp -r "$HERE"/. "$STAGE/"
 cp "$REPO/scripts/schema-logind.py" "$STAGE/schema-logind.py"
 git -C "$REPO" show "$OLD_REV:scripts/schema-logind.py" > "$STAGE/schema-logind.py.old" || exit 1
 tar -C "$STAGE" -czf - . | g 'cat > /tmp/vtc-stage.tgz'
-g "echo '$PASS' | sudo -S -p '' sh -c 'rm -rf /var/tmp/vtc && mkdir -p /var/tmp/vtc && tar -xzf /tmp/vtc-stage.tgz -C /var/tmp/vtc && chown -R root:root /var/tmp/vtc && chmod -R a+rX /var/tmp/vtc'"
+sg sh -c 'rm -rf /var/tmp/vtc && mkdir -p /var/tmp/vtc && tar -xzf /tmp/vtc-stage.tgz -C /var/tmp/vtc && chown -R root:root /var/tmp/vtc && chmod -R a+rX /var/tmp/vtc'
 rm -rf "$STAGE"
 
-g "echo '$PASS' | sudo -S -p '' env ONLY='${ONLY:-}' sh /var/tmp/vtc/matrix.sh" | tee "$RUN/matrix.out"
+sg env ONLY="${ONLY:-}" sh /var/tmp/vtc/matrix.sh | tee "$RUN/matrix.out"
 rm -rf "$RUN/out"
 g 'tar -czf - -C /var/tmp/vtc out' | tar -xzf - -C "$RUN"
 cp "$RUN/out/results.tsv" "$HERE/last-results.tsv"
 echo ">> results: $HERE/last-results.tsv  logs: $RUN/out/"
 if [ "${KEEP:-0}" != 1 ] && [ "${REUSE:-0}" != 1 ]; then
-    g "echo '$PASS' | sudo -S -p '' poweroff" >/dev/null 2>&1
+    sg poweroff >/dev/null 2>&1
     sleep 10
     [ -f "$RUN/qemu.pid" ] && kill "$(cat "$RUN/qemu.pid")" 2>/dev/null
 fi
