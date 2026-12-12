@@ -1709,6 +1709,33 @@ def test_adopted_active_session_paused_device_resumed():
         r.close()
 
 
+def test_hung_up_vt_fd_reopened():
+    r = Rig([('127', 1001, 2)], fg=2)
+    try:
+        r.start('127')
+        o = r.reg.sessions['127']
+        dead = o.vt_fd
+        fresh = []
+
+        def open_vt(vtnr):
+            fd = r._fd('127-new')
+            fresh.append((vtnr, fd))
+            return fd
+
+        def ioctl(fd, req, arg=0):
+            if fd == dead and req in (L.VT_RELDISP, L.VT_SETMODE):
+                raise OSError(errno.EIO, 'hung up')     # getty's vhangup() on that tty
+            return r._ioctl(fd, req, arg)
+        with Patch(L, open_vt=open_vt), Patch(L.fcntl, ioctl=ioctl):
+            got = r.co._reldisp(dead, 1)
+        check('VT: a hung-up mediation fd is reopened, VT_PROCESS re-stated, RELDISP retried (KDE check wedge)',
+              got.ok and fresh and fresh[0][0] == 2 and o.vt_fd == fresh[0][1]
+              and ('127-new', 'SETMODE') in r.log and ('127-new', 'RELDISP(1)') in r.log,
+              repr((got, fresh, o.vt_fd, r.log)))
+    finally:
+        r.close()
+
+
 def test_target_versions_parse():
     check('downgrade: a target\'s HANDOFF_VERSIONS is read without importing it',
           L.target_handoff_versions(_target({1, 2})) == {1, 2}
@@ -1861,6 +1888,7 @@ TESTS = [
     test_unadopted_vt_fd_keeps_shared_vt_mediated,
     test_failed_revoke_without_entry_owes_nothing,
     test_adopted_active_session_paused_device_resumed,
+    test_hung_up_vt_fd_reopened,
     test_target_versions_parse,
     test_downgrade_refused,
     test_downgrade_legacy_safe_ok,

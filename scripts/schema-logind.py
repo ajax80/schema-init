@@ -1504,6 +1504,10 @@ def drm_is_master(fd):
         return None
 
 
+def open_vt(vtnr):
+    return os.open(f'/dev/tty{vtnr}', os.O_RDWR | os.O_NOCTTY)
+
+
 def open_device(major, minor):
     if major == INPUT_MAJOR:
         err = fault('REOPEN')
@@ -1736,7 +1740,7 @@ class Login1Session(dbus.service.Object):
         if self.vtnr is None or self.vt_fd is not None:
             return
         try:
-            fd = os.open(f'/dev/tty{self.vtnr}', os.O_RDWR | os.O_NOCTTY)
+            fd = open_vt(self.vtnr)
         except Exception as e:
             print(f"login1-stub: VT mediation open failed: {e}", file=sys.stderr)
             return
@@ -2703,12 +2707,44 @@ class VTTransitionCoordinator:
                     return OK
             return Outcome(False, errno.EBADF)
         r = _ioctl_outcome('RELDISP', fd, VT_RELDISP, arg)
+        if r.errno == errno.EIO:
+            fresh = self._reopen_vt(fd)
+            if fresh is not None:
+                r = _ioctl_outcome('RELDISP', fresh, VT_RELDISP, arg)
         if r.ok:
             print(f"login1-stub: VT_RELDISP({arg}) ok")
         else:
             print(f"login1-stub: VT_RELDISP({arg}) failed: {os.strerror(r.errno)}",
                   file=sys.stderr)
         return r
+
+    # A getty's vhangup() on a session's VT hangs up every fd open on it, ours
+    # included: each VT ioctl then fails EIO, and a switch waiting on our
+    # VT_RELDISP would wait forever. VT_PROCESS belongs to the VT and this
+    # process, not the fd, so a fresh fd answers for it.
+    def _reopen_vt(self, dead):
+        o = next((x for x in self._mediated() if x.vt_fd == dead), None)
+        if o is None or not o.vtnr:
+            return None
+        try:
+            fd = open_vt(o.vtnr)
+        except OSError as e:
+            print(f"login1-stub: VT {o.vtnr} fd hung up, reopen failed: {e}", file=sys.stderr)
+            return None
+        mode = struct.pack('bbhhh', VT_PROCESS, 0, signal.SIGUSR1, signal.SIGUSR2, 0)
+        try:
+            fcntl.ioctl(fd, VT_SETMODE, mode)
+        except OSError as e:
+            os.close(fd)
+            print(f"login1-stub: VT {o.vtnr} reopened but VT_SETMODE failed: {e}", file=sys.stderr)
+            return None
+        o.vt_fd = fd
+        try:
+            os.close(dead)
+        except OSError:
+            pass
+        print(f"login1-stub: VT {o.vtnr} mediation fd was hung up — reopened")
+        return fd
 
     # -- ownership ------------------------------------------------------------
 
