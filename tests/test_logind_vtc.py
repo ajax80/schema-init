@@ -538,10 +538,16 @@ def test_drop_master_obligation_keeps_every_file():
     a, b = os.open('/dev/null', os.O_RDWR), os.open('/dev/null', os.O_RDWR)
     ob.add_drop_master('42', (226, 0), a)
     ob.add_drop_master('42', (226, 0), b)          # a re-take's different file, failed too
-    ob.add_drop_master('42', (226, 0), os.dup(b))  # the same file again: one entry
+    b2 = os.dup(b)
+    ob.add_drop_master('42', (226, 0), b2)         # the same file again: one entry
+    os.close(b2)
     owed = [d for d in ob.security() if d['kind'] == 'drop_master']
-    check('drop_master obligation: a second failed file for the same session device is tracked too, the same file once',
-          len(owed) == 2, repr(owed))
+    me = os.getpid()
+    known = L._kcmp_file(me, a, me, b) is not None
+    # kcmp refused (a container's seccomp, say): sameness unknown, so both stay
+    check('drop_master obligation: a second failed file for the same session device is tracked too, the same file once '
+          '(both kept when kcmp can\'t tell)', len(owed) == (2 if known else 3), repr((known, owed)))
+    n = len(owed)
     c = os.open('/dev/null', os.O_RDWR)
 
     def nodup(fd):
@@ -550,7 +556,7 @@ def test_drop_master_obligation_keeps_every_file():
         ob.add_drop_master('42', (226, 0), c)     # can't keep a dup of a third file
     owed = [d for d in ob.security() if d['kind'] == 'drop_master']
     check('drop_master obligation: a file it could not dup still stands, as lost',
-          len(owed) == 3 and owed[-1]['fd'] is None, repr(owed))
+          len(owed) == n + 1 and owed[-1]['fd'] is None, repr(owed))
     os.close(c)
     for f in (a, b):
         os.close(f)
@@ -1871,17 +1877,23 @@ def test_released_drm_never_resumed():
         r.start('142')
         o = r.reg.sessions['142']
         real = r._ioctl
-        card = o.devices[DRM]
-        me = os.getpid()
+        same = {o.devices[DRM]}
+        real_dup = os.dup
+
+        def dup(fd):
+            new = real_dup(fd)
+            if fd in same:
+                same.add(new)
+            return new
 
         def ioctl(fd, req, arg=0):
             # the obligation's own dup is the same drm file: it fails the same way
-            if req == L.DRM_IOCTL_DROP_MASTER and (fd == card or L._kcmp_file(me, fd, me, card)):
+            if req == L.DRM_IOCTL_DROP_MASTER and fd in same:
                 raise OSError(errno.EIO, 'test')
             if req == L.DRM_IOCTL_MODE_ATOMIC:
                 return 0                                  # still master
             return real(fd, req, arg)
-        with Patch(L.fcntl, ioctl=ioctl):
+        with Patch(L.fcntl, ioctl=ioctl), Patch(L.os, dup=dup):
             _within(_as_controller(o), lambda: o.ReleaseDevice(*DRM, sender=':1.1'))
             r.co.on_release(); spin(0.6)
             r.fg[0] = 3
