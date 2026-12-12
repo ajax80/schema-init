@@ -1527,6 +1527,10 @@ def test_legacy_fields_safe():
     r, a, b = _handoff_rig()
     try:
         a.vt_fd = os.open('/dev/null', os.O_RDWR)
+        # registration follows os.listdir order: CI listed 111 first
+        sess = r.reg.sessions
+        for k in sorted(sess, reverse=True):
+            sess[k] = sess.pop(k)
         blob = L.handoff_blob(r.reg)
         top = {k: v for k, v in blob.items() if k not in ('v', 'sessions', 'coordinators')}
         check('handoff v2: legacy top-level fields name only the mediating session, no nulls',

@@ -5112,8 +5112,11 @@ def handoff_blob(registry):
                              'obligations': c.obligations.to_json()}
                          for k, c in registry.coordinators.items()},
     }
-    holder = next((o for o in registry.sessions.values() if o.vt_fd is not None), None) \
-        or registry.primary()
+    # An old build adopts one session: the front one, when it mediates; the
+    # first mediating one would follow os.listdir order.
+    primary = registry.primary()
+    holder = primary if primary is not None and primary.vt_fd is not None else \
+        next((o for o in registry.sessions.values() if o.vt_fd is not None), None) or primary
     if holder is not None:
         legacy = _session_state(holder)
         legacy['devices'] = {k: fd for k, fd in legacy['devices'].items() if fd is not None}
