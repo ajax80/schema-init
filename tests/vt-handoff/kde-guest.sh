@@ -3,7 +3,8 @@ U=$(id -u bob 2>/dev/null)
 A=$(awk -F: '$3>=1000 && $3<65000 {print $1; exit}' /etc/passwd)
 senv() {    # USER UID: run as that user inside their Plasma session
     u=$1; id=$2; shift 2
-    runuser -u "$u" -- env HOME="$(getent passwd "$u" | cut -d: -f6)" XDG_RUNTIME_DIR=/run/user/$id \
+    runuser -u "$u" -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$(getent passwd "$u" | cut -d: -f6)" \
+        USER="$u" LOGNAME="$u" XDG_RUNTIME_DIR=/run/user/$id \
         WAYLAND_DISPLAY=wayland-0 QT_QPA_PLATFORM=wayland DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$id/bus "$@"
 }
 case $1 in
@@ -27,7 +28,12 @@ setup)
     SID=$(/usr/local/bin/schema-session-register --uid $U --user bob --seat seat0 --vtnr $BVT \
           --type wayland --class user --desktop KDE --display --service vtc-kde --leader $LEADER)
     echo "bob: session $SID"
-    setsid runuser -u bob -- env HOME=/home/bob USER=bob LOGNAME=bob SHELL=/bin/bash \
+    # env -i: a real login carries no SUDO_*; with SUDO_UID set kbuildsycoca
+    # chowns bob's ksycoca to the sudo caller, fails, never writes it, and kwin
+    # then rebuilds it on its main thread for every service lookup (the ~30 s
+    # black returns this check used to show)
+    setsid runuser -u bob -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+      HOME=/home/bob USER=bob LOGNAME=bob SHELL=/bin/bash \
       XDG_RUNTIME_DIR=/run/user/$U XDG_DATA_DIRS=/usr/local/share:/usr/share \
       XDG_CONFIG_DIRS=/etc/xdg:/usr/share/kde-settings/kde-profile/default/xdg XDG_MENU_PREFIX=plasma- \
       QT_LOGGING_RULES="kwin_wayland_drm.debug=true;kwin_core.debug=true" \
