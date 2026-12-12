@@ -5384,39 +5384,57 @@ def reexec_registry(registry):
                   f"a reboot rolls back", file=sys.stderr)
             return
     keep = _handoff_fds(registry)
-    for fd in keep:
-        os.set_inheritable(fd, True)
-    os.environ[HANDOFF_ENV] = json.dumps(handoff_blob(registry))
-    # SIGHUP too when the target will unblock it: python startup before its
-    # main() is the widest window, and exec resets the handler to SIG_DFL
-    hup = {signal.SIGHUP} if target_unblocks_sighup(SCRIPT_PATH) else set()
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS | hup)
-    stray = [t for t in vt_signal_unblocked_threads() if t != threading.get_native_id()]
-    if stray:
-        print(f"login1-stub: threads {stray} do not block SIGUSR1/SIGUSR2 — a VT "
-              f"signal during exec could land there", file=sys.stderr)
-    if legacy:
-        # an older build never unblocks them, and a blocked SIGUSR1 leaves the
-        # kernel waiting forever on our VT_RELDISP
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
-    interp = sys.executable or os.path.realpath('/proc/self/exe')
-    n = sum(len(o.devices) for o in registry.sessions.values())
-    print(f"login1-stub: re-exec {SCRIPT_PATH} via {interp} — handing off "
-          f"{len(registry.sessions)} session(s), {n} device(s)"
-          + (" (legacy handoff)" if legacy else ""))
-    sys.stdout.flush()
-    sys.stderr.flush()
+    old_mask = None
+    err = None
+    # Everything from the first inheritable fd to execv is undone in finally:
+    # execv only ever comes back by raising, and anything that raises before
+    # it (a failing flush, a bad blob) must not leave signals blocked, the
+    # handoff env set or session fds inheritable in a daemon that carries on.
     try:
+        for fd in keep:
+            os.set_inheritable(fd, True)
+        os.environ[HANDOFF_ENV] = json.dumps(handoff_blob(registry))
+        # SIGHUP too when the target will unblock it: python startup before its
+        # main() is the widest window, and exec resets the handler to SIG_DFL
+        hup = {signal.SIGHUP} if target_unblocks_sighup(SCRIPT_PATH) else set()
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, VT_SIGNALS | hup)
+        stray = [t for t in vt_signal_unblocked_threads() if t != threading.get_native_id()]
+        if stray:
+            _say(f"login1-stub: threads {stray} do not block SIGUSR1/SIGUSR2 — a VT "
+                 f"signal during exec could land there", err=True)
+        if legacy:
+            # an older build never unblocks them, and a blocked SIGUSR1 leaves the
+            # kernel waiting forever on our VT_RELDISP
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, VT_SIGNALS)
+        interp = sys.executable or os.path.realpath('/proc/self/exe')
+        n = sum(len(o.devices) for o in registry.sessions.values())
+        _say(f"login1-stub: re-exec {SCRIPT_PATH} via {interp} — handing off "
+             f"{len(registry.sessions)} session(s), {n} device(s)"
+             + (" (legacy handoff)" if legacy else ""))
         os.execv(interp, [interp, SCRIPT_PATH] + sys.argv[1:])
     except Exception as e:
-        # execv only returns on failure, and we are still the intact old
-        # process: undo everything and carry on serving
-        print(f"login1-stub: re-exec FAILED ({e}) — continuing on old code",
-              file=sys.stderr)
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        err = e
+    finally:
+        if old_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         os.environ.pop(HANDOFF_ENV, None)
         for fd in keep:
-            os.set_inheritable(fd, False)
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                pass
+    _say(f"login1-stub: re-exec FAILED ({err!r}) — continuing on old code", err=True)
+
+
+# Diagnostics around a re-exec are best-effort: a broken log stream must not
+# abort the rollback or raise out of the SIGHUP callback.
+def _say(msg, err=False):
+    try:
+        stream = sys.stderr if err else sys.stdout
+        print(msg, file=stream)
+        stream.flush()
+    except Exception:
+        pass
 
 
 # Always True: a callback that raises or returns False loses the SIGHUP source,
@@ -5425,7 +5443,7 @@ def _reexec_via(registry):
     try:
         reexec_registry(registry)
     except Exception as e:
-        print(f"login1-stub: re-exec failed: {e!r}", file=sys.stderr)
+        _say(f"login1-stub: re-exec failed: {e!r}", err=True)
     return True
 
 
@@ -5543,8 +5561,6 @@ def main():
         # mediation anywhere, any session will do and there is nothing to lose.
         return _reexec_via(registry)
 
-    if os.environ.get('SCHEMA_LOGIND_TEST_STARTUP_DELAY'):
-        time.sleep(float(os.environ['SCHEMA_LOGIND_TEST_STARTUP_DELAY']))
     unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, hup_handler)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP})
 

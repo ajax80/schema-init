@@ -1441,7 +1441,7 @@ def test_retake_refused_when_old_fd_stays_live():
 import signal as _signal
 
 
-def _spawn_logind(extra_env=None):
+def _spawn_logind(extra_env=None, argv=None):
     d = tempfile.mkdtemp(prefix='vtc-daemon-')
     for sub in ('sessions', 'seats', 'users'):
         os.makedirs(os.path.join(d, sub))
@@ -1459,9 +1459,28 @@ def _spawn_logind(extra_env=None):
     env.update(extra_env or {})
     with open(os.path.join(d, 'kill'), 'w') as f:
         f.write('1\n')
-    p = subprocess.Popen([sys.executable, os.path.join(REPO, 'scripts', 'schema-logind.py')],
+    p = subprocess.Popen(argv or [sys.executable, os.path.join(REPO, 'scripts', 'schema-logind.py')],
                          env=env, stdout=open(log, 'w'), stderr=subprocess.STDOUT)
     return p, busd, log
+
+
+# Runs the real daemon's main() with SIGHUP's handler registration held back,
+# so a HUP lands in the startup window on any box. Only the first process is
+# slowed: a re-exec runs the script itself.
+SLOW_HUP_STARTUP = '''
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location('__logind__', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+sys.argv = sys.argv[1:]
+spec.loader.exec_module(m)
+real = m.unix_signal_add
+def slow(prio, sig, cb, *a):
+    if sig == m.signal.SIGHUP:
+        time.sleep(2)
+    return real(prio, sig, cb, *a)
+m.unix_signal_add = slow
+m.main()
+'''
 
 
 def _wait_log(log, text, secs=10):
@@ -1522,20 +1541,39 @@ def test_signal_during_exec():
         busd.terminate()
 
 
+def _count(log, text):
+    with open(log) as f:
+        return f.read().count(text)
+
+
+def _wait_count(log, text, n, secs=15):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if _count(log, text) >= n:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def test_hup_during_startup_is_queued():
     # SIGHUP's handler only exists once startup reaches the main loop; a HUP
     # before that (slow box, or a second HUP while a re-exec starts up) must
     # wait for it, not hit SIG_DFL and take logind down under a live desktop
-    p, busd, log = _spawn_logind({'SCHEMA_LOGIND_TEST_STARTUP_DELAY': '2'})
+    script = os.path.join(REPO, 'scripts', 'schema-logind.py')
+    p, busd, log = _spawn_logind(argv=[sys.executable, '-c', SLOW_HUP_STARTUP, script])
+    acq, req = "Successfully acquired 'org.freedesktop.login1'", 'SIGHUP — re-exec requested'
     try:
-        ok = _wait_log(log, 'Successfully acquired \'org.freedesktop.login1\'')
+        ok = _wait_count(log, acq, 1)
         pid = p.pid
-        p.send_signal(_signal.SIGHUP)
-        handled = _wait_log(log, 'SIGHUP — re-exec requested', secs=15)
-        time.sleep(1.0)
-        check('startup: a HUP before the handler exists is queued, not fatal',
-              ok and handled and p.poll() is None and p.pid == pid,
-              'rc=%r tail=%r' % (p.poll(), open(log).read()[-300:]))
+        p.send_signal(_signal.SIGHUP)        # inside the held-back window
+        first = _wait_count(log, req, 1) and _wait_count(log, acq, 2)
+        p.send_signal(_signal.SIGHUP)        # the re-exec'd daemon still takes HUPs
+        second = _wait_count(log, req, 2) and _wait_count(log, acq, 3)
+        check('startup: a HUP before the handler exists is queued, then re-execs',
+              ok and first and p.poll() is None, 'rc=%r tail=%r' % (p.poll(), open(log).read()[-300:]))
+        check('startup: the re-exec\'d daemon handles the next HUP, same pid',
+              second and p.poll() is None and p.pid == pid,
+              'acq=%d req=%d rc=%r' % (_count(log, acq), _count(log, req), p.poll()))
     finally:
         p.terminate()
         try:
@@ -1543,6 +1581,41 @@ def test_hup_during_startup_is_queued():
         except subprocess.TimeoutExpired:
             p.kill()
         busd.terminate()
+
+
+def test_reexec_rollback_survives_any_failure_before_exec():
+    # whatever raises between the first inheritable fd and execv, the daemon
+    # that carries on must have its mask, env and fd flags back
+    blocked = lambda: set(_signal.pthread_sigmask(_signal.SIG_BLOCK, []))
+    base = blocked()
+
+    class Broken:
+        def write(self, *a):
+            raise OSError(errno.EIO, 'test: log stream broken')
+        flush = write
+
+    for label, patches in (
+            ('a failure after the mask', [Patch(L, vt_signal_unblocked_threads=lambda: 1 / 0)]),
+            ('broken stdout/stderr', [Patch(L.sys, stdout=Broken(), stderr=Broken())])):
+        r, a, b = _handoff_rig()
+        calls, fd = [], os.open('/dev/null', os.O_RDWR)
+        try:
+            with Patch(L, SCRIPT_PATH=_target({1, 2}, unblocks_hup=True),
+                       _handoff_fds=lambda reg: [fd]), Patch(L.os, execv=_exec_recorder(calls)):
+                for pt in patches:
+                    pt.__enter__()
+                try:
+                    kept = L._reexec_via(r.reg)
+                finally:
+                    for pt in reversed(patches):
+                        pt.__exit__(None, None, None)
+            check('re-exec rollback after %s: mask, env and fd flags restored, HUP source kept' % label,
+                  kept is True and blocked() == base and L.HANDOFF_ENV not in os.environ
+                  and not os.get_inheritable(fd),
+                  repr((kept, blocked() - base, L.HANDOFF_ENV in os.environ, os.get_inheritable(fd), calls)))
+        finally:
+            os.close(fd)
+            r.close()
 
 
 NULLKEY = (1, 3)        # /dev/null: a real char device an fd can be checked against
@@ -2311,6 +2384,7 @@ TESTS = [
     test_helper_threads_block_vt_signals,
     test_signal_during_exec,
     test_hup_during_startup_is_queued,
+    test_reexec_rollback_survives_any_failure_before_exec,
     test_v2_roundtrip_all_sessions,
     test_legacy_fields_safe,
     test_handoff_fds_sealed_before_anything_spawns,
