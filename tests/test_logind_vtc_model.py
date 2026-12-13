@@ -532,6 +532,7 @@ def main():
     runs = int(os.environ.get('VTC_MODEL_RUNS', '200'))
     print(f"schema-logind VT coordinator model ({runs} seeds, tmp {TMP})\n")
     real_stdout = sys.stdout
+    executed = 0
     failed = []
     try:
         for seed in range(runs):
@@ -541,6 +542,7 @@ def main():
             finally:
                 sys.stdout.close()
                 sys.stdout = real_stdout
+            executed += 1
             if err:
                 failed.append(seed)
                 print(f"  FAIL  seed {seed}: {err}")
@@ -548,7 +550,7 @@ def main():
                     break
     finally:
         _busd.terminate()
-    print(f"\n{runs - len(failed)}/{runs} seeds passed")
+    print(f"\n{executed} executed, {executed - len(failed)} passed, {len(failed)} failed, {runs - executed} skipped")
     sys.exit(1 if failed else 0)
 
 
