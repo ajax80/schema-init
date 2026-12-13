@@ -2135,24 +2135,31 @@ def test_active_take_device_withheld_on_conflict():
 
 def test_repeated_evdev_failures_keep_every_fd():
     # VTC-671-03
-    ob = L.Obligations()
-    a, b = os.open('/dev/null', os.O_RDWR), os.open('/dev/null', os.O_RDWR)
-    ob.add_evdev_revoke('170', EVDEV, a, 1001)
-    ob.add_evdev_revoke('170', EVDEV, b, 1001)
-    fds = sorted(d['fd'] for d in ob.security() if d['kind'] == 'evdev_revoke')
-    ok = True
-    for f in (a, b):
-        try:
-            os.fstat(f)
-        except OSError:
-            ok = False
-    check('obligation: a second failed revoke of the same session device keeps the first fd too (VTC-671-03)',
-          fds == sorted([a, b]) and ok, repr(fds))
-    for f in (a, b):
-        try:
-            os.close(f)
-        except OSError:
-            pass
+    r = Rig([('170', 1001, 2)], fg=2)
+    clients = []
+    try:
+        r.start('170')
+        o = r.reg.sessions['170']
+        _within(_as_controller(o), lambda: o.ReleaseDevice(*EVDEV, sender=':1.1'))
+        faults({'EVIOCREVOKE': 'EIO'})
+        fds = []
+        for _ in range(2):
+            client, inactive = _within(_as_controller(o), lambda: o.TakeDevice(*EVDEV, sender=':1.1'))
+            clients.append(client.take())
+            fds.append(o.devices[EVDEV])
+            _within(_as_controller(o), lambda: o.ReleaseDevice(*EVDEV, sender=':1.1'))
+            owed = [d['fd'] for d in r.co.obligations.security() if d['kind'] == 'evdev_revoke']
+            check('failed release %d retains every evdev fd (VTC-671-03)' % len(fds),
+                  not inactive and EVDEV not in o.devices and sorted(owed) == sorted(fds)
+                  and all(os.fstat(fd) for fd in fds + clients), repr(owed))
+        faults(None)
+        r.reg.retry_recovery()
+        check('both failed releases recover and close the daemon fds',
+              r.co.obligations.empty() and all(fd_closed(fd) for fd in fds))
+    finally:
+        for fd in clients:
+            os.close(fd)
+        r.close()
 
 
 def test_unadopted_failed_revoke_becomes_obligation():

@@ -374,7 +374,6 @@ class World:
         if os.path.exists(p):
             os.unlink(p)
             self.reg.sync()
-            self.comp.pop(sid, None)
 
     def ev_hup(self):
         # state is only comparable when we're level with the kernel: a switch
@@ -493,11 +492,16 @@ class World:
                 raise Violation('2: uid %r holds %s while %d\'s revoke is owed' % (other, node, u))
         for sid, held in self.comp.items():
             s = self.reg.sessions.get(sid)
-            if s is None or s is co.active:
+            if s is not None and s is co.active:
                 continue
             o = held.get(EVDEV)
-            if o is not None and o not in k.revoked and EVDEV not in s.isolation_failed:
-                raise Violation('3: paused session %s still reads input' % sid)
+            if o is not None and o not in k.revoked:
+                if s is None:
+                    if settled or not any(d['kind'] == 'evdev_revoke' and d['sid'] == sid
+                                          and k.of(d['fd']) == o for d in co.obligations.security()):
+                        raise Violation('3: removed session %s still reads input without recovery' % sid)
+                elif EVDEV not in s.isolation_failed:
+                    raise Violation('3: paused session %s still reads input' % sid)
             o = held.get(DRM)
             if o is not None and k.master == o and not any(
                     d['kind'] == 'drop_master' and d['sid'] == sid
@@ -532,6 +536,7 @@ def main():
     runs = int(os.environ.get('VTC_MODEL_RUNS', '200'))
     print(f"schema-logind VT coordinator model ({runs} seeds, tmp {TMP})\n")
     real_stdout = sys.stdout
+    executed = 0
     failed = []
     try:
         for seed in range(runs):
@@ -541,6 +546,7 @@ def main():
             finally:
                 sys.stdout.close()
                 sys.stdout = real_stdout
+            executed += 1
             if err:
                 failed.append(seed)
                 print(f"  FAIL  seed {seed}: {err}")
@@ -548,7 +554,7 @@ def main():
                     break
     finally:
         _busd.terminate()
-    print(f"\n{runs - len(failed)}/{runs} seeds passed")
+    print(f"\n{executed} executed, {executed - len(failed)} passed, {len(failed)} failed, {runs - executed} skipped")
     sys.exit(1 if failed else 0)
 
 
