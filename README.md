@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/schema-init-logo.svg" width="480" alt="schema-init by airzdown">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/schema-init-logo-light.svg">
+    <img src="assets/schema-init-logo.svg" width="480" alt="schema-init by airzdown">
+  </picture>
 </p>
 
 <h1 align="center">Own the layer that runs your machine.</h1>
