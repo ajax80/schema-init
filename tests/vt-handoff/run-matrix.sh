@@ -10,8 +10,10 @@
 # copies the results back. The netinst ISO is an installer, not a live image,
 # so a real install is what gives the rig KDE, schema-udev and uaccess nodes.
 # REUSE=1 runs against an overlay VM that is already up.
-set -uo pipefail
+set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
+RESULT=$HERE/last-results.tsv
+rm -f "$RESULT"
 REPO=$(cd "$HERE/../.." && pwd)
 DISK=${DISK:-$HOME/Ocean/vm/isotest/isotest.qcow2}
 RUN=${RUN:-$(dirname "$DISK")/vtc}
@@ -22,6 +24,28 @@ OLD_REV=${OLD_REV:-256bdba}
 SSHO=(-o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "$PORT")
 g() { ssh -o BatchMode=yes "${SSHO[@]}" "$GUSER@127.0.0.1" "$@"; }
 . "$HERE/host-sudo.sh"
+
+declare -A cases=()
+ids=()
+for file in "$HERE"/cases/[0-9][0-9]-*.sh; do
+    [[ -f $file ]] || exit 1
+    name=${file##*/}
+    ids+=("${name:0:2}")
+    cases[${name:0:2}]=${name%.sh}
+done
+if [[ -v ONLY ]]; then
+    read -ra ids <<< "${ONLY//$'\n'/ }"
+    (( ${#ids[@]} )) || { echo "Empty ONLY" >&2; exit 1; }
+fi
+expected=()
+for id in "${ids[@]}"; do
+    if [[ ! $id =~ ^[0-9]{2}$ || ! -v cases[$id] ]]; then
+        echo "Unknown or duplicate case: $id" >&2
+        exit 1
+    fi
+    expected+=("${cases[$id]}")
+    unset 'cases[$id]'
+done
 
 if [ "${REUSE:-0}" != 1 ]; then
     [ -f "$RUN/qemu.pid" ] && kill "$(cat "$RUN/qemu.pid")" 2>/dev/null && sleep 2
@@ -45,21 +69,31 @@ if [ "${REUSE:-0}" != 1 ]; then
 fi
 
 STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
 cp -r "$HERE"/. "$STAGE/"
 cp "$REPO/scripts/schema-logind.py" "$STAGE/schema-logind.py"
 git -C "$REPO" show "$OLD_REV:scripts/schema-logind.py" > "$STAGE/schema-logind.py.old" || exit 1
 tar -C "$STAGE" -czf - . | g 'cat > /tmp/vtc-stage.tgz'
 sg sh -c 'rm -rf /var/tmp/vtc && mkdir -p /var/tmp/vtc && tar -xzf /tmp/vtc-stage.tgz -C /var/tmp/vtc && chown -R root:root /var/tmp/vtc && chmod -R a+rX /var/tmp/vtc'
-rm -rf "$STAGE"
+printf '%s\n' "${expected[@]}" > "$STAGE/expected"
 
-sg env ONLY="${ONLY:-}" sh /var/tmp/vtc/matrix.sh | tee "$RUN/matrix.out"
+sg env ONLY="${ids[*]}" sh /var/tmp/vtc/matrix.sh | tee "$RUN/matrix.out"
 rm -rf "$RUN/out"
 g 'tar -czf - -C /var/tmp/vtc out' | tar -xzf - -C "$RUN"
-cp "$RUN/out/results.tsv" "$HERE/last-results.tsv"
+awk -F '\t' '
+    NR == FNR { wanted[$1] = 1; next }
+    NF != 3 || !($1 in wanted) || $2 !~ /^(PASS|FAIL)$/ { exit 1 }
+    { delete wanted[$1] }
+    END { if (length(wanted)) exit 1 }
+' "$STAGE/expected" "$RUN/out/results.tsv" || { echo "Invalid or incomplete matrix results" >&2; exit 1; }
+tmp=$(mktemp "$RESULT.XXXXXX")
+trap 'rm -rf "$STAGE"; rm -f "$tmp"' EXIT
+cp "$RUN/out/results.tsv" "$tmp"
+mv -fT "$tmp" "$RESULT"
 echo ">> results: $HERE/last-results.tsv  logs: $RUN/out/"
 if [ "${KEEP:-0}" != 1 ] && [ "${REUSE:-0}" != 1 ]; then
-    sg poweroff >/dev/null 2>&1
+    sg poweroff >/dev/null 2>&1 || true
     sleep 10
-    [ -f "$RUN/qemu.pid" ] && kill "$(cat "$RUN/qemu.pid")" 2>/dev/null
+    [ -f "$RUN/qemu.pid" ] && kill "$(cat "$RUN/qemu.pid")" 2>/dev/null || true
 fi
-! cut -f2 "$HERE/last-results.tsv" | grep -qvx PASS
+awk -F '\t' '$2 != "PASS" { exit 1 }' "$RESULT"
