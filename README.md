@@ -90,13 +90,13 @@ On Fedora KDE, [update and reboot before running the migration wizard](docs/inst
 
 ## How it works
 
-Before starting a service, PID 1 checks its executable, dependencies and available memory. Those checks feed a state machine. A service that starts successfully still has to stay up before the supervisor treats it as stable.
+Before starting a service, PID 1 checks its executable, dependencies and available memory. Those checks feed a state machine. A service that starts still has to signal that it's ready, or stay up for 10 seconds, before the supervisor treats it as stable.
 
 ```text
 NEW_PROCESS
     │  startup checks pass
     ▼
-FULL_TRUST ── stable for 10 s ──► FUNDAMENTAL
+FULL_TRUST ── ready signal, or 10 s up ──► FUNDAMENTAL
     │
     └── one-shot exits successfully ──► PERFECT
 ```
