@@ -50,7 +50,7 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
 
 ## Try it
 
-**Start in a virtual machine with an empty virtual disk.** Download the Fedora 44 installer ISO from the [latest release](https://github.com/ajax80/schema-init/releases/latest), [verify the download](docs/verifying-releases.md), then boot the VM from the ISO. The installer writes to the disk you select.
+**Start in a virtual machine with an empty virtual disk.** Download the Fedora 44 installer ISO from the [latest release](https://github.com/ajax80/schema-init/releases/latest), [verify the download](docs/verifying-releases.md), then boot the VM from the ISO. The installer writes to the disk you select. On real hardware, your existing boot entries stay in the GRUB menu, and you can back out with one reboot at every step.
 
 Prefer to build it yourself? [Build, test and boot from source in a VM](docs/install.md#build-from-source-any-distro).
 
