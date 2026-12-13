@@ -15,7 +15,7 @@
 <p align="center">
   <a href="#try-it">Try it in a VM</a> ·
   <a href="https://github.com/ajax80/schema-init/releases/latest">Latest release</a> ·
-  <a href="assets/schema-init-trailer.mp4">30-second trailer</a> ·
+  <a href="https://cdn.jsdelivr.net/gh/ajax80/schema-init@8a875803a793cf42811e838a951389838af49ac2/assets/schema-init-trailer.mp4">30-second trailer</a> ·
   <a href="#documentation">Documentation</a>
 </p>
 
@@ -49,7 +49,7 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
 
 ![The rail on a VT](docs/images/rail-vt.png)
 
-[Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the trailer with sound](assets/schema-init-trailer.mp4)
+[Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the trailer with sound](https://cdn.jsdelivr.net/gh/ajax80/schema-init@8a875803a793cf42811e838a951389838af49ac2/assets/schema-init-trailer.mp4)
 
 ## Try it
 
