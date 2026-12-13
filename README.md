@@ -49,7 +49,7 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
 
 ![The rail on a VT](docs/images/rail-vt.png)
 
-[Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the trailer with sound](https://cdn.jsdelivr.net/gh/ajax80/schema-init@8a875803a793cf42811e838a951389838af49ac2/assets/schema-init-trailer.mp4)
+[Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the boot and shutdown rail](https://cdn.jsdelivr.net/gh/ajax80/schema-init@master/assets/schema-init-rail.mp4) (39 s · Fedora 44 VM · idle pauses trimmed)
 
 ## Try it
 
