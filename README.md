@@ -1,69 +1,64 @@
-# schema-init
+<p align="center">
+  <img src="assets/schema-init-logo.png" width="250" alt="schema-init">
+</p>
 
-**A single-threaded, statically linked PID 1 for Linux that supervises services with a weight-state machine, plus opt-in native replacements for logind, udev, D-Bus and journald.**
-
-[![ci](https://github.com/ajax80/schema-init/actions/workflows/ci.yml/badge.svg)](https://github.com/ajax80/schema-init/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/ajax80/schema-init)](https://github.com/ajax80/schema-init/releases/latest)
-[![license: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
+<h1 align="center">Own the layer that runs your machine.</h1>
 
 <p align="center">
-  <a href="assets/schema-init-trailer.mp4"><img src="assets/schema-init-trailer-poster.png" alt="schema-init — 30-second trailer" width="640"></a>
+  A small Linux init system you can read end to end.<br>
+  One static binary runs as PID 1, starts your services and watches them on a single thread.
 </p>
-<p align="center"><sub>▶ 30-second trailer — <a href="assets/schema-init-trailer.mp4">watch it, with sound</a></sub></p>
 
-**Who it's for:** people who want to read and own the layer that runs their machine, older hardware that the stock stack weighs down, and embedded nodes that need a deterministic boot. **Not yet for:** machines other people log into (`schema-dbus` and `schema-logind` have had no outside security review), anyone who needs it proven, or distros beyond the tested paths below. More in [Why schema-init](docs/why-schema-init.md).
+<p align="center">
+  <a href="#try-it">Try it in a VM</a> ·
+  <a href="https://github.com/ajax80/schema-init/releases/latest">Latest release</a> ·
+  <a href="assets/schema-init-trailer.mp4">30-second trailer</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
 
-## Documentation
+<p align="center">
+  <a href="https://github.com/ajax80/schema-init/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/ajax80/schema-init/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/ajax80/schema-init/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/ajax80/schema-init"></a>
+  <a href="LICENSE"><img alt="license: AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue"></a>
+</p>
 
-| | |
-|---|---|
-| [Installing](docs/install.md) | ISO, in-place conversion, building from source, GRUB, filesystem setup |
-| [Verifying a release](docs/verifying-releases.md) | Checksums, build attestations and SBOMs: checking that what you install was built from this repository |
-| [How it works](docs/how-it-works.md) | The state machine, `.svc` files, states, shutdown, the shared-memory interface |
-| [Service file reference](docs/svc-reference.md) | Every `.svc` key |
-| [The reclaimed daemons](docs/components.md) | schema-udev, schema-doctor, schema-logind, schema-dbus, running packaged software |
-| [Running a schema-init box](docs/operations.md) | `schema-ctl`, `schema-ctl verify` (will the box come back if you reboot now, and will the way back work?), the recovery console, debugging, crashes, logs, the per-user supervisor `schema-user` |
-| [Numbers](docs/benchmarks.md) | Every boot, RAM, power and footprint measurement, with method and raw data |
-| [Compared](docs/compared.md) | schema-init next to systemd, sysvinit, OpenRC, runit, s6, dinit, Shepherd and BusyBox init, with head-to-head boot numbers |
-| [Porting and distributions](docs/porting.md) | New distros, the shipped distro configs, repository layout |
-| [Roadmap](docs/roadmap.md) | What's done and what's next |
-| [Why schema-init](docs/why-schema-init.md) | Who it is for, and who it is not for |
+You can boot with schema-init and choose which other parts of the system to replace. Device management, login sessions, D-Bus and journal collection are separate programs. Each service has a plain-text `.svc` file that describes how to start it and what to do if it fails.
 
-**License:** AGPL-3.0-or-later. A [commercial license](#license) is available for embedding in proprietary systems.
+> **Before you install** — Start with a VM or a personal test machine. `schema-dbus` and `schema-logind` control access to sensitive resources and have had no independent security review. Avoid deploying them on shared machines. [Known limitations](#known-limitations)
 
----
+## What changed on a 2017 laptop?
 
-## My old machine got better
+On an HP laptop with a Celeron N4000, 4 GB of RAM and a 5400 rpm hard drive, we measured the same Fedora 44 KDE installation before and after migration.
 
-I wrote schema-init as the operating layer for Project Daedalus, the controller for the Ungulate Leg (more in [Origin](#origin)). It had to be a PID 1 I could read end to end, with none of systemd's ideas about what a computer is for. In late May 2026 I tried it on my own desktop, a Ryzen 5 1600 with 16 GB of RAM and a GTX 1050 Ti. I was already shopping for a replacement, and that box was about to become the TV computer.
+| Median of three boots | Stock Fedora | schema-init | Difference |
+|---|---:|---:|---:|
+| Time to draw the desktop | 98.6 s | 71.1 s | **27.5 s sooner** |
+| RAM in use at idle | 1,872 MB | 1,433 MB | **439 MB less** |
+| Running processes | 239 | 207 | **32 fewer** |
 
-Under systemd it was sluggish, slow to boot, and ran out of memory all the time. Under schema-init it became useful. schema-init frees about 400 MB of RAM or more, and with its memory-pressure handling I can run far more at once than I ever could on stock systemd.
+These are whole-system results for one laptop. In separate measurements, PID 1 itself used **1.2 MB RSS** on a minimal boot and **3.3–4.0 MB** on a KDE desktop running 47 services.
 
-I never bought the new machine.
+[Benchmark methods and raw data](docs/benchmarks.md#fedora-44-kde-converted-in-place-stock-vs-migrated) · [PID 1 measurements](docs/benchmarks.md#pid-1-rss--every-measurement) · [Compare init systems](docs/compared.md)
 
-The measured numbers come from a test laptop: a 2017 HP with a Celeron, 4 GB of RAM and a 5400 rpm disk. On a stock Fedora 44 KDE install, converted in place with three clicks and no tuning, **the desktop is drawn 27.5 s sooner and the machine carries 439 MB less RAM at idle**. That's the median of 3 boots per side, with the method and raw data in [Numbers](docs/benchmarks.md#fedora-44-kde-converted-in-place-stock-vs-migrated).
+## The rail
 
-## What it is
+Watch the boot unfold on a text console. Each service gets a line and a colour showing its state. The finish line counts the results.
 
-A minimal PID 1 init system for Linux that supervises services through a weight-state machine instead of unit files and dependency graphs — and, increasingly, a native, auditable replacement for the systemd daemons around it.
+![The rail on a VT](docs/images/rail-vt.png)
 
-No systemd. No OpenRC. No journal daemon. At its core, just a statically linked binary that mounts your filesystems, spawns your services in dependency order, and watches them — then gets out of the way.
-
-**It doesn't stop at PID 1.** schema-init ships small, single-purpose, native replacements for systemd's satellite daemons, which you opt into one at a time: `schema-logind` (sessions, power, seats, plus the `hostname1`/`timedate1`/`locale1` D-Bus surfaces), `schema-systemd1` (the `org.freedesktop.systemd1` surface that `systemctl status` and Cockpit's Services page talk to), `schema-udev` (device management, authoritative over `/dev`), `schema-journal-sink` (a journald-shaped endpoint that drains to a plain logfile), and built-in `.svc` timers that retire `cron` and systemd `.timer` units. Alongside them sits `schema-dbus`, a third D-Bus broker for both the system and session bus. Each is a program you can read end to end, runs only if you list it, and backs out with a single reboot. The point isn't only *less*; it's an init layer you can actually **read, top to bottom, and own**.
-
-**Services can be fenced in by the kernel, one key at a time.** Besides the usual `no_new_privs`, `private_tmp` and `protect_system`, a service can be held to the paths it lists (`landlock_ro=`/`landlock_rw=`) and to the TCP ports it lists: `landlock_bind_tcp=80,443` and `landlock_connect_tcp=5432` let a web server listen only on 80/443 and reach only its database, enforced by Landlock (kernel 6.7+), with no firewall and no eBPF. See [Hardening](docs/svc-reference.md#hardening).
-
-**systemd units keep their meaning.** `schema-import` turns a packaged `.service` into a `.svc`, and that includes how the service reloads, when it restarts and how it stops. `systemctl reload sshd` sends sshd its SIGHUP instead of restarting it, `Restart=on-failure` leaves a service down after a clean exit, and `KillMode=process` means stopping sshd leaves your open sessions alone. A stop that a service ignores ends with `final_kill_signal` after its grace, so nothing hangs a `schema-ctl stop` forever. See [`exec_reload`, `restart` and `kill_mode` in the service file reference](docs/svc-reference.md).
-
-**PID 1 footprint: 1.2 MB RSS on a minimal boot, 3.3–4.0 MB running a 47-service KDE desktop — one thread, in every case.** Every figure names the machine, the build and the service count it was measured on: see [PID 1 RSS — every measurement](docs/benchmarks.md#pid-1-rss--every-measurement).
+[Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the trailer with sound](assets/schema-init-trailer.mp4)
 
 ## Try it
 
-Your existing boot entries (systemd, or the stock init on Devuan, Void or Artix) stay in the GRUB menu, and you can back out with one reboot at every step.
+**Start in a virtual machine with an empty virtual disk.** Download the Fedora 44 installer ISO from the [latest release](https://github.com/ajax80/schema-init/releases/latest), [verify the download](docs/verifying-releases.md), then boot the VM from the ISO. The installer writes to the disk you select.
+
+Prefer to build it yourself? [Build, test and boot from source in a VM](docs/install.md#build-from-source-any-distro).
+
+<details>
+<summary><strong>Install on hardware</strong> · Fedora, Raspberry Pi, Devuan, Void, Artix and other distributions</summary>
 
 | You want to… | Do this | What it touches |
 |---|---|---|
-| Try it without risking a disk | [Build, test, boot it in a VM](docs/install.md#build-from-source-any-distro) — or boot the installer ISO in a VM | Nothing on your machine |
 | Put it on a spare machine | [Install from the ISO](docs/install.md#fresh-install--the-installer-iso) | The disk you pick in the installer |
 | Convert your Fedora KDE install | [COPR + `schema-migrate`](docs/install.md#convert-fedora-kde-in-place) | Adds a non-default boot entry; one command undoes it |
 | Run it on Devuan (no systemd) | [`distros/devuan`](distros/devuan/README.md): `make` + `install.sh`, beside sysvinit | Adds a non-default boot entry; `install.sh --remove` undoes it |
@@ -72,7 +67,12 @@ Your existing boot entries (systemd, or the stock init on Devuan, Void or Artix)
 | Run it on a Raspberry Pi | [`distros/raspberry-pi`](distros/raspberry-pi/README.md): apt repo (`armhf`, `arm64`), `schema-pi enable` | Edits `cmdline.txt`; `schema-pi disable` undoes it, boot fallback to systemd |
 | Run it on another distro | [`setup.sh` from source](docs/install.md#build-from-source-any-distro) | Adds a non-default boot entry |
 
-### Where it has been run
+On Fedora KDE, [update and reboot before running the migration wizard](docs/install.md#convert-fedora-kde-in-place). The wizard creates a separate boot entry and offers rollback at each stage.
+
+</details>
+
+<details>
+<summary><strong>Where it has been run</strong> · hardware, architectures and VM coverage</summary>
 
 | Distro | Architectures | Tested on | Packaged |
 |---|---|---|---|
@@ -81,35 +81,46 @@ Your existing boot entries (systemd, or the stock init on Devuan, Void or Artix)
 | Devuan | x86_64 | UEFI VMs; LCOS 0.9.3 on a real laptop | from source, `install.sh` |
 | Void (glibc, musl) | x86_64 | UEFI VMs (glibc with Xfce, musl headless) | from source, `install.sh` |
 | Artix | x86_64 | UEFI VMs, Xfce | from source, `install.sh` |
-| anything else | x86_64, aarch64 (`make aarch64`) | CI builds and tests on x86_64 and arm64 | from source, `setup.sh` — you will be porting |
+| Other distributions | x86_64, aarch64 | CI builds and tests only | [Porting guide](docs/porting.md) |
 
-On Fedora KDE the short version is:
+</details>
 
-```sh
-sudo dnf upgrade --refresh && sudo reboot
-sudo dnf copr enable ajax80/schema-init
-sudo dnf install schema-init-wizard
+## How it works
+
+Before starting a service, PID 1 checks its executable, dependencies and available memory. Those checks feed a state machine. A service that starts successfully still has to stay up before the supervisor treats it as stable.
+
+```text
+NEW_PROCESS
+    │  startup checks pass
+    ▼
+FULL_TRUST ── stable for 10 s ──► FUNDAMENTAL
+    │
+    └── one-shot exits successfully ──► PERFECT
 ```
 
-then run `schema-wizard`. It walks you through three reversible stages with a rollback at each one. Upgrade and reboot first: on a fresh-from-the-image install the wizard's Qt dependency pulls half of KDE forward, and that partial upgrade can fail on Fedora package conflicts; the reboot puts you on the new kernel, which is the one the schema boot entry is made for. `schema-migrate` refuses to profile or deploy while the default boot entry is not the running kernel.
+[Follow the state transitions](docs/how-it-works.md) · [Read the service file reference](docs/svc-reference.md)
 
-## The rail
+### Choose your components
 
-On a text console, the boot reads as a status display in schema-init's own font and colours: a banner, a track down the left, one line per service with a colour chip for what happened, and a finish line that counts the result.
+| Task | Program |
+|---|---|
+| Manage devices and populate `/dev` | `schema-udev` |
+| Manage seats, login sessions and power requests | `schema-logind` |
+| Run the system and session buses | `schema-dbus` |
+| Write journal messages to a plain log file | `schema-journal-sink` |
+| Translate supported systemd units into `.svc` files | `schema-import` |
+| Answer supported service queries from desktop tools | `schema-systemd1` |
+| Supervise personal services and rootless containers | `schema-user` |
 
-![The rail on a VT](docs/images/rail-vt.png)
+[Component guide](docs/components.md) · [Service hardening](docs/svc-reference.md#hardening) · [Rootless Podman and Quadlet](docs/svc-reference.md#rootless-podman--quadlet)
 
-Purple is PERFECT, green is up, yellow is a retry or a failed action, red is cut, blue is stopped or dormant, gray is waiting or exited. Every crash is one `RETRY n` line with its cause; anything broken is red or yellow, never hidden. The full plain record is in `/var/log/schema-init/rail.log`, unchanged.
+## When something goes wrong
 
-- Only on a real VT in text mode. A serial console, a log file, or a Plymouth splash keeps today's plain lines.
-- The font is `schema-10x20`, built on [Terminus](https://terminus-font.sourceforge.net/) (OFL-1.1) and loaded by PID 1 itself; it skips itself on screens under 1280 px wide or when `/etc/vconsole.conf` names another font. It's also installed as a normal console font: `setfont schema-10x20`, or put `FONT=schema-10x20` in `/etc/vconsole.conf` and rebuild the initramfs (`dracut -f`) to have it from the first line of boot.
-- Turn it off with `schema.rail=plain` on the kernel command line or the word `plain` in `/etc/schema-init/rail`; keep the colours but not the font with `schema.rail_font=off` or `nofont`.
+**Before a reboot**, [`schema-ctl verify`](docs/operations.md#before-a-reboot-schema-ctl-verify) checks the boot configuration and recovery path. If the desktop stops responding, the [recovery console](docs/operations.md#recovery-console) gives you another way in.
 
-## Limp mode
+### Limp mode
 
-The Ungulate Leg has a get-home mode: when a joint fails it doesn't fall over, it limps. schema-init does the same for services.
-
-When a service fails, the recovery arc doesn't only retry it. It plays the **cards** the service's `.svc` declares, cheapest first, one per retry:
+A camera stream can fail while the rest of the machine is healthy. Tell the supervisor to try a USB reset first, then fall back to a lower-resolution stream if the next attempt fails.
 
 ```ini
 name=camera-stream
@@ -118,46 +129,22 @@ card=exec:/usr/bin/camera-reset --usb      # run as root before the next try
 card=fallback:camera-stream-lowres         # give up for now, run the degraded service instead
 ```
 
-- **`card=exec:CMD`** runs a fix-up command (reset a device, clear a stale cache) in its own process, and the service waits for it before trying again.
-- **`card=fallback:SVC`** names a standby service that does the job in a reduced way. It sits idle until the card is played, then runs while the main service is parked, and is stopped again before the main service gets its next try. If the main service never comes back, the standby keeps going.
+The standby stops when the main service gets another try. After five minutes of healthy operation, the recovery sequence resets. `schema-board` shows which service is standing in and which recovery step ran.
 
-Each card is played once; the deck starts over after the service has run for 5 minutes. Nothing here can lose work behind your back: cards are only what the service file declares.
+### Flight recorder
 
-**The board** (`schema-board`) shows it live: every service's state in the leg's LED colours, which card it is on, which service is limping and which one is standing in for it. It runs on its own console, drawn in the boot rail's look, and keeps working when the desktop has frozen. See [`card=` in the service file reference](docs/svc-reference.md) and [the recovery console](docs/operations.md#recovery-console).
-
-## Flight recorder
-
-When something dies without a service failing (a runaway process pins the CPU, the kernel runs out of memory, the desktop session drops you to a console), every service can still look green. `schema-recorder` keeps a short rolling record of what happened and the board shows the latest line, for example `desktop session ended - CPU pinned 20 min by cosmic-player x8`. It is opt-in. PID 1 only sends it a short message per event. On a real desktop the recorder uses about 0.2–0.3 MB (PSS) and doesn't wake up while nothing is happening; boot time and PID 1 memory didn't change across 6 reboots on two machines:
-
-```sh
-sudo cp /usr/share/schema-init/services/schema-recorder.svc.example /etc/schema-init/services/schema-recorder.svc && sudo schema-ctl add schema-recorder
-schema-ctl trace                 # what happened
-schema-ctl trace --since 21:00   # from a time (or an epoch) onward
-```
-
-To record earlyoom kills too, run it with `-N /usr/local/bin/schema-recorder-earlyoom`. See [the flight recorder in the operations guide](docs/operations.md#flight-recorder).
-
-## Your own services, and rootless containers
-
-`schema-user` runs the same engine as PID 1, as you, for your own services: same `.svc` syntax, `schema-ctl --user` to drive it. schema-logind starts one at your first session and stops it after your last; with `loginctl enable-linger` it starts at boot and runs with nobody logged in.
-
-- **Your systemd user units come along.** `schema-import --user` translates them, and it runs Quadlet, so a rootless podman `.container` file in `~/.config/containers/systemd/` becomes a supervised service with no extra step: restarted on a crash when it sets `Restart=`, as on systemd; its `Memory=`/`--cpus`/`--pids-limit` checked to have actually landed; removed on stop. `systemctl --user daemon-reload` picks up edits (then restart the service to apply them).
-- **Upgrades don't restart anything.** On Fedora, `dnf upgrade` swaps every running `schema-user` onto the new binary in place, as it does PID 1: same pid, and every service and container keeps running. A new binary that refuses its config leaves the old one running. The Devuan, Void and Artix install scripts don't do this yet: log out and back in after one.
-- **`podman exec` from a login shell works**, with podman's own scope request honoured.
-
-See [the per-user supervisor](docs/operations.md#per-user-supervisor-schema-user) and [rootless podman / Quadlet](docs/svc-reference.md#rootless-podman--quadlet).
-
-## Restarting the D-Bus broker
-
-`schema-dbus` hands its sockets and client connections to PID 1 before it stops, then picks them up again, so `sudo schema-ctl restart dbus` no longer drops every client on the bus. Any service can do the same with `fdstore=N`. See [the descriptor store in the operations guide](docs/operations.md#descriptor-store-fdstore).
-
-Mostly you won't need to restart it: like `dbus-daemon`, it picks up new or changed D-Bus config on its own, so a `dnf` transaction that installs a service's bus policy takes effect without a restart or a reboot. See [config changes apply live](docs/components.md).
+When the desktop drops you back to a console, every service can still look healthy. The optional [flight recorder](docs/operations.md#flight-recorder) keeps a rolling history of events such as memory pressure, CPU saturation and session exits. With it enabled, run `schema-ctl trace` to see what happened.
 
 ## Known limitations
 
-These are real gaps, not future features being teased:
+Some optional components require Python 3. The systemd interfaces cover a subset of upstream behaviour. In particular, a background session can retain a device it opened directly while it had access. Check these limits before depending on desktop isolation or importing packaged services.
 
-- **Young, and not independently audited — but audited as far as we can take it ourselves.** `schema-dbus` and `schema-logind` sit on the system's authorization boundary — who may own a bus name, who may power off, who gets device access. Here is what has been done:
+[Report a vulnerability](SECURITY.md) · [Check unit compatibility](docs/components.md#running-packaged-software)
+
+<details>
+<summary><strong>Security reviews, dependencies, syscall filters and session isolation</strong></summary>
+
+- **Internal security reviews.** `schema-dbus` and `schema-logind` sit on the system's authorization boundary — who may own a bus name, who may power off, who gets device access. Here is what has been done:
   - Every change lands test-first with a code-review pass. CI runs the C test suite, again under AddressSanitizer and UndefinedBehaviorSanitizer, and the Python integration suite, plus fuzz harnesses and CodeQL.
   - An AI-assisted security review of the D-Bus and logind daemons (Nov 2026) found and fixed missing polkit gates, unenforced D-Bus receive policy and socket-permission races.
   - A security audit of `schema-import` (Nov 2026) fixed silent sandbox loss, ignored drop-ins and secrets copied world-readable ([#477](https://github.com/ajax80/schema-init/pull/477)).
@@ -168,9 +155,27 @@ These are real gaps, not future features being teased:
 - **Parts of it are Python.** PID 1, `schema-ctl`, `schema-udev`, `schema-dbus` and `schema-journal-sink` are C. `schema-logind` (with the `hostname1`/`timedate1`/`locale1` D-Bus surfaces), `schema-systemd1`, `schema-doctor`, `schema-import` and the migration wizard are Python 3 using dbus-python and PyGObject. If you opt into those, Python is part of your boot, with the memory and start-up cost that brings.
 - **systemd compatibility is a translator, not systemd.** There is no unit-file engine. `schema-import` carries the directives listed in [Running packaged software](docs/components.md#running-packaged-software) into native `.svc` keys, and anything it can't carry faithfully is logged and skipped, never half-translated. The `systemctl` shim and the `org.freedesktop.systemd1` D-Bus surface answer the calls packages and desktops actually make; they are not the whole systemd API. Check that what a unit needs is on those lists before relying on it.
 - **Syscall filtering is opt-in and new.** `syscall_filter=` and `syscall_deny=` (seccomp, Nov 2026) apply only to services that set them — the host hardening-default switch does not turn them on — and are tested natively on x86_64 and arm64 in CI, not yet on real armhf hardware. `SystemCallArchitectures=` imports as native-only: a filtered service cannot make foreign-arch syscalls, and no other architecture list is honoured.
-- **`schema-logind.py` reimplements a subset of `org.freedesktop.login1`.** It models multiple concurrent sessions and seats — a session registry with one object per session, per-seat membership, and active-session tracking — which is enough for a Wayland compositor to take KMS and hand it back on a VT switch (see [Recovery console](docs/operations.md#recovery-console)) and for `uaccess` device ACLs to follow the active session. It is a targeted reimplementation, not the full daemon. It also does not set `KDSKBMODE = K_OFF`, deliberately — if the daemon died while `K_OFF` were set the console keyboard would stay dead, and `K_OFF` would also disable the kernel's ctrl-alt-F<n> VT switch that is the recovery-console escape hatch — so keystrokes still reach the tty underneath a compositor. They are neutralised rather than blocked: when the session VT is handed to the compositor, echo is turned off and pending input is flushed, and no getty runs on the session VT to read what arrives. Switching between two users' sessions on separate VTs is tested with two users: a 36-case VM suite (fake compositors, injected ioctl and `setfacl` failures, re-exec mid-switch, a switch begun during a re-exec, a VT hung up mid-switch) and a real two-user Plasma check (12 switches each way; typed input reaches only the session in front). On a VT switch the background session loses DRM master, its input fds are revoked and its `uaccess` ACLs are removed before the incoming user is granted anything. One limit: a device node the user opened on their own while they held the ACL, rather than through `TakeDevice`, stays open when they go to the background — the same limit systemd-logind has.
+- **`schema-logind.py` reimplements a subset of `org.freedesktop.login1`.** It models multiple concurrent sessions and seats — a session registry with one object per session, per-seat membership, and active-session tracking — which is enough for a Wayland compositor to take KMS and hand it back on a VT switch (see [Recovery console](docs/operations.md#recovery-console)) and for `uaccess` device ACLs to follow the active session. It is a targeted reimplementation, not the full daemon. It also does not set `KDSKBMODE = K_OFF`, deliberately — if the daemon died while `K_OFF` were set the console keyboard would stay dead, and `K_OFF` would also disable the kernel's `Ctrl+Alt+F<n>` VT switch that is the recovery-console escape hatch — so keystrokes still reach the tty underneath a compositor. They are neutralised rather than blocked: when the session VT is handed to the compositor, echo is turned off and pending input is flushed, and no getty runs on the session VT to read what arrives. Switching between two users' sessions on separate VTs is tested with two users: a 36-case VM suite (fake compositors, injected ioctl and `setfacl` failures, re-exec mid-switch, a switch begun during a re-exec, a VT hung up mid-switch) and a real two-user Plasma check (12 switches each way; typed input reaches only the session in front). On a VT switch the background session loses DRM master, its input fds are revoked and its `uaccess` ACLs are removed before the incoming user is granted anything. One limit: a device node the user opened on their own while they held the ACL, rather than through `TakeDevice`, stays open when they go to the background — the same limit systemd-logind has.
 
----
+</details>
+
+## Documentation
+
+| Goal | Guides |
+|---|---|
+| Get started | [Why schema-init](docs/why-schema-init.md) · [Installation](docs/install.md) · [Release verification](docs/verifying-releases.md) |
+| Understand the system | [Architecture](docs/how-it-works.md) · [Components](docs/components.md) · [Service files](docs/svc-reference.md) |
+| Run a machine | [Operations and recovery](docs/operations.md) · [Packaged software](docs/components.md#running-packaged-software) |
+| Evaluate it | [Measurements](docs/benchmarks.md) · [Comparisons](docs/compared.md) |
+| Contribute | [Contributor guide](CONTRIBUTING.md) · [Porting and repository layout](docs/porting.md) · [Roadmap](docs/roadmap.md) |
+
+## My old machine got better
+
+I was already shopping for a replacement for my Ryzen 5 1600 desktop. It had 16 GB of RAM and a GTX 1050 Ti, but it was sluggish and kept running out of memory. It was about to become the TV computer.
+
+In late May 2026 I tried schema-init on it. I could keep far more running at once, and the machine became useful again.
+
+**I never bought the new machine.**
 
 ## Origin
 
