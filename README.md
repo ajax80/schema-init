@@ -47,7 +47,10 @@ These are whole-system results for one laptop. In separate measurements, PID 1 i
 
 Watch the boot unfold on a text console. Each service gets a line and a colour showing its state. The finish line counts the results.
 
-![The rail on a VT](docs/images/rail-vt.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/rail-vt.png">
+  <img src="docs/images/rail-vt.webp" alt="Accelerated Fedora 44 console recording showing schema-init starting services, then stopping them during shutdown.">
+</picture>
 
 [Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the boot and shutdown rail](https://cdn.jsdelivr.net/gh/ajax80/schema-init@master/assets/schema-init-rail.mp4) (39 s · Fedora 44 VM · idle pauses trimmed)
 
