@@ -14,7 +14,7 @@ mk = os.path.join(T, "mk")
 src = open("tests/test_board_top.sh").read()
 csrc = src[src.index("cat > \"$T/mk.c\" <<'CEOF'\n") + len("cat > \"$T/mk.c\" <<'CEOF'\n"):src.index("\nCEOF\n")]
 open(mk + ".c", "w").write(csrc)
-subprocess.run(["gcc", "-O2", "-std=c99", "-D_GNU_SOURCE", "-I.", "-o", mk, mk + ".c", "-lrt"], check=True)
+subprocess.run(["gcc", "-O2", "-std=c99", "-D_GNU_SOURCE", "-iquote", "include", "-o", mk, mk + ".c", "-lrt"], check=True)
 SHM = "/schema-top-keys-%d" % os.getpid()
 subprocess.run([mk, SHM, "30"], check=True)
 top = os.path.join(T, "schema-top")

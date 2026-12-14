@@ -1,4 +1,4 @@
-#include "../pi_bootguard.h"
+#include "pi_bootguard.h"
 #include <assert.h>
 #include <string.h>
 

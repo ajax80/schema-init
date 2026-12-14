@@ -1,4 +1,4 @@
-#include "../ns.h"
+#include "ns.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>

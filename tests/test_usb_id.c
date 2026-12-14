@@ -1,4 +1,4 @@
-#include "../usb_id.h"
+#include "usb_id.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

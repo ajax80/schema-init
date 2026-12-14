@@ -1,4 +1,4 @@
-#include "../disk_links.h"
+#include "disk_links.h"
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>

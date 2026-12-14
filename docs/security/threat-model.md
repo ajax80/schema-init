@@ -45,24 +45,24 @@ schema-init launches; the kernel.
 
 | Component | Runs as | Untrusted input | Channel |
 |---|---|---|---|
-| PID 1 (`init.c`, `engine.c`, `service.c`) | root | control commands (A1 in group `schema`, A2); notify messages and passed fds (any local user) | `/run/schema-init.sock`, root:schema 0660 when a `schema` group exists, else 0600; `/run/schema-init/notify` 0666 datagram, `SO_PASSCRED`; `/dev/shm/schema-init` 0644 (read-only export) |
+| PID 1 (`src/init.c`, `src/engine.c`, `src/service.c`) | root | control commands (A1 in group `schema`, A2); notify messages and passed fds (any local user) | `/run/schema-init.sock`, root:schema 0660 when a `schema` group exists, else 0600; `/run/schema-init/notify` 0666 datagram, `SO_PASSCRED`; `/dev/shm/schema-init` 0644 (read-only export) |
 | PID 1's `.svc` loader | root | `.svc` files and drop-ins | the filesystem: each file must be root-owned and not group/world-writable, or it is refused |
-| `schema-ctl verify` → `verify_root.c` | root | another root filesystem (A4): the kernel mounts it; its `init=` runs; its `--check` report is parsed | mount; the #590 sandbox; the report pipe |
+| `schema-ctl verify` → `src/verify_root.c` | root | another root filesystem (A4): the kernel mounts it; its `init=` runs; its `--check` report is parsed | mount; the #590 sandbox; the report pipe |
 | `schema-logind.py` (login1, ConsoleKit, hostname1, timedate1, locale1) | root | D-Bus method calls (A1, A2, A3) | the system bus |
 | `schema-systemd1.py` (org.freedesktop.systemd1 bridge) | root | D-Bus method calls (A1, A2), including `AttachProcessesToUnit` | the system bus; `/run/systemd/private` 0600 (root only, no polkit) |
 | `schema-dbus` (bus broker) | root | every message from every peer (A1, A2, A3); activation requests by bus name | `/run/dbus/system_bus_socket` 0777; policy decides who may send what |
 | `schema-journal-sink` | root | log lines and passed fds from any local user (A1, A2) | `/dev/log`, `/run/systemd/journal/socket` and `stdout`, all 0666 |
 | `schema-recorder` | root | every process's `/proc` strings; coredump records | its socket is 0600; it publishes a 0644 shm |
-| `schema-udev` | root | kernel uevents; rules files | netlink group 1, sender pid 0 only (`schema-udev.c:59`); rules from root-owned dirs |
+| `schema-udev` | root | kernel uevents; rules files | netlink group 1, sender pid 0 only (`src/schema-udev.c:59`); rules from root-owned dirs |
 | `schema-coredump` | root, as `core_pattern` pipe | a crashing process's `/proc/<pid>/comm`, `exe`, `cmdline` and `cgroup` (A1, A2); the core itself is streamed into zstd unparsed | the kernel pipe |
 | `schema-user` | the user | that user's own `.svc` files | `$XDG_RUNTIME_DIR/schema-user/services` |
-| systemctl shim, template-instance runner (`systemctl_shim.h` `inst_*`) | root: whoever runs `systemctl start/restart foo@bar` (in practice package scriptlets, e.g. `95-akmodsposttrans.install`); a non-root caller can't take the instance lock in `/run/schema-init/instances`, so nothing runs (pointing the test hooks at its own directories, it runs its own template as itself: no privilege) | the template `foo@.service` from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` `systemd/system` (A5), and the units its `Wants=` names | files on disk; state and locks in `/run/schema-init/instances` (root 0755, locks 0600) |
+| systemctl shim, template-instance runner (`include/systemctl_shim.h` `inst_*`) | root: whoever runs `systemctl start/restart foo@bar` (in practice package scriptlets, e.g. `95-akmodsposttrans.install`); a non-root caller can't take the instance lock in `/run/schema-init/instances`, so nothing runs (pointing the test hooks at its own directories, it runs its own template as itself: no privilege) | the template `foo@.service` from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` `systemd/system` (A5), and the units its `Wants=` names | files on disk; state and locks in `/run/schema-init/instances` (root 0755, locks 0600) |
 | `schema-import` | root: run by an admin, **and by RPM file triggers** whenever any package installs a unit (drains the enable/preset queue) or a D-Bus service file (bus overrides); once per box, `--enabled` at upgrade | systemd unit files and D-Bus `.service` files (A5) | files on disk |
 | passwordless sudo grants | root | argv to `schema-flip-apply` (ISO, the login user, 20 subcommands) and `schema-migrate` (`%wheel`, 10 flags), plus the state they read | `/etc/sudoers.d/schema-flip`, `/etc/sudoers.d/schema-wizard` |
 | socket activation (`listen=`) | root binds, hands off | none read by PID 1 | the admin chooses the port; the fd goes to the service unread |
 
 **No network listeners.** PID 1, logind, udev and the broker open no INET socket
-of their own: the `AF_INET` sockets in `ns.c` and `schema-udev.c` are interface
+of their own: the `AF_INET` sockets in `src/ns.c` and `src/schema-udev.c` are interface
 ioctl handles. `listen=` binds what the admin configured and passes it on.
 
 ## Threats and what holds them
@@ -72,7 +72,7 @@ ioctl handles. `listen=` binds what the admin configured and passes it on.
 - **Who may connect:** root:schema 0660 when a `schema` group exists, else root
   only (0600). The uid comes from `SO_PEERCRED`, never from the message.
 - **Who may change things:** root (and PID 1's own euid) run every verb; members
-  of `schema` get read-only verbs only (`engine.c` peer check before `ctl_cmd`).
+  of `schema` get read-only verbs only (`src/engine.c` peer check before `ctl_cmd`).
 - **Freezing the supervisor:** a client that asks for output and never reads it
   used to block PID 1 on a full send buffer. Each reply is now built in a buffer
   and sent with `MSG_DONTWAIT`, with a 250 ms deadline per command line, so PID 1
@@ -103,7 +103,7 @@ ioctl handles. `listen=` binds what the admin configured and passes it on.
   (no `O_NOFOLLOW`), and only the target's owner and mode decide.
 - **Trust, per directory:** a service directory, or a parent, that someone
   other than root could write gets a WARN and still loads; only `schema-ctl
-  reload` is refused there (`service.c` `services_load`). `dir_trusted` is a
+  reload` is refused there (`src/service.c` `services_load`). `dir_trusted` is a
   different check: it governs symlinks PID 1 meets while creating state, runtime
   and listen directories for a service.
 - **Sandbox loss on import:** `schema-import` maps systemd sandboxing it
@@ -494,11 +494,11 @@ covered by tests:
 1. schema-dbus broker: message parsing, policy matching, resource limits.
 2. schema-logind: the authz model and the session-file trust.
 3. The notify socket and fd handling in PID 1.
-4. `verify_root.c`: mount handling and the sandbox.
+4. `src/verify_root.c`: mount handling and the sandbox.
 5. schema-coredump and schema-journal-sink: root reading strings and fds that
    any local user controls.
 6. Privileged exec paths: service spawn (user/caps/namespaces/seccomp/Landlock
-   setup in `service.c`, `caps.c`, `ns.c`, `seccomp.c`, `landlock.c`).
+   setup in `src/service.c`, `src/caps.c`, `src/ns.c`, `src/seccomp.c`, `src/landlock.c`).
 7. The passwordless sudo targets (`schema-flip-apply`, `schema-migrate`) and
    schema-import as run by RPM file triggers.
 8. The systemctl shim's template-instance runner: Exec-line parsing

@@ -1,6 +1,6 @@
-#include "../service.h"
-#include "../seccomp.h"
-#include "../seccomp_names.h"
+#include "service.h"
+#include "seccomp.h"
+#include "seccomp_names.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>

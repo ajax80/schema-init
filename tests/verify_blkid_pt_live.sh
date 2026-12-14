@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -I. /tmp/blkidpt_driver.c -o /tmp/blkidpt_driver
+gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -iquote include /tmp/blkidpt_driver.c -o /tmp/blkidpt_driver
 
 KEYS='^(ID_PART_TABLE_TYPE|ID_PART_TABLE_UUID|ID_PART_ENTRY_[A-Z_]*)='
 

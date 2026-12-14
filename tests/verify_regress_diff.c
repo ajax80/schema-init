@@ -1,4 +1,4 @@
-#include "../verify_diff.h"
+#include "verify_diff.h"
 #include <stdio.h>
 #include <stdlib.h>
 

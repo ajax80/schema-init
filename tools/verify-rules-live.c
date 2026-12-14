@@ -1,10 +1,10 @@
 /* Read-only fidelity gate: diff the native rule interpreter's symlinks+tags
  * against real systemd-udevd /run/udev/data. Writes nothing. exit(1) on any
  * in-scope divergence (the E3-flip precondition), exit(0) when clean. */
-#include "../schema-udev.h"
-#include "../udev_rules.h"     /* run_builtins */
-#include "../udev_db.h"        /* udev_db_filename, read_links_tags, UDEV_DB_DIR */
-#include "../udev_ruleset.h"   /* ruleset_load_dirs, dev_ctx, ruleset_apply */
+#include "schema-udev.h"
+#include "udev_rules.h"     /* run_builtins */
+#include "udev_db.h"        /* udev_db_filename, read_links_tags, UDEV_DB_DIR */
+#include "udev_ruleset.h"   /* ruleset_load_dirs, dev_ctx, ruleset_apply */
 #include "flip_classify.h"     /* link_is_critical — harmful vs harmless */
 #include <stdio.h>
 #include <string.h>

@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../rail_console.h"
+#include "rail_console.h"
 
 /* a fake VT: records each request; fails the first `fail_n` calls matching
  * (fail_req, fail_op) where fail_op is the KDFONTOP op or -1 for any */

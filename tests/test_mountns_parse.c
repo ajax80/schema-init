@@ -1,6 +1,6 @@
-#include "../ns.h"
-#include "../landlock.h"
-#include "../service.h"
+#include "ns.h"
+#include "landlock.h"
+#include "service.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

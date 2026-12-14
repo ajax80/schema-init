@@ -1,5 +1,5 @@
-#include "../service.h"
-#include "../group.h"
+#include "service.h"
+#include "group.h"
 #include <assert.h>
 #include <stdio.h>
 #include <errno.h>

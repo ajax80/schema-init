@@ -1,7 +1,7 @@
 /* Read-only parity harness: diff schema-udev's synthesized properties against
  * real systemd-udevd's /run/udev/data. Writes nothing. */
-#include "../udev-parity.h"
-#include "../udev_rules.h"   /* run_builtins + run_rules */
+#include "udev-parity.h"
+#include "udev_rules.h"   /* run_builtins + run_rules */
 #include <stdio.h>
 #include <string.h>
 

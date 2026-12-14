@@ -1,4 +1,4 @@
-#include "../verify.h"
+#include "verify.h"
 #include <assert.h>
 #include <dirent.h>
 #include <stdlib.h>

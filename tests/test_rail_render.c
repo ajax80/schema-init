@@ -4,7 +4,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "../rail.h"
+#include "rail.h"
 
 static char buf[1024];
 

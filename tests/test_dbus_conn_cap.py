@@ -9,7 +9,7 @@ import os, re, resource, shutil, socket, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BROKER = os.path.join(REPO, "schema-dbus")
-with open(os.path.join(REPO, "sdbus_conn.h")) as f:
+with open(os.path.join(REPO, "include/sdbus_conn.h")) as f:
     CAP = int(re.search(r"#define SDBUS_MAX_CONN_PER_UID (\d+)", f.read()).group(1))
 results = []
 

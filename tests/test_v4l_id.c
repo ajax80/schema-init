@@ -1,4 +1,4 @@
-#include "../v4l_id.h"
+#include "v4l_id.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

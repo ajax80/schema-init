@@ -1,4 +1,4 @@
-#include "../cdrom_id.h"
+#include "cdrom_id.h"
 #include "fixtures/cdrom_getconf_sr0.h"
 #include <assert.h>
 #include <stdio.h>

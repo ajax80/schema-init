@@ -1,4 +1,4 @@
-#include "../ctl_gate.h"
+#include "ctl_gate.h"
 #include <assert.h>
 #include <stdio.h>
 

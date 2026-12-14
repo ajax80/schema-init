@@ -1,5 +1,5 @@
-#include "../caps.h"
-#include "../service.h"
+#include "caps.h"
+#include "service.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

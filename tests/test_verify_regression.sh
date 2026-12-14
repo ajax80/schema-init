@@ -42,7 +42,10 @@ CMDLINE="root=UUID=1118 ro init=/sbin/schema-init"
 bolt() {
     W=$1
     for f in check.c check.h karg.c karg.h pi_target.h pi_bootguard.h svc_serial.c svc_serial.h sha256.c sha256.h; do
-        cp "$REPO/$f" "$W/$f"
+        case "$f" in
+            *.c) cp "$REPO/src/$f" "$W/$f" ;;
+            *.h) cp "$REPO/include/$f" "$W/$f" ;;
+        esac
     done
     need '^static int          grp_count' "$W/engine.c"
     printf '\nconst group_t *engine_groups(int *n) {\n    *n = grp_count;\n    return groups;\n}\n' >> "$W/engine.c"
@@ -57,8 +60,8 @@ bolt() {
         -e 's/\brlim_keys\b/service_rlim_keys/g' "$W/service.c"
     # sc_nrs (sc.hash's numbering), taken verbatim from this branch's seccomp.c
     need '^int sc_count(const sc_spec_t \*s);' "$W/seccomp.h"
-    grep -q '^int sc_nrs' "$REPO/seccomp.c" || fail "no sc_nrs in this branch's seccomp.c"
-    sed -n '/^static int nr_cmp(/,/^}/p;/^int sc_nrs(/,/^}/p' "$REPO/seccomp.c" >> "$W/seccomp.c"
+    grep -q '^int sc_nrs' "$REPO/src/seccomp.c" || fail "no sc_nrs in this branch's seccomp.c"
+    sed -n '/^static int nr_cmp(/,/^}/p;/^int sc_nrs(/,/^}/p' "$REPO/src/seccomp.c" >> "$W/seccomp.c"
     sed -i 's/^int sc_count(const sc_spec_t \*s);/&\nint sc_nrs(const uint64_t *set, int *out);/' "$W/seccomp.h"
     need '^enum { EXEC_DIR_RUNTIME' "$W/service.h"
     sed -i '/^enum { EXEC_DIR_RUNTIME/a\

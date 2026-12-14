@@ -1,4 +1,4 @@
-#include "../verify_disk.h"
+#include "verify_disk.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>

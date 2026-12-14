@@ -143,40 +143,40 @@ See [`distros/raspberry-pi-zero-w/README.md`](../distros/raspberry-pi-zero-w/REA
 
 ## Repository layout
 
-If you're reading the source to evaluate it, start here. PID 1 is ~4,800 lines of C (the files below plus `caps.c`, `ns.c`, `landlock.c` and a few headers) with no external dependencies.
+Build from the repository root with `make`. Executables stay at the root. The [C sources](../src/) and [headers](../include/) are grouped by file type. The RPM spec, Debian packaging and COPR entry point remain at the root.
 
 **Read these first, in this order:**
 
 | File | Lines | What it is |
 |------|-------|------------|
-| `init.c` | ~2,400 | PID 1 itself. Mounts pseudo-filesystems, reaps children, runs the supervise loop, handles signals and shutdown. The spine — everything below is called from here. |
-| `schema.c` / `schema.h` | ~140 | The weight-state machine. Pure state transitions; a service's "weight" is the popcount of its probe flag word. This is *the schema* — the single source of truth for what every state means. |
-| `service.c` / `service.h` | ~1,650 | Parses `.svc` files, spawns services, runs the F8/F9/F6 probes, and drives the recovery → backoff → excision arc. |
-| `group.c` / `group.h` | ~170 | Aggregates a `.grp` of services into one worst-case state, so a stack (network, display) promotes and fails as a unit. |
+| `src/init.c` | ~2,400 | PID 1 itself. Mounts pseudo-filesystems, reaps children, runs the supervise loop, handles signals and shutdown. The spine — everything below is called from here. |
+| `src/schema.c` / `include/schema.h` | ~140 | The weight-state machine. Pure state transitions; a service's "weight" is the popcount of its probe flag word. This is *the schema* — the single source of truth for what every state means. |
+| `src/service.c` / `include/service.h` | ~1,650 | Parses `.svc` files, spawns services, runs the F8/F9/F6 probes, and drives the recovery → backoff → excision arc. |
+| `src/group.c` / `include/group.h` | ~170 | Aggregates a `.grp` of services into one worst-case state, so a stack (network, display) promotes and fails as a unit. |
 
 **Supporting binaries:**
 
 | File | What it is |
 |------|------------|
-| `schema-ctl.c` | The CLI client. Talks to PID 1 over the `/run/schema-init.sock` UNIX socket — `schema-ctl status`, `restart`, etc. |
-| `schema-subreaper.c` | ~50-line helper that sets `PR_SET_CHILD_SUBREAPER` so a service can adopt its own orphaned grandchildren instead of dumping them on PID 1. |
-| `schema-journal-sink.c` | Opt-in Track B compatibility shim. Provides journald's three ingestion sockets (`/dev/log`, `/run/systemd/journal/{socket,stdout}`) and drains them to a plain logfile so foreign libsystemd/syslog software finds a journald-shaped endpoint. No journal DB, no `journalctl`. schema-init never needs it to boot. See `docs/journal-sink-design.md`. |
-| `schema-systemctl.c` / `systemctl_shim.h` | The `systemctl(1)` compatibility shim. A drop-in that intercepts systemd verbs so packaged RPM/deb scriptlets succeed on a schema-init box: lifecycle verbs drive `schema-ctl`, `enable`/`preset` queue enable-intent to `/var/lib/schema-init/pending.list` for the importer (`distros/fedora-installer/migrate/schema-import.py`, which drains that queue and translates `.service` units into native `.svc`). See [Running packaged software](components.md#running-packaged-software). |
-| `caps.c` / `ns.c` / `landlock.c` | Service hardening applied in the child before exec: the `keep_caps` capability bounding set and `no_new_privs` (`caps.c`), the private mount namespace behind `private_tmp` / `protect_system` / `protect_home` (`ns.c`), and the `landlock_ro` / `landlock_rw` filesystem allowlist (`landlock.c`). See [Hardening](svc-reference.md#hardening). |
-| `notify.h` | The `sd_notify` readiness socket (`/run/schema-init/notify`): parsing, kernel-attested sender credentials, cgroup attribution. |
-| `schema-coredump.c` / `coredump.h` | The `core_pattern` pipe helper that keeps crashes. See [Crashes](operations.md#crashes). |
-| `schema-udev.c` + `*_id.h`, `udev_*.h`, `disk_links.h` | The native device manager. See [schema-udev](components.md#schema-udev). |
-| `schema-dbus.c` + `sdbus_*.h` | The native D-Bus broker for the system and session buses. See [The system bus itself](components.md#the-system-bus-itself-schema-dbus). |
+| `src/schema-ctl.c` | The CLI client. Talks to PID 1 over the `/run/schema-init.sock` UNIX socket — `schema-ctl status`, `restart`, etc. |
+| `src/schema-subreaper.c` | ~50-line helper that sets `PR_SET_CHILD_SUBREAPER` so a service can adopt its own orphaned grandchildren instead of dumping them on PID 1. |
+| `src/schema-journal-sink.c` | Opt-in Track B compatibility shim. Provides journald's three ingestion sockets (`/dev/log`, `/run/systemd/journal/{socket,stdout}`) and drains them to a plain logfile so foreign libsystemd/syslog software finds a journald-shaped endpoint. No journal DB, no `journalctl`. schema-init never needs it to boot. See `docs/journal-sink-design.md`. |
+| `src/schema-systemctl.c` / `include/systemctl_shim.h` | The `systemctl(1)` compatibility shim. A drop-in that intercepts systemd verbs so packaged RPM/deb scriptlets succeed on a schema-init box: lifecycle verbs drive `schema-ctl`, `enable`/`preset` queue enable-intent to `/var/lib/schema-init/pending.list` for the importer (`distros/fedora-installer/migrate/schema-import.py`, which drains that queue and translates `.service` units into native `.svc`). See [Running packaged software](components.md#running-packaged-software). |
+| `src/caps.c` / `src/ns.c` / `src/landlock.c` | Service hardening applied in the child before exec: the `keep_caps` capability bounding set and `no_new_privs` (`src/caps.c`), the private mount namespace behind `private_tmp` / `protect_system` / `protect_home` (`src/ns.c`), and the `landlock_ro` / `landlock_rw` filesystem allowlist (`src/landlock.c`). See [Hardening](svc-reference.md#hardening). |
+| `include/notify.h` | The `sd_notify` readiness socket (`/run/schema-init/notify`): parsing, kernel-attested sender credentials, cgroup attribution. |
+| `src/schema-coredump.c` / `include/coredump.h` | The `core_pattern` pipe helper that keeps crashes. See [Crashes](operations.md#crashes). |
+| `src/schema-udev.c` + `include/*_id.h`, `include/udev_*.h`, `include/disk_links.h` | The native device manager. See [schema-udev](components.md#schema-udev). |
+| `src/schema-dbus.c` + `include/sdbus_*.h` | The native D-Bus broker for the system and session buses. See [The system bus itself](components.md#the-system-bus-itself-schema-dbus). |
 | `scripts/schema-snapshot`, `scripts/schema-bootok` | Boot snapshots and the boot-success guard ([docs/boot-success-guard.md](boot-success-guard.md)). |
-| `schema_shm.h` | The shared-memory interface — PID 1 publishes live service state here so external tools can read it without polling the socket. |
-| `schema-board.c` | Read-only board that renders every service's weight-state in its LED colour, reading the shm export above rather than the control socket — so it keeps working when the socket or the desktop is wedged. `--once` prints one frame and exits. Reads a world-readable `0644` shm segment, so unlike `schema-ctl` it **needs no root**. `--tty /dev/tty8` paints a dedicated console; note that VT switching does not currently repaint on a graphical system — see [Recovery console](operations.md#recovery-console). Increments 1–2 of the limp-mode recovery surface (`docs/superpowers/specs/2026-06-14-limp-mode-design.md`). |
+| `include/schema_shm.h` | The shared-memory interface — PID 1 publishes live service state here so external tools can read it without polling the socket. |
+| `src/schema-board.c` | Read-only board that renders every service's weight-state in its LED colour, reading the shm export above rather than the control socket — so it keeps working when the socket or the desktop is wedged. `--once` prints one frame and exits. Reads a world-readable `0644` shm segment, so unlike `schema-ctl` it **needs no root**. `--tty /dev/tty8` paints a dedicated console; note that VT switching does not currently repaint on a graphical system — see [Recovery console](operations.md#recovery-console). Increments 1–2 of the limp-mode recovery surface (`docs/superpowers/specs/2026-06-14-limp-mode-design.md`). |
 
 **Directories:**
 
 | Dir | What's inside |
 |-----|---------------|
 | `services/` | The reference service set — real `.svc` and `.grp` files for `sshd`, `dbus`, `udev`, `network-manager`, `display-manager`, and the `network-stack` / `display-stack` groups. Copy these as your starting templates. |
-| `desktop/` | `schema-desktop.c` — an SDL2 live visualizer that maps `schema_shm.h` into an 8-node grid and shows every service's weight-state in real time. This is how you *watch* the state machine run. |
+| `desktop/` | `schema-desktop.c` — an SDL2 live visualizer that maps `include/schema_shm.h` into an 8-node grid and shows every service's weight-state in real time. This is how you *watch* the state machine run. |
 | `scripts/` | Build and integration tooling: `make-iso*.sh` / `make-usb.sh` / `fix-usb.sh` (bootable media), `schema-logind.py` (a logind compatibility shim), `check-rail-exec.sh` (`build-iso.sh` fails if an ISO rail service's `exec=` is shipped by no payload RPM, kickstart install or Fedora package), and `verify_traceability.py` (traceability check for the aspirational Daedalus IEC 62304 spec in `docs/daedalus/`). |
 | `distros/` | Per-distribution profiles — `fedora-installer/rail/` (the portable Fedora KDE set), `fedora-kde/` (desktop-session glue + `hosts/blakbox/`), `devuan/` (beside sysvinit, with `install.sh`), `void/` (beside runit, with `install.sh`) and `raspberry-pi-zero-w/`. |
 | `docs/`, `assets/` | Documentation and images. |

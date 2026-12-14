@@ -1,5 +1,5 @@
-#include "../udev_ruleset.h"
-#include "../udev_builtins.h"
+#include "udev_ruleset.h"
+#include "udev_builtins.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

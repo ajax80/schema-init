@@ -287,7 +287,7 @@ check("an /etc overflow lowers to 1 and keeps the /usr path",
 hp = hard("ProtectSystem=full\nReadWritePaths=" + " ".join("/etc/p%d" % i for i in range(8)) + " /etc//p0\n")
 check("a doubled-slash spelling of a kept path takes no cap slot",
       "protect_system=full\n" in hp and hp.count("rw_path=") == 8 and si.WARN_PREFIX not in hp)
-with open(os.path.join(REPO, "ns.h")) as f:
+with open(os.path.join(REPO, "include/ns.h")) as f:
     ns_max = next(int(l.split()[2]) for l in f if l.startswith("#define MAX_RW_PATHS"))
 check("_MAX_RW_PATHS matches ns.h MAX_RW_PATHS", getattr(si, "_MAX_RW_PATHS", None) == ns_max)
 
@@ -1129,7 +1129,7 @@ check("AmbientCapabilities= unknown names dropped with a WARN, known kept",
       "ambient_caps=CAP_NET_RAW\n" in _amb and si.WARN_PREFIX + "AmbientCapabilities= CAP_NET_RAWW" in _amb
       and "CAP_FUTURE" in _amb.split("ambient_caps=")[0])
 import re as _re
-_engine_caps = set(_re.findall(r'\{ "(CAP_[A-Z_]+)",', open(os.path.join(REPO, "caps.c")).read()))
+_engine_caps = set(_re.findall(r'\{ "(CAP_[A-Z_]+)",', open(os.path.join(REPO, "src/caps.c")).read()))
 check("importer cap list matches caps.c cap_table", _engine_caps and set(si._ENGINE_CAPS) == _engine_caps)
 _amb = si.unit_to_svc("a", si.parse_unit("[Service]\nUser=a\nAmbientCapabilities=~CAP_NET_RAW\nExecStart=/bin/a\n"))
 check("AmbientCapabilities=~ -> not translated, warned", "ambient_caps" not in _amb and "AmbientCapabilities=~" in _amb)
@@ -1963,7 +1963,7 @@ check("seccomp: false values write nothing", all(k not in _sc("RestrictSUIDSGID=
       for k in ("restrict_suid_sgid", "lock_personality", "restrict_namespaces")))
 import re as _re
 check("seccomp: the importer's group list matches the engine's tables",
-      si._SC_GROUPS == set(_re.findall(r'"(@[a-z-]+)"', open(os.path.join(REPO, "seccomp_groups.h")).read())))
+      si._SC_GROUPS == set(_re.findall(r'"(@[a-z-]+)"', open(os.path.join(REPO, "include/seccomp_groups.h")).read())))
 _b = _sc("SystemCallFilter=~ptrace:EBOGUS mount\n")
 check("seccomp: a bad errno on a denylist's first entry is dropped too",
       "syscall_filter=~mount\n" in _b and "EBOGUS" not in _b.split("WARN")[-1].split("\n", 1)[-1])

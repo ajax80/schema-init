@@ -1,5 +1,5 @@
-#include "../seccomp_names.h"
-#include "../seccomp_groups.h"
+#include "seccomp_names.h"
+#include "seccomp_groups.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

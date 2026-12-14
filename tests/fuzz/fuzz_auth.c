@@ -1,4 +1,4 @@
-#include "../../sdbus_auth.h"
+#include "../../include/sdbus_auth.h"
 #include <assert.h>
 
 int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {

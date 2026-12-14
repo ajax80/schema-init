@@ -1,4 +1,4 @@
-#include "../path_id.h"
+#include "path_id.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

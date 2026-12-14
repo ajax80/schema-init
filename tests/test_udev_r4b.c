@@ -1,7 +1,7 @@
 #define UDEV_EXEC_TIMEOUT 1
-#include "../udev_ruleset.h"
-#include "../udev_builtins.h"
-#include "../udev_exec.h"
+#include "udev_ruleset.h"
+#include "udev_builtins.h"
+#include "udev_exec.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

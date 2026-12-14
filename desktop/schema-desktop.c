@@ -7,8 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../schema_shm.h"
-#include "../schema.h"
+#include "schema_shm.h"
+#include "schema.h"
 
 #define WIN_W     1100
 #define WIN_H      600

@@ -1,4 +1,4 @@
-#include "../sdbus_reply.h"
+#include "sdbus_reply.h"
 #include <assert.h>
 #include <stdio.h>
 

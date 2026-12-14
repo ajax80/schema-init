@@ -1,4 +1,4 @@
-#include "../coredump.h"
+#include "coredump.h"
 #include <assert.h>
 #include <dirent.h>
 #include <signal.h>

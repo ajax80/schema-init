@@ -5,8 +5,8 @@
 #include <string.h>
 #include <time.h>
 
-#include "../rail.h"
-#include "../schema.h"
+#include "rail.h"
+#include "schema.h"
 
 static char out[1 << 16];
 static size_t outn;

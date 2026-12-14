@@ -1,5 +1,5 @@
-#include "../engine.h"
-#include "../service.h"
+#include "engine.h"
+#include "service.h"
 #include <signal.h>
 #include <assert.h>
 #include <stdio.h>

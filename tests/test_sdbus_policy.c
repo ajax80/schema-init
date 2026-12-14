@@ -1,4 +1,4 @@
-#include "../sdbus_policy.h"
+#include "sdbus_policy.h"
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>

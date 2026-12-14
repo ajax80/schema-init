@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -I. /tmp/inputid_driver.c -o /tmp/inputid_driver
+gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -iquote include /tmp/inputid_driver.c -o /tmp/inputid_driver
 
 props=$(mktemp)
 misses=$(mktemp)

@@ -10,7 +10,7 @@ existing log location. Wear the face; skip the machinery. See
 
 systemd-the-init *requires* journald because PID 1 wires every service's
 stdout/stderr to journald's stream socket. **schema-init does not** — it `dup2`s
-each service's own log file at fork time (`service.c`, `service_spawn`). So
+each service's own log file at fork time (`src/service.c`, `service_spawn`). So
 journald is never a *boot* dependency for us. journal-sink exists only to satisfy
 *foreign* software (libsystemd consumers, `syslog(3)` users) that assumes a
 journald-shaped logging endpoint. It is **opt-in**, not required to boot.
@@ -78,7 +78,7 @@ path (fixed line buffer, drop lines longer than buffer with a truncation marker)
 
 ## Packaging
 
-- New source `schema-journal-sink.c` (~150–200 lines C), its own Makefile target
+- New source `src/schema-journal-sink.c` (~150–200 lines C), its own Makefile target
   alongside `schema-ctl` / `schema-subreaper`; static build; cross-compiles via the
   existing `aarch64` target.
 - Reference service `services/journal-sink.svc.example`:
@@ -106,7 +106,7 @@ forward and size cap.
 - No structured indexing, cursors, `MESSAGE_ID`, boot IDs, FSS sealing, rate-limit
   quotas, or D-Bus journal methods.
 - Does **not** create `/run/systemd/system` (the `sd_booted()` signal) — that is
-  handled separately in core `mount_pseudo()` (`init.c`), created alongside the
+  handled separately in core `mount_pseudo()` (`src/init.c`), created alongside the
   rest of the `/run/systemd` skeleton. Empirically: with libsystemd, that dir's
   presence is exactly what flips `sd_booted()` 0→1, retiring the per-process
   `mock_sd.so` LD_PRELOAD shim.
@@ -124,7 +124,7 @@ forward and size cap.
 
 ## Status
 
-**Built + smoke-tested** (2026-06-09, after PR #8 merged). `schema-journal-sink.c`
+**Built + smoke-tested** (2026-06-09, after PR #8 merged). `src/schema-journal-sink.c`
 + Makefile target + `services/journal-sink.svc.example`. All three sockets verified
 live: `logger`→`/dev/log` (RFC3164 timestamp stripped, tag lifted), native
 `MESSAGE=` text + binary/oversized form with embedded-newline folding, and the

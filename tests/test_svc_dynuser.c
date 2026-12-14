@@ -1,5 +1,5 @@
-#include "../service.h"
-#include "../ns.h"
+#include "service.h"
+#include "ns.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

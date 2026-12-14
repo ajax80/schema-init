@@ -16,7 +16,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -I. tools/udev-parity.c -o /tmp/udev-parity
+gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -iquote include tools/udev-parity.c -o /tmp/udev-parity
 out=$(sudo /tmp/udev-parity)
 echo "$out"
 

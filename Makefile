@@ -16,7 +16,7 @@ endif
 CFLAGS ?= -O2 $(HARDEN_CFLAGS)
 # PIE is appended, not defaulted: a packager's own flags replace the defaults,
 # and on a gcc that is not default-pie (Raspbian) that silently dropped it.
-CFLAGS += -std=c99 -Wall -Wextra -D_GNU_SOURCE -I. -fPIE
+CFLAGS += -std=c99 -Wall -Wextra -D_GNU_SOURCE -fPIE
 SCHEMA_VERSION := $(or $(SCHEMA_VERSION),$(shell git describe --always --dirty 2>/dev/null))
 ifneq ($(SCHEMA_VERSION),)
 CFLAGS += -DSCHEMA_INIT_VERSION='"$(SCHEMA_VERSION)"'
@@ -55,14 +55,16 @@ ifneq ($(SYSROOT),)
   CFLAGS += --sysroot=$(SYSROOT)
 endif
 
-SRCS    = init.c check.c karg.c engine.c engine_conf.c schema.c service.c watch.c seccomp.c group.c caps.c ns.c landlock.c svc_serial.c sha256.c rail.c rail_console.c schema_font.c
-OBJS    = $(SRCS:.c=.o)
+override CFLAGS += -iquote include
+
+SRCS    = src/init.c src/check.c src/karg.c src/engine.c src/engine_conf.c src/schema.c src/service.c src/watch.c src/seccomp.c src/group.c src/caps.c src/ns.c src/landlock.c src/svc_serial.c src/sha256.c src/rail.c src/rail_console.c src/schema_font.c
+OBJS    = $(notdir $(SRCS:.c=.o))
 ENGINE_OBJS = engine.o engine_conf.o schema.o service.o watch.o seccomp.o group.o caps.o ns.o landlock.o svc_serial.o sha256.o
 # The core objects share these headers. Without this dependency an incremental
 # build after a header edit (e.g. a service_t field) rebuilds only the changed
 # .c, leaving the others with a stale struct layout — the linked PID 1 then hangs
-# at boot on an ABI mismatch. %.o: %.c alone does not capture header deps.
-CORE_HDRS = engine.h schema.h schema_shm.h service.h watch.h calendar.h dynuser.h seccomp.h reexec_state.h group.h caps.h ns.h landlock.h notify.h coredump.h svc_dropins.h recorder.h svc_serial.h sha256.h rail.h rail_console.h rail_glyphs.h
+# at boot on an ABI mismatch. %.o: src/%.c alone does not capture header deps.
+CORE_HDRS = include/engine.h include/schema.h include/schema_shm.h include/service.h include/watch.h include/calendar.h include/dynuser.h include/seccomp.h include/reexec_state.h include/group.h include/caps.h include/ns.h include/landlock.h include/notify.h include/coredump.h include/svc_dropins.h include/recorder.h include/svc_serial.h include/sha256.h include/rail.h include/rail_console.h include/rail_glyphs.h
 
 all: $(BINS)
 
@@ -85,50 +87,55 @@ schema-init-static:
 
 # sources, not .o: aarch64/armhf rebuild schema-ctl in the same tree, and a
 # native sha256.o left over would link into the cross binary
-# verify's modules, not the service stack: svc_keys.c is the serializer's key table alone
-SCHEMA_CTL_SRCS = schema-ctl.c verify.c verify_gate.c verify_baseline.c verify_boot.c verify_root.c verify_diff.c verify_disk.c svc_keys.c karg.c sha256.c ctl_log.c
-schema-ctl: $(SCHEMA_CTL_SRCS) ctl_log.h ctl_colour.h state_colors.h svc_dropins.h recorder.h recorder_logic.h verify.h verify_gate.h verify_baseline.h verify_boot.h verify_root.h verify_diff.h verify_disk.h svc_keys.h karg.h sha256.h
+# verify's modules, not the service stack: src/svc_keys.c is the serializer's key table alone
+SCHEMA_CTL_SRCS = src/schema-ctl.c src/verify.c src/verify_gate.c src/verify_baseline.c src/verify_boot.c src/verify_root.c src/verify_diff.c src/verify_disk.c src/svc_keys.c src/karg.c src/sha256.c src/ctl_log.c
+vm-schema-ctl:
+	$(CC) -static -O2 -std=c99 -D_GNU_SOURCE -iquote include $(if $(VM_VERSION),-DSCHEMA_INIT_VERSION='"$(VM_VERSION)"') -o "$(SCTL)" $(SCHEMA_CTL_SRCS) -lrt
+
+.PHONY: vm-schema-ctl
+
+schema-ctl: $(SCHEMA_CTL_SRCS) include/ctl_log.h include/ctl_colour.h include/state_colors.h include/svc_dropins.h include/recorder.h include/recorder_logic.h include/verify.h include/verify_gate.h include/verify_baseline.h include/verify_boot.h include/verify_root.h include/verify_diff.h include/verify_disk.h include/svc_keys.h include/karg.h include/sha256.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SCHEMA_CTL_SRCS) -lrt
 
-schema-systemctl: schema-systemctl.c systemctl_shim.h
+schema-systemctl: src/schema-systemctl.c include/systemctl_shim.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 
-schema-subreaper: schema-subreaper.c
+schema-subreaper: src/schema-subreaper.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 
-schema-coredump: schema-coredump.c coredump.h recorder.h
+schema-coredump: src/schema-coredump.c include/coredump.h include/recorder.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lzstd
 
-schema-recorder: schema-recorder.c recorder.h recorder_logic.h
+schema-recorder: src/schema-recorder.c include/recorder.h include/recorder_logic.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lrt
 
-schema-journal-sink: schema-journal-sink.c
+schema-journal-sink: src/schema-journal-sink.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 
-schema-board: schema-board.c board_top.c board_top.h schema.h schema_shm.h state_colors.h recorder.h recorder_logic.h rail_glyphs.h
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ schema-board.c board_top.c -lrt
+schema-board: src/schema-board.c src/board_top.c include/board_top.h include/schema.h include/schema_shm.h include/state_colors.h include/recorder.h include/recorder_logic.h include/rail_glyphs.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/schema-board.c src/board_top.c -lrt
 
-schema-udev: schema-udev.c schema-udev.h udev_db.h udev_rules.h udev_builtins.h hwdb.h uaccess.h disk_links.h fido_id.h udev_ruleset.h path_id.h udev_exec.h udev_sched.h
+schema-udev: src/schema-udev.c include/schema-udev.h include/udev_db.h include/udev_rules.h include/udev_builtins.h include/hwdb.h include/uaccess.h include/disk_links.h include/fido_id.h include/udev_ruleset.h include/path_id.h include/udev_exec.h include/udev_sched.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lacl
 
-parity: tools/udev-parity.c udev-parity.h udev_db.h udev_rules.h udev_builtins.h hwdb.h ata_id.h v4l_id.h cdrom_id.h optical_fs.h schema-udev.h fido_id.h
+parity: tools/udev-parity.c include/udev-parity.h include/udev_db.h include/udev_rules.h include/udev_builtins.h include/hwdb.h include/ata_id.h include/v4l_id.h include/cdrom_id.h include/optical_fs.h include/schema-udev.h include/fido_id.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o udev-parity tools/udev-parity.c
 
-verify-rules-live: tools/verify-rules-live.c tools/flip_classify.h udev_db.h udev_rules.h udev_builtins.h hwdb.h udev_ruleset.h path_id.h udev_exec.h fido_id.h ata_id.h v4l_id.h cdrom_id.h optical_fs.h dissect_image.h schema-udev.h
+verify-rules-live: tools/verify-rules-live.c tools/flip_classify.h include/udev_db.h include/udev_rules.h include/udev_builtins.h include/hwdb.h include/udev_ruleset.h include/path_id.h include/udev_exec.h include/fido_id.h include/ata_id.h include/v4l_id.h include/cdrom_id.h include/optical_fs.h include/dissect_image.h include/schema-udev.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o verify-rules-live tools/verify-rules-live.c
 
-verify-eprops-live: tools/verify-eprops-live.c udev_db.h udev_rules.h udev_builtins.h hwdb.h udev_ruleset.h path_id.h udev_exec.h fido_id.h ata_id.h v4l_id.h cdrom_id.h optical_fs.h dissect_image.h schema-udev.h
+verify-eprops-live: tools/verify-eprops-live.c include/udev_db.h include/udev_rules.h include/udev_builtins.h include/hwdb.h include/udev_ruleset.h include/path_id.h include/udev_exec.h include/fido_id.h include/ata_id.h include/v4l_id.h include/cdrom_id.h include/optical_fs.h include/dissect_image.h include/schema-udev.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o verify-eprops-live tools/verify-eprops-live.c
 
-schema-dbus: schema-dbus.c sdbus_wire.h sdbus_policy.h sdbus_names.h sdbus_match.h sdbus_reply.h sdbus_codec.h sdbus_auth.h sdbus_conn.h sdbus_state.h sdbus_route.h sdbus_driver.h sdbus_activate.h sdbus_reload.h
-	$(CC) $(CFLAGS) $(DBUS_CFLAGS) $(LDFLAGS) schema-dbus.c -o $@ $(DBUS_LIBS)
+schema-dbus: src/schema-dbus.c include/sdbus_wire.h include/sdbus_policy.h include/sdbus_names.h include/sdbus_match.h include/sdbus_reply.h include/sdbus_codec.h include/sdbus_auth.h include/sdbus_conn.h include/sdbus_state.h include/sdbus_route.h include/sdbus_driver.h include/sdbus_activate.h include/sdbus_reload.h
+	$(CC) $(CFLAGS) $(DBUS_CFLAGS) $(LDFLAGS) src/schema-dbus.c -o $@ $(DBUS_LIBS)
 
 $(OBJS) schema-user.o: $(CORE_HDRS)
-check.o init.o: check.h
-check.o karg.o: karg.h
-check.o: pi_target.h pi_bootguard.h
+check.o init.o: include/check.h
+check.o karg.o: include/karg.h
+check.o: include/pi_target.h include/pi_bootguard.h
 
-%.o: %.c
+%.o: src/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # the Raspberry Pi kit ships in the deb (debian/schema-init.install), not the Fedora RPM
@@ -147,7 +154,7 @@ install: all fonts/schema-10x20.psfu.gz
 	install -d $(DESTDIR)$(DATADIR)/schema-init/services
 	install -m 0644 $(filter-out $(PI_KIT_EXAMPLES),$(wildcard services/*)) $(DESTDIR)$(DATADIR)/schema-init/services/
 	install -d $(DESTDIR)$(SYSCONFDIR)/logrotate.d
-	install -m 0644 schema-init.logrotate $(DESTDIR)$(SYSCONFDIR)/logrotate.d/schema-init
+	install -m 0644 config/schema-init.logrotate $(DESTDIR)$(SYSCONFDIR)/logrotate.d/schema-init
 	[ -n "$(DESTDIR)" ] || [ -e $(SYSCONFDIR)/schema-init/services/logrotate.svc ] || \
 		install -m 0644 services/logrotate.svc $(SYSCONFDIR)/schema-init/services/logrotate.svc
 	# Live on a direct install too, not only via the RPM: without it a systemd
@@ -291,7 +298,7 @@ install-analyze:
 	install -D -m 0755 schema-analyze $(DESTDIR)$(BINDIR)/schema-analyze
 	install -D -m 0644 analyze/schema-analyze.svc.example $(DESTDIR)$(DATADIR)/schema-init/services/schema-analyze.svc.example
 
-schema-init-pi: schema-init-pi.c pi_bootguard.h pi_target.h
+schema-init-pi: src/schema-init-pi.c include/pi_bootguard.h include/pi_target.h
 	$(CC) $(CFLAGS) $(STATIC_LDFLAGS) -o $@ $<
 
 # The default CFLAGS/LDFLAGS make these pass; a packager's own flags may not,
@@ -343,7 +350,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_seccomp_live.sh
 	sh tests/test_bus_activate.sh
 	sh tests/test_reload_listen.sh
-	$(CC) $(CFLAGS) -DCARD_TIMEOUT_SECS=2 schema-user.c engine.c engine_conf.c schema.c service.c watch.c seccomp.c group.c caps.c ns.c landlock.c svc_serial.c sha256.c -lrt -o $(TESTDIR)/card-user && sh tests/test_card_timeout.sh $(TESTDIR)/card-user
+	$(CC) $(CFLAGS) -DCARD_TIMEOUT_SECS=2 src/schema-user.c src/engine.c src/engine_conf.c src/schema.c src/service.c src/watch.c src/seccomp.c src/group.c src/caps.c src/ns.c src/landlock.c src/svc_serial.c src/sha256.c -lrt -o $(TESTDIR)/card-user && sh tests/test_card_timeout.sh $(TESTDIR)/card-user
 	$(CC) $(CFLAGS) tests/test_reclaim.c -o $(TESTDIR)/reclaim && $(TESTDIR)/reclaim
 	$(CC) $(CFLAGS) tests/test_pressure_step.c -o $(TESTDIR)/pressure && $(TESTDIR)/pressure
 	$(CC) $(CFLAGS) tests/test_mem_policy.c -o $(TESTDIR)/mem-policy && $(TESTDIR)/mem-policy
@@ -372,13 +379,13 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) tests/test_cgroup_tiering.c -o $(TESTDIR)/tiering && $(TESTDIR)/tiering
 	$(CC) $(CFLAGS) tests/test_calendar.c -o $(TESTDIR)/calendar && $(TESTDIR)/calendar
 	$(CC) $(CFLAGS) tests/test_seccomp_tables.c -o $(TESTDIR)/sc-tables && $(TESTDIR)/sc-tables
-	$(CC) $(CFLAGS) tests/test_seccomp.c seccomp.c -o $(TESTDIR)/seccomp && $(TESTDIR)/seccomp
-	$(CC) $(CFLAGS) tests/test_svc_seccomp.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/svc-seccomp && $(TESTDIR)/svc-seccomp
-	$(CC) $(CFLAGS) tests/test_svc_timer_keys.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/timer-keys && $(TESTDIR)/timer-keys
+	$(CC) $(CFLAGS) tests/test_seccomp.c src/seccomp.c -o $(TESTDIR)/seccomp && $(TESTDIR)/seccomp
+	$(CC) $(CFLAGS) tests/test_svc_seccomp.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/svc-seccomp && $(TESTDIR)/svc-seccomp
+	$(CC) $(CFLAGS) tests/test_svc_timer_keys.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/timer-keys && $(TESTDIR)/timer-keys
 	$(CC) $(CFLAGS) tests/test_dynuser.c -o $(TESTDIR)/dynuser && $(TESTDIR)/dynuser
-	$(CC) $(CFLAGS) tests/test_dynuser_dirs.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/dynuser-dirs && $(TESTDIR)/dynuser-dirs
-	$(CC) $(CFLAGS) tests/test_supp_groups.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/supp-groups && $(TESTDIR)/supp-groups
-	$(CC) $(CFLAGS) tests/test_svc_dynuser.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/svc-dynuser && $(TESTDIR)/svc-dynuser
+	$(CC) $(CFLAGS) tests/test_dynuser_dirs.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/dynuser-dirs && $(TESTDIR)/dynuser-dirs
+	$(CC) $(CFLAGS) tests/test_supp_groups.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/supp-groups && $(TESTDIR)/supp-groups
+	$(CC) $(CFLAGS) tests/test_svc_dynuser.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/svc-dynuser && $(TESTDIR)/svc-dynuser
 	$(CC) $(CFLAGS) tests/test_uevent_parse.c -o $(TESTDIR)/uevent && $(TESTDIR)/uevent
 	$(CC) $(CFLAGS) tests/test_dev_match.c -o $(TESTDIR)/devmatch && $(TESTDIR)/devmatch
 	$(CC) $(CFLAGS) tests/test_dev_load.c -o $(TESTDIR)/devload && $(TESTDIR)/devload
@@ -418,7 +425,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) tests/test_uaccess_apply.c -o $(TESTDIR)/uaccess-apply -lacl && $(TESTDIR)/uaccess-apply
 	$(CC) $(CFLAGS) tests/test_state_colors.c -o $(TESTDIR)/state-colors && $(TESTDIR)/state-colors
 	$(CC) $(CFLAGS) tests/test_ctl_colour.c -o $(TESTDIR)/ctl-colour -lutil && $(TESTDIR)/ctl-colour
-	$(CC) $(CFLAGS) tests/test_board_top.c board_top.c -o $(TESTDIR)/board-top -lrt && $(TESTDIR)/board-top
+	$(CC) $(CFLAGS) tests/test_board_top.c src/board_top.c -o $(TESTDIR)/board-top -lrt && $(TESTDIR)/board-top
 	$(CC) $(CFLAGS) tests/test_sdbus_policy.c -o $(TESTDIR)/sdbus-policy && $(TESTDIR)/sdbus-policy
 	$(CC) $(CFLAGS) tests/test_sdbus_reload.c -o $(TESTDIR)/sdbus-reload && $(TESTDIR)/sdbus-reload
 	$(CC) $(CFLAGS) tests/test_sdbus_conformance.c -o $(TESTDIR)/sdbus-conf && $(TESTDIR)/sdbus-conf tests/fixtures/dbus/policy-dissolved.txt tests/fixtures/dbus/policy-golden.tsv
@@ -435,26 +442,26 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) $(DBUS_CFLAGS) tests/test_sdbus_forward.c -o $(TESTDIR)/sdbus-forward $(DBUS_LIBS) && $(TESTDIR)/sdbus-forward
 	$(CC) $(CFLAGS) tests/test_sdbus_activate.c -o $(TESTDIR)/sdbus-activate && $(TESTDIR)/sdbus-activate
 	$(CC) $(CFLAGS) tests/test_systemctl_shim.c -o $(TESTDIR)/systemctl && $(TESTDIR)/systemctl
-	$(CC) $(CFLAGS) tests/test_service_env.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/env && $(TESTDIR)/env
-	$(CC) $(CFLAGS) tests/test_mountns_parse.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/mountns && $(TESTDIR)/mountns
-	$(CC) $(CFLAGS) tests/test_mountns_rw.c ns.c -o $(TESTDIR)/mountns-rw && $(TESTDIR)/mountns-rw
-	$(CC) $(CFLAGS) tests/test_kernel_ns.c ns.c caps.c -o $(TESTDIR)/kns && $(TESTDIR)/kns
-	$(CC) $(CFLAGS) tests/test_svc_dropins.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/dropins && $(TESTDIR)/dropins
-	$(CC) $(CFLAGS) tests/test_svc_rlimits.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/rlimits && $(TESTDIR)/rlimits
-	$(CC) $(CFLAGS) tests/test_svc_serial.c svc_serial.c svc_keys.c sha256.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/svc-serial && $(TESTDIR)/svc-serial
+	$(CC) $(CFLAGS) tests/test_service_env.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/env && $(TESTDIR)/env
+	$(CC) $(CFLAGS) tests/test_mountns_parse.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/mountns && $(TESTDIR)/mountns
+	$(CC) $(CFLAGS) tests/test_mountns_rw.c src/ns.c -o $(TESTDIR)/mountns-rw && $(TESTDIR)/mountns-rw
+	$(CC) $(CFLAGS) tests/test_kernel_ns.c src/ns.c src/caps.c -o $(TESTDIR)/kns && $(TESTDIR)/kns
+	$(CC) $(CFLAGS) tests/test_svc_dropins.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/dropins && $(TESTDIR)/dropins
+	$(CC) $(CFLAGS) tests/test_svc_rlimits.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/rlimits && $(TESTDIR)/rlimits
+	$(CC) $(CFLAGS) tests/test_svc_serial.c src/svc_serial.c src/svc_keys.c src/sha256.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/svc-serial && $(TESTDIR)/svc-serial
 	sh tests/test_svc_serial_keys.sh
 	sh tests/test_check_mode.sh
 	rm -rf $(TESTDIR)/vb-*
-	$(CC) $(CFLAGS) tests/test_verify_baseline.c verify_baseline.c sha256.c -o $(TESTDIR)/verify-baseline && $(TESTDIR)/verify-baseline $(TESTDIR)
-	$(CC) $(CFLAGS) tests/test_verify_boot.c verify_boot.c karg.c -o $(TESTDIR)/verify-boot && $(TESTDIR)/verify-boot $(TESTDIR)
+	$(CC) $(CFLAGS) tests/test_verify_baseline.c src/verify_baseline.c src/sha256.c -o $(TESTDIR)/verify-baseline && $(TESTDIR)/verify-baseline $(TESTDIR)
+	$(CC) $(CFLAGS) tests/test_verify_boot.c src/verify_boot.c src/karg.c -o $(TESTDIR)/verify-boot && $(TESTDIR)/verify-boot $(TESTDIR)
 	rm -rf $(TESTDIR)/vr-*
-	$(CC) $(CFLAGS) -DSCHEMA_VERIFY_TESTHOOKS tests/test_verify_root.c verify_root.c verify_boot.c karg.c -o $(TESTDIR)/verify-root && $(TESTDIR)/verify-root $(TESTDIR)
+	$(CC) $(CFLAGS) -DSCHEMA_VERIFY_TESTHOOKS tests/test_verify_root.c src/verify_root.c src/verify_boot.c src/karg.c -o $(TESTDIR)/verify-root && $(TESTDIR)/verify-root $(TESTDIR)
 	rm -rf $(TESTDIR)/vk-*
-	$(CC) $(CFLAGS) -DSCHEMA_VERIFY_TESTHOOKS tests/test_verify_disk.c verify_disk.c verify_root.c verify_boot.c karg.c -o $(TESTDIR)/verify-disk && $(TESTDIR)/verify-disk $(TESTDIR)
+	$(CC) $(CFLAGS) -DSCHEMA_VERIFY_TESTHOOKS tests/test_verify_disk.c src/verify_disk.c src/verify_root.c src/verify_boot.c src/karg.c -o $(TESTDIR)/verify-disk && $(TESTDIR)/verify-disk $(TESTDIR)
 	rm -rf $(TESTDIR)/vd-*
-	$(CC) $(CFLAGS) tests/test_verify_diff.c verify_diff.c verify_baseline.c svc_keys.c sha256.c -o $(TESTDIR)/verify-diff && $(TESTDIR)/verify-diff $(TESTDIR)
+	$(CC) $(CFLAGS) tests/test_verify_diff.c src/verify_diff.c src/verify_baseline.c src/svc_keys.c src/sha256.c -o $(TESTDIR)/verify-diff && $(TESTDIR)/verify-diff $(TESTDIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -DSCHEMA_VERIFY_TESTHOOKS -o $(TESTDIR)/schema-ctl-testhooks $(SCHEMA_CTL_SRCS) -lrt
-	$(CC) $(CFLAGS) tests/test_verify.c $(filter-out schema-ctl.c,$(SCHEMA_CTL_SRCS)) -o $(TESTDIR)/verify-unit && $(TESTDIR)/verify-unit
+	$(CC) $(CFLAGS) tests/test_verify.c $(filter-out src/schema-ctl.c,$(SCHEMA_CTL_SRCS)) -o $(TESTDIR)/verify-unit && $(TESTDIR)/verify-unit
 	sh tests/test_verify_cli.sh $(TESTDIR)/schema-ctl-testhooks
 	sh tests/test_ctl_log.sh $(TESTDIR)/schema-ctl-testhooks
 	sh tests/test_ctl_unknown.sh $(TESTDIR)/schema-ctl-testhooks
@@ -462,27 +469,27 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_gate_callers.sh
 	sh tests/test_snapshot_arm_gate.sh
 	sh tests/test_snapshot_prune.sh
-	$(CC) $(CFLAGS) tests/test_svc_audit0.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/audit0 && $(TESTDIR)/audit0
+	$(CC) $(CFLAGS) tests/test_svc_audit0.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/audit0 && $(TESTDIR)/audit0
 	sh tests/test_zram_sizes.sh
 	sh tests/test_binfmt_apply.sh
-	$(CC) $(CFLAGS) tests/test_group_key.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/groupkey && sh tests/test_group_key.sh $(TESTDIR)/groupkey
-	$(CC) $(CFLAGS) tests/test_cap_parse.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/cap-parse && $(TESTDIR)/cap-parse
-	$(CC) $(CFLAGS) tests/test_ambient_caps.c caps.c -o $(TESTDIR)/ambient-caps && $(TESTDIR)/ambient-caps
-	$(CC) $(CFLAGS) tests/test_svc_stopcmds.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/stopcmds && $(TESTDIR)/stopcmds
-	$(CC) $(CFLAGS) tests/test_watch.c watch.c -o $(TESTDIR)/watch && $(TESTDIR)/watch
-	$(CC) $(CFLAGS) tests/test_svc_watch.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/svc-watch && $(TESTDIR)/svc-watch
-	$(CC) $(CFLAGS) tests/test_svc_sched.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/sched && $(TESTDIR)/sched
-	$(CC) $(CFLAGS) tests/test_svc_reload.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/svcreload && $(TESTDIR)/svcreload
-	$(CC) $(CFLAGS) tests/test_svc_restart_policy.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/restartpol && $(TESTDIR)/restartpol
-	$(CC) $(CFLAGS) tests/test_svc_kill_mode.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/killmode && $(TESTDIR)/killmode
-	$(CC) $(CFLAGS) tests/test_svc_exec_dirs.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/execdirs && $(TESTDIR)/execdirs
-	$(CC) $(CFLAGS) tests/test_svc_verify.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/verify && $(TESTDIR)/verify
-	$(CC) $(CFLAGS) tests/test_service_cycles.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/cycles && $(TESTDIR)/cycles
-	$(CC) $(CFLAGS) tests/test_service_order.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/order && $(TESTDIR)/order
+	$(CC) $(CFLAGS) tests/test_group_key.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/groupkey && sh tests/test_group_key.sh $(TESTDIR)/groupkey
+	$(CC) $(CFLAGS) tests/test_cap_parse.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/cap-parse && $(TESTDIR)/cap-parse
+	$(CC) $(CFLAGS) tests/test_ambient_caps.c src/caps.c -o $(TESTDIR)/ambient-caps && $(TESTDIR)/ambient-caps
+	$(CC) $(CFLAGS) tests/test_svc_stopcmds.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/stopcmds && $(TESTDIR)/stopcmds
+	$(CC) $(CFLAGS) tests/test_watch.c src/watch.c -o $(TESTDIR)/watch && $(TESTDIR)/watch
+	$(CC) $(CFLAGS) tests/test_svc_watch.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/svc-watch && $(TESTDIR)/svc-watch
+	$(CC) $(CFLAGS) tests/test_svc_sched.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/sched && $(TESTDIR)/sched
+	$(CC) $(CFLAGS) tests/test_svc_reload.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/svcreload && $(TESTDIR)/svcreload
+	$(CC) $(CFLAGS) tests/test_svc_restart_policy.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/restartpol && $(TESTDIR)/restartpol
+	$(CC) $(CFLAGS) tests/test_svc_kill_mode.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/killmode && $(TESTDIR)/killmode
+	$(CC) $(CFLAGS) tests/test_svc_exec_dirs.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/execdirs && $(TESTDIR)/execdirs
+	$(CC) $(CFLAGS) tests/test_svc_verify.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/verify && $(TESTDIR)/verify
+	$(CC) $(CFLAGS) tests/test_service_cycles.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/cycles && $(TESTDIR)/cycles
+	$(CC) $(CFLAGS) tests/test_service_order.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/order && $(TESTDIR)/order
 	$(CC) $(CFLAGS) tests/test_ctl_gate.c -o $(TESTDIR)/ctl-gate && $(TESTDIR)/ctl-gate
-	$(CC) $(CFLAGS) tests/test_cgroup_kill.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c -lrt -o $(TESTDIR)/cgkill && $(TESTDIR)/cgkill
-	$(CC) $(CFLAGS) tests/test_landlock_tcp.c landlock.c -o $(TESTDIR)/landlock-tcp && $(TESTDIR)/landlock-tcp
-	$(CC) $(CFLAGS) tests/test_engine_conf.c engine.c engine_conf.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c svc_serial.c sha256.c -lrt -o $(TESTDIR)/engine-conf && $(TESTDIR)/engine-conf
+	$(CC) $(CFLAGS) tests/test_cgroup_kill.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/cgkill && $(TESTDIR)/cgkill
+	$(CC) $(CFLAGS) tests/test_landlock_tcp.c src/landlock.c -o $(TESTDIR)/landlock-tcp && $(TESTDIR)/landlock-tcp
+	$(CC) $(CFLAGS) tests/test_engine_conf.c src/engine.c src/engine_conf.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c src/svc_serial.c src/sha256.c -lrt -o $(TESTDIR)/engine-conf && $(TESTDIR)/engine-conf
 
 # libFuzzer + ASan/UBSan over schema-dbus's untrusted-input parsers (wire header
 # + reforward round trip, SASL auth, match rules). Needs clang + compiler-rt.
@@ -514,7 +521,7 @@ test-all: test
 # in temp worktrees, so it stays out of `make test`.
 test-verify-regression:
 	mkdir -p $(TESTDIR)
-	$(CC) $(CFLAGS) tests/verify_regress_diff.c verify_diff.c verify_baseline.c svc_keys.c sha256.c -o $(TESTDIR)/verify-regress-diff
+	$(CC) $(CFLAGS) tests/verify_regress_diff.c src/verify_diff.c src/verify_baseline.c src/svc_keys.c src/sha256.c -o $(TESTDIR)/verify-regress-diff
 	sh tests/test_verify_regression.sh $(TESTDIR)/verify-regress-diff
 
 verify-live:
@@ -531,7 +538,7 @@ verify-nowrite-live:
 verify-sandbox-live:
 	@mkdir -p $(TESTDIR)
 	rm -rf $(TESTDIR)/vr-* /tmp/vr-sandbox-*
-	$(CC) $(CFLAGS) -DSCHEMA_VERIFY_TESTHOOKS tests/test_verify_root.c verify_root.c verify_boot.c karg.c -o $(TESTDIR)/verify-root
+	$(CC) $(CFLAGS) -DSCHEMA_VERIFY_TESTHOOKS tests/test_verify_root.c src/verify_root.c src/verify_boot.c src/karg.c -o $(TESTDIR)/verify-root
 	$(TESTDIR)/verify-root $(TESTDIR) > $(TESTDIR)/sandbox.out; rc=$$?; cat $(TESTDIR)/sandbox.out; \
 		[ $$rc = 0 ] && grep -q '^ok sandbox: hostile init contained' $(TESTDIR)/sandbox.out
 
@@ -569,26 +576,26 @@ compat-enforce: compat-corpus
 
 
 # The schema font is generated, then committed (fonts/schema-10x20.{bdf,psfu},
-# schema_font.c), so building schema-init needs no python3. Regenerate after
+# src/schema_font.c), so building schema-init needs no python3. Regenerate after
 # editing tools/mkschemafont.py; test-schema-font fails if the copies drift.
 font:
 	python3 -I tools/mkschemafont.py fonts/ter-u20n.bdf fonts/schema-10x20.bdf
 	python3 -I tools/bdf2psf.py fonts/schema-10x20.bdf fonts/schema-10x20.psfu
-	python3 -I tools/psf2c.py fonts/schema-10x20.psfu schema_font.c
+	python3 -I tools/psf2c.py fonts/schema-10x20.psfu src/schema_font.c
 
 test-schema-font:
-	$(CC) $(CFLAGS) tests/test_schema_font.c schema_font.c -o $(TESTDIR)/schema-font && $(TESTDIR)/schema-font
+	$(CC) $(CFLAGS) tests/test_schema_font.c src/schema_font.c -o $(TESTDIR)/schema-font && $(TESTDIR)/schema-font
 	TESTDIR='$(TESTDIR)' sh tests/test_font_drift.sh
 
 test-rail-render:
-	$(CC) $(CFLAGS) tests/test_rail_render.c rail.c schema_font.c -o $(TESTDIR)/rail-render && $(TESTDIR)/rail-render
+	$(CC) $(CFLAGS) tests/test_rail_render.c src/rail.c src/schema_font.c -o $(TESTDIR)/rail-render && $(TESTDIR)/rail-render
 
 test-rail-state:
-	$(CC) $(CFLAGS) tests/test_rail_state.c rail.c schema_font.c -o $(TESTDIR)/rail-state && $(TESTDIR)/rail-state
+	$(CC) $(CFLAGS) tests/test_rail_state.c src/rail.c src/schema_font.c -o $(TESTDIR)/rail-state && $(TESTDIR)/rail-state
 	sh tests/test_rail_events.sh
 
 test-rail-console:
-	$(CC) $(CFLAGS) tests/test_rail_console.c rail_console.c schema_font.c -o $(TESTDIR)/rail-console && $(TESTDIR)/rail-console
+	$(CC) $(CFLAGS) tests/test_rail_console.c src/rail_console.c src/schema_font.c -o $(TESTDIR)/rail-console && $(TESTDIR)/rail-console
 
 test-rail-wiring:
-	$(CC) $(CFLAGS) tests/test_rail_wiring.c engine.c engine_conf.c service.c watch.c seccomp.c schema.c group.c caps.c ns.c landlock.c svc_serial.c sha256.c -lrt -o $(TESTDIR)/rail-wiring && $(TESTDIR)/rail-wiring
+	$(CC) $(CFLAGS) tests/test_rail_wiring.c src/engine.c src/engine_conf.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c src/svc_serial.c src/sha256.c -lrt -o $(TESTDIR)/rail-wiring && $(TESTDIR)/rail-wiring

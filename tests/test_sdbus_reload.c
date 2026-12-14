@@ -1,4 +1,4 @@
-#include "../sdbus_reload.h"
+#include "sdbus_reload.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
