@@ -1,4 +1,4 @@
-#include "../sdbus_conn.h"
+#include "sdbus_conn.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>

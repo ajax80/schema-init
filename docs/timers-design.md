@@ -61,7 +61,7 @@ The same "PERFECT that re-arms on a deadline" machinery is reused; only the
 deadline source changes. A calendar timer carries the `SVC_TIMER_CALENDAR` flag,
 and its `timer_next` holds a `CLOCK_REALTIME` instant rather than a monotonic one.
 
-- **Arming / re-arming** (`timer_arm_calendar()` in `init.c`): take the current
+- **Arming / re-arming** (`timer_arm_calendar()` in `src/init.c`): take the current
   local time, set `tm_hour`/`tm_min` to the target with `tm_sec=0` and
   `tm_isdst=-1`, and `mktime()` it. If that instant is already past (or today's
   occurrence equals now), advance `tm_mday` by one and recompute. The result is
@@ -117,7 +117,7 @@ Covers the bulk of cron use (`fstrim`, log rotation, backups, mem-sync).
 once at boot, last-run stamped under `/var/lib/schema-init/timers/`.
 
 **Audit 4.9:** `on_calendar=[DOW] [DOM] H:M` with lists, ranges and steps
-(`calendar.h`, one mask per field), up to 4 lines, and `randomized_delay_sec=`
+(`include/calendar.h`, one mask per field), up to 4 lines, and `randomized_delay_sec=`
 applied at every arm. See `docs/superpowers/specs/2026-11-17-timers-design.md`.
 
 **Known gaps (not yet implemented):**

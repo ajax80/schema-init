@@ -1,4 +1,4 @@
-#include "../board_top.h"
+#include "board_top.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

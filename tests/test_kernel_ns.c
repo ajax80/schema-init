@@ -1,5 +1,5 @@
-#include "../ns.h"
-#include "../caps.h"
+#include "ns.h"
+#include "caps.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>

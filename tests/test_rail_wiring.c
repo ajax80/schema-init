@@ -7,8 +7,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "../schema.h"
-#include "../service.h"
+#include "schema.h"
+#include "service.h"
 
 static char hooked_event[64], hooked_line[512];
 static int hook_calls;

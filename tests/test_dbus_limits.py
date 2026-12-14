@@ -19,13 +19,13 @@ except ImportError:
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BROKER = os.path.join(REPO, "schema-dbus")
-with open(os.path.join(REPO, "sdbus_reply.h")) as f:
+with open(os.path.join(REPO, "include/sdbus_reply.h")) as f:
     CAP = int(re.search(r"#define SDBUS_MAX_REPLIES_PER_CONN (\d+)", f.read()).group(1))
-with open(os.path.join(REPO, "sdbus_activate.h")) as f:
+with open(os.path.join(REPO, "include/sdbus_activate.h")) as f:
     HOLD_CAP = int(re.search(r"#define SDBUS_MAX_HELD_PER_CONN (\d+)", f.read()).group(1))
-with open(os.path.join(REPO, "sdbus_match.h")) as f:
+with open(os.path.join(REPO, "include/sdbus_match.h")) as f:
     RULE_MAX = int(re.search(r"#define SDBUS_MAX_MATCH_RULE_LEN (\d+)", f.read()).group(1))
-with open(os.path.join(REPO, "sdbus_conn.h")) as f:
+with open(os.path.join(REPO, "include/sdbus_conn.h")) as f:
     _h = f.read()
     PER_CONN = int(re.search(r"#define SDBUS_MAX_MATCH_RULES (\d+)", _h).group(1))
     UID_QUOTA = int(re.search(r"#define SDBUS_MAX_MATCH_BYTES_PER_UID \(\(size_t\)(\d+) << 20\)", _h).group(1)) << 20

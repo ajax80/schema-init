@@ -39,13 +39,7 @@ cc -static -O2 -std=c11 -D_GNU_SOURCE -o "$MOUNTNS" "$HERE/test_mountns.c" \
   || { echo "MOUNTNS HELPER BUILD FAILED"; exit 1; }
 SCTL="$WORK/schema-ctl"
 # schema-ctl is several files since verify: take the list from the Makefile
-SCTL_SRCS=$(make -s -C "$REPO" --no-print-directory -f Makefile -f - print-sctl-srcs <<'MK'
-print-sctl-srcs:
-	@echo $(SCHEMA_CTL_SRCS)
-MK
-)
-cc -static -O2 -std=c99 -D_GNU_SOURCE -I"$REPO" -o "$SCTL" $(printf "$REPO/%s " $SCTL_SRCS) -lrt \
-  || { echo "SCHEMA-CTL STATIC BUILD FAILED"; exit 1; }
+make -s -C "$REPO" vm-schema-ctl SCTL="$SCTL" || exit 1
 PRIVDROP="$WORK/test_privdrop"
 cc -static -O2 -std=c11 -D_GNU_SOURCE -o "$PRIVDROP" "$HERE/test_privdrop.c" \
   || { echo "PRIVDROP HELPER BUILD FAILED"; cc -static -std=c11 -D_GNU_SOURCE -o "$PRIVDROP" "$HERE/test_privdrop.c"; exit 1; }

@@ -1,4 +1,4 @@
-#include "../svc_dropins.h"
+#include "svc_dropins.h"
 #include <assert.h>
 
 int main(void) {

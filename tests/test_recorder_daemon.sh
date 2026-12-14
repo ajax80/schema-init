@@ -38,7 +38,7 @@ int main(int c, char **v) {
     return 0;
 }
 CEOF
-gcc -O2 -std=c99 -D_GNU_SOURCE -I. -o "$T.chk" "$T.chk.c" -lrt || fail "chk build"
+gcc -O2 -std=c99 -D_GNU_SOURCE -iquote include -o "$T.chk" "$T.chk.c" -lrt || fail "chk build"
 
 start() {
     $BIN > "$T/d.log" 2>&1 &

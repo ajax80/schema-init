@@ -50,7 +50,7 @@ int main(int c, char **v) {
     return 0;
 }
 CEOF
-gcc -O2 -std=c99 -D_GNU_SOURCE -I. -o "$T/mk" "$T/mk.c" -lrt || fail "mk build"
+gcc -O2 -std=c99 -D_GNU_SOURCE -iquote include -o "$T/mk" "$T/mk.c" -lrt || fail "mk build"
 
 mk() { S=/schema-board-look-$$-$1${2:-}; SHMS="$SHMS $S"; "$T/mk" "$S" "$@" || fail "mk $*"; }
 board() { SCHEMA_RECORDER_SHM=/schema-nonexistent-$$ SCHEMA_BOARD_SHM=$S ./schema-board --once; }

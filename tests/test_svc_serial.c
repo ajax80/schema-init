@@ -1,7 +1,7 @@
-#include "../service.h"
-#include "../svc_serial.h"
-#include "../sha256.h"
-#include "../svc_keys.h"
+#include "service.h"
+#include "svc_serial.h"
+#include "sha256.h"
+#include "svc_keys.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -I. /tmp/netid_driver.c -o /tmp/netid_driver
+gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -iquote include /tmp/netid_driver.c -o /tmp/netid_driver
 
 # net_id owns exactly these keys; everything else in udev's set is out of scope.
 KEYS='^(ID_NET_NAMING_SCHEME|ID_NET_NAME_MAC|ID_NET_NAME_PATH|ID_NET_NAME_SLOT|ID_NET_NAME_ONBOARD|ID_NET_LABEL_ONBOARD)='

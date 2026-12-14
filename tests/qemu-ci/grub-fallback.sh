@@ -14,6 +14,7 @@ set -eu
 # the guest refuses group/world-writable .svc files; a umask of 002 (Fedora private groups) would make them so
 umask 022
 cd "$(dirname "$0")/../.."
+REPO=$PWD
 KERNEL=${KERNEL:-/boot/vmlinuz-$(uname -r)}
 BB=${BUSYBOX:-$(command -v busybox)}
 GRUBDIR=${GRUBDIR:-/usr/lib/grub/x86_64-efi}
@@ -29,15 +30,9 @@ done
 [ -r "$KERNEL" ] || { echo "FAIL: kernel $KERNEL not readable"; exit 1; }
 static() { file -L "$1" | grep -Eq 'static(ally|-pie) linked'; }
 static "$BB" || { echo "FAIL: $BB is not a static busybox"; exit 1; }
-make -s schema-init
+make -s -C "$REPO" schema-init
 static schema-init || { echo "FAIL: ./schema-init is not static; make clean first"; exit 1; }
-SCTL_SRCS=$(make -s --no-print-directory -f Makefile -f - print-sctl-srcs <<'MK'
-print-sctl-srcs:
-	@echo $(SCHEMA_CTL_SRCS)
-MK
-)
-# shellcheck disable=SC2086
-cc -static -O2 -std=c99 -D_GNU_SOURCE -I. -DSCHEMA_INIT_VERSION='"ci"' -o "$WORK/schema-ctl" $SCTL_SRCS -lrt
+make -s -C "$REPO" vm-schema-ctl SCTL="$WORK/schema-ctl" VM_VERSION=ci
 
 # the entry that boots: schema-init as PID 1 says which BLS entry it came from, then powers off
 R=$WORK/root

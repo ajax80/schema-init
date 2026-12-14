@@ -1,4 +1,4 @@
-#include "../recorder_logic.h"
+#include "recorder_logic.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

@@ -1,5 +1,5 @@
 #include <malloc.h>
-#include "../sdbus_match.h"
+#include "sdbus_match.h"
 #include <assert.h>
 #include <stdio.h>
 

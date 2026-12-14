@@ -1,4 +1,4 @@
-#include "../dynuser.h"
+#include "dynuser.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

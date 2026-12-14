@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -I. /tmp/blkidfs_driver.c -o /tmp/blkidfs_driver
+gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -iquote include /tmp/blkidfs_driver.c -o /tmp/blkidfs_driver
 
 # identity fields only; exclude the deferred size trio
 KEYS='^ID_FS_(TYPE|USAGE|UUID|UUID_ENC|LABEL|LABEL_ENC|UUID_SUB|UUID_SUB_ENC|VERSION)='

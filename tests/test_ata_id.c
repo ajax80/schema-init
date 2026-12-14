@@ -1,4 +1,4 @@
-#include "../ata_id.h"
+#include "ata_id.h"
 #include "fixtures/ata_sda_identify.h"
 #include <assert.h>
 #include <stdio.h>

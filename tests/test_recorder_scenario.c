@@ -1,5 +1,5 @@
 #define main recorder_main
-#include "../schema-recorder.c"
+#include "../src/schema-recorder.c"
 #undef main
 #include <assert.h>
 

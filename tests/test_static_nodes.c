@@ -1,4 +1,4 @@
-#include "../static_nodes.h"
+#include "static_nodes.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -85,16 +85,16 @@ All items cross-reference each other. No orphan requirements. No untested safety
 
 | ID | Component | File | Key Functions | Owns |
 |----|-----------|------|---------------|------|
-| AC-01 | State machine | `schema.c`, `schema.h` | `schema_instance_step()`, `schema_instance_init()` | All state transitions |
-| AC-02 | Service loader | `service.c` | `services_load()`, `service_load_one()` | Parsing, template expansion, hash |
-| AC-03 | Spawn engine | `service.c` | `service_spawn()` | Fork, exec, sync pipe, cgroup assign |
-| AC-04 | Slot boundary guard | `service.c` | (inline in `service_spawn()`) | AllowedSlot gate, HAZARD log |
-| AC-05 | WDT engine | `init.c`, `engine.c` | `watchdog_pet()`, `ctl_cmd()` (pet) | Token window tracking, /dev/watchdog |
-| AC-06 | Cgroup manager | `service.c` | `cgroup_apply_limits()`, `service_cgroup_kill()` | cpu.max, memory.max, teardown |
-| AC-07 | Shadow graph reloader | `engine.c` | `handle_reload()`, `eviction_tick()` | Double-buffer swap, hash verify, eviction |
-| AC-08 | Hash verifier | `service.c` | `fnv1a_file()` | FNV-1a file digest |
-| AC-09 | Dep resolver | `service.c` | `service_deps_ready()`, `services_check_cycles()` | Ordering, cycle detection |
-| AC-10 | Control socket | `engine.c` | `ctl_cmd()` | IPC: start/stop/reload/pet/status |
+| AC-01 | State machine | `src/schema.c`, `include/schema.h` | `schema_instance_step()`, `schema_instance_init()` | All state transitions |
+| AC-02 | Service loader | `src/service.c` | `services_load()`, `service_load_one()` | Parsing, template expansion, hash |
+| AC-03 | Spawn engine | `src/service.c` | `service_spawn()` | Fork, exec, sync pipe, cgroup assign |
+| AC-04 | Slot boundary guard | `src/service.c` | (inline in `service_spawn()`) | AllowedSlot gate, HAZARD log |
+| AC-05 | WDT engine | `src/init.c`, `src/engine.c` | `watchdog_pet()`, `ctl_cmd()` (pet) | Token window tracking, /dev/watchdog |
+| AC-06 | Cgroup manager | `src/service.c` | `cgroup_apply_limits()`, `service_cgroup_kill()` | cpu.max, memory.max, teardown |
+| AC-07 | Shadow graph reloader | `src/engine.c` | `handle_reload()`, `eviction_tick()` | Double-buffer swap, hash verify, eviction |
+| AC-08 | Hash verifier | `src/service.c` | `fnv1a_file()` | FNV-1a file digest |
+| AC-09 | Dep resolver | `src/service.c` | `service_deps_ready()`, `services_check_cycles()` | Ordering, cycle detection |
+| AC-10 | Control socket | `src/engine.c` | `ctl_cmd()` | IPC: start/stop/reload/pet/status |
 
 ### 3.2 Safety-Critical Boundaries
 
@@ -113,21 +113,21 @@ These boundaries must hold at all times. Any code path that crosses them without
 
 | SR | Requirement summary | AC | Component | Code location | TC |
 |----|---------------------|----|-----------|---------------|----|
-| SR-001 | Refuse spawn: SLOT_ID unset | AC-04 | Slot boundary guard | `service.c:service_spawn()` AllowedSlot block | TC-003, TC-004, TC-006 |
-| SR-002 | Refuse spawn: SLOT_ID < min | AC-04 | Slot boundary guard | `service.c:service_spawn()` AllowedSlot block | TC-001, TC-004 |
-| SR-003 | Refuse spawn: SLOT_ID > max | AC-04 | Slot boundary guard | `service.c:service_spawn()` AllowedSlot block | TC-002, TC-004 |
+| SR-001 | Refuse spawn: SLOT_ID unset | AC-04 | Slot boundary guard | `src/service.c:service_spawn()` AllowedSlot block | TC-003, TC-004, TC-006 |
+| SR-002 | Refuse spawn: SLOT_ID < min | AC-04 | Slot boundary guard | `src/service.c:service_spawn()` AllowedSlot block | TC-001, TC-004 |
+| SR-003 | Refuse spawn: SLOT_ID > max | AC-04 | Slot boundary guard | `src/service.c:service_spawn()` AllowedSlot block | TC-002, TC-004 |
 | SR-004 | SVC_NO_RESTART on violation | AC-04 | Slot boundary guard | `svc->flags |= SVC_NO_RESTART` in AllowedSlot block | TC-001, TC-002, TC-003, TC-005 |
 | SR-005 | HAZARD log on violation | AC-04 | Slot boundary guard | `fprintf(stderr, "[schema-init] HAZARD: ...")` | TC-001, TC-002, TC-003 |
-| SR-010 | WDT window enforced | AC-05 | WDT engine | `init.c:watchdog_pet()` | TC-010 |
-| SR-011 | Kick /dev/watchdog when all clear | AC-05 | WDT engine | `init.c:watchdog_pet()` write path | TC-011 |
-| SR-012 | Stop kicking on any miss | AC-05 | WDT engine | `init.c:watchdog_pet()` no-kick path | TC-012 |
+| SR-010 | WDT window enforced | AC-05 | WDT engine | `src/init.c:watchdog_pet()` | TC-010 |
+| SR-011 | Kick /dev/watchdog when all clear | AC-05 | WDT engine | `src/init.c:watchdog_pet()` write path | TC-011 |
+| SR-012 | Stop kicking on any miss | AC-05 | WDT engine | `src/init.c:watchdog_pet()` no-kick path | TC-012 |
 | SR-013 | CLOCK_MONOTONIC for window | AC-05 | WDT engine | `clock_gettime(CLOCK_MONOTONIC, ...)` in pet handler | TC-013 |
-| SR-020 | cpu.max before child exec | AC-06 | Cgroup manager | `service.c:cgroup_apply_limits()` before `write(sync[1])` | TC-020 |
-| SR-021 | memory.max before child exec | AC-06 | Cgroup manager | `service.c:cgroup_apply_limits()` before `write(sync[1])` | TC-021 |
+| SR-020 | cpu.max before child exec | AC-06 | Cgroup manager | `src/service.c:cgroup_apply_limits()` before `write(sync[1])` | TC-020 |
+| SR-021 | memory.max before child exec | AC-06 | Cgroup manager | `src/service.c:cgroup_apply_limits()` before `write(sync[1])` | TC-021 |
 | SR-022 | OOM isolated to cgroup | AC-06 | Cgroup manager | cgroupv2 kernel boundary | TC-022 |
 | SR-023 | Limit ordering invariant | AC-06, AC-03 | Cgroup + spawn | Code inspection: `cgroup_assign()` → `cgroup_apply_limits()` → `write(sync[1])` | TC-023 |
-| SR-030 | Hash verify on reload | AC-08, AC-07 | Hash + reloader | `engine.c:handle_reload()` hash loop | TC-030 |
-| SR-031 | Reject reload on hash fail | AC-07 | Shadow graph reloader | `engine.c:handle_reload()` early return on mismatch | TC-031 |
+| SR-030 | Hash verify on reload | AC-08, AC-07 | Hash + reloader | `src/engine.c:handle_reload()` hash loop | TC-030 |
+| SR-031 | Reject reload on hash fail | AC-07 | Shadow graph reloader | `src/engine.c:handle_reload()` early return on mismatch | TC-031 |
 | SR-032 | Atomic pointer swap | AC-07 | Shadow graph reloader | `services = shadow_services` after full validation | TC-032 |
 | SR-033 | SIGTERM then cgroup-kill on evict | AC-07 | Shadow graph reloader | `eviction_tick()` deadline check | TC-033 |
 | SR-040 | Dep ordering | AC-09 | Dep resolver | `service_deps_ready()` | TC-040 |
@@ -237,7 +237,7 @@ These require hardware-in-the-loop or process-level fault injection. Stubs only.
   - **Physical Safeguard**: Hardware strapping pins are connected to stable logic levels via 10k physical pull-up/pull-down resistors.
   - **Software Debouncing**: The `slot-detect` script reads GPIO pins and performs a 5-sample software debounce loop with a 10ms sampling interval. The slot ID is only written to `/run/schema-init/env` if all samples match. If noise is detected (sample mismatch), it retries up to 3 times before logging a critical hardware strapping failure.
 
-- [x] **FI-07: reload-during-spawn race — does init.c serialize via socket read, or is there a window?**
+- [x] **FI-07: reload-during-spawn race — does src/init.c serialize via socket read, or is there a window?**
   - **Single-Threaded Serialization**: The concurrency race is mathematically impossible. `schema-init` is designed as a single-threaded event loop utilizing `poll()` on `sig_fd` and `ctl_fd`. Signal processing (`SIGHUP`), control socket processing (`reload`), service spawning (`service_spawn()`), and state transitions (`tick_service()`) are serialized. While a reload is processing in `handle_reload()`, the loop cannot spawn or tick services; similarly, while a service is spawning, the socket or signalfd cannot be read. Therefore, reload-during-spawn operations are mutually exclusive.
 
 - [x] **Automated traceability check: CI step that verifies every SR-xxx has a TC-xxx entry**

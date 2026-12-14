@@ -35,7 +35,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -I. /tmp/ub_driver.c -o /tmp/ub_driver
+gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -iquote include /tmp/ub_driver.c -o /tmp/ub_driver
 
 PATH_K='^ID_PATH=|^ID_PATH_TAG='
 BLKID_K='^ID_FS_|^ID_PART_'

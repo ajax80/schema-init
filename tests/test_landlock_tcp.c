@@ -1,4 +1,4 @@
-#include "../landlock.h"
+#include "landlock.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>

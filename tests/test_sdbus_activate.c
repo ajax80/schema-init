@@ -1,4 +1,4 @@
-#include "../sdbus_activate.h"
+#include "sdbus_activate.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

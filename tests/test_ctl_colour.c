@@ -1,4 +1,4 @@
-#include "../ctl_colour.h"
+#include "ctl_colour.h"
 #include <assert.h>
 #include <pty.h>
 #include <stdio.h>

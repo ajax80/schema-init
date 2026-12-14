@@ -1,4 +1,4 @@
-#include "../udev-parity.h"
+#include "udev-parity.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

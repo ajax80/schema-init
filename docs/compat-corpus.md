@@ -191,7 +191,7 @@ Getting there took three importer fixes, each found by this run:
   `/sys/devices` stayed read-only under `ProtectKernelTunables=`. The importer
   only read write paths under `ProtectSystem=`/`ProtectHome=` dirs. Paths under
   `/sys` and `/proc/sys`, and under `/sys/fs/cgroup` with
-  `ProtectControlGroups=`, now become `rw_path=`, which ns.c binds after the
+  `ProtectControlGroups=`, now become `rw_path=`, which src/ns.c binds after the
   read-only mounts.
 - **`ExecStart=!` with `User=` gave root-owned State/Runtime/Logs dirs** (chrony
   on Debian and Ubuntu). systemd still hands those dirs to `User=` when it runs

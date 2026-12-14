@@ -14,7 +14,7 @@ for node in ast.parse(src).body:
         py = ast.literal_eval(node.value)
 py_aliases = {k: v for k, v in py.items() if k != v}
 
-hdr = open(os.path.join(REPO, "systemctl_shim.h")).read()
+hdr = open(os.path.join(REPO, "include/systemctl_shim.h")).read()
 body = hdr[hdr.index("unit_alias("):hdr.index("svc_name_for(")]
 c_aliases = dict(re.findall(r'\{\s*"([^"]+)",\s*"([^"]+)"\s*\}', body))
 

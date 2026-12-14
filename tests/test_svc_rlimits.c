@@ -1,4 +1,4 @@
-#include "../service.h"
+#include "service.h"
 #include <assert.h>
 #include <pwd.h>
 #include <stdio.h>

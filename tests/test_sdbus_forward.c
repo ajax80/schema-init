@@ -2,8 +2,8 @@
    the header field-type enforcement in sdbus_wire_parse. A peer must not be able
    to make the broker relay a message that a receiving client would choke on; the
    broker rejects such a message at the sender instead. */
-#include "../sdbus_codec.h"
-#include "../sdbus_wire.h"
+#include "sdbus_codec.h"
+#include "sdbus_wire.h"
 #include <dbus/dbus.h>
 #include <assert.h>
 #include <stdio.h>

@@ -9,10 +9,10 @@
  *   E-EXTRA ours has derived key, theirs doesn't               (in-scope unless debt)
  * Prints a key-frequency histogram so the burn-down can be prioritized.
  * exit(1) on any in-scope divergence, exit(0) when clean. */
-#include "../schema-udev.h"
-#include "../udev_rules.h"     /* run_builtins */
-#include "../udev_db.h"        /* udev_db_filename, udev_db_read_eprops, UDEV_DB_DIR */
-#include "../udev_ruleset.h"   /* ruleset_load_dirs, dev_ctx, ruleset_apply */
+#include "schema-udev.h"
+#include "udev_rules.h"     /* run_builtins */
+#include "udev_db.h"        /* udev_db_filename, udev_db_read_eprops, UDEV_DB_DIR */
+#include "udev_ruleset.h"   /* ruleset_load_dirs, dev_ctx, ruleset_apply */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>

@@ -31,8 +31,7 @@ LANDLOCK="$WORK/test_landlock"
 cc -static -O2 -std=c11 -D_GNU_SOURCE -o "$LANDLOCK" "$HERE/test_landlock.c" \
   || { echo "LANDLOCK HELPER BUILD FAILED"; exit 1; }
 SCTL="$WORK/schema-ctl"
-cc -static -O2 -std=c99 -D_GNU_SOURCE -I"$REPO" -o "$SCTL" "$REPO/schema-ctl.c" \
-  || { echo "SCHEMA-CTL STATIC BUILD FAILED"; exit 1; }
+make -s -C "$REPO" vm-schema-ctl SCTL="$SCTL" || exit 1
 
 TAGS="unset z-nnp z-pt z-ps z-ph zero homeexec"
 LLTAGS="ll-on ll-nnp ll-off ll-nnp-off"

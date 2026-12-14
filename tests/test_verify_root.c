@@ -1,4 +1,4 @@
-#include "../verify_root.h"
+#include "verify_root.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>

@@ -1,4 +1,4 @@
-#include "../../sdbus_match.h"
+#include "../../include/sdbus_match.h"
 
 static const char *field(const char **p, const char *end) {
     if (*p >= end) return NULL;

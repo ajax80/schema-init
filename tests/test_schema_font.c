@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../rail_glyphs.h"
+#include "rail_glyphs.h"
 
 static uint32_t utf8_next(const char **p) {
     const unsigned char *s = (const unsigned char *)*p;

@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -I. /tmp/pathid_driver.c -o /tmp/pathid_driver
+gcc -O2 -std=c99 -Wall -Wextra -D_GNU_SOURCE -iquote include /tmp/pathid_driver.c -o /tmp/pathid_driver
 
 total=0; miss=0
 for dev in $(find /sys/devices -name uevent -printf '%h\n'); do

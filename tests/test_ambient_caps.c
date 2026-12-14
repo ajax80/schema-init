@@ -1,4 +1,4 @@
-#include "../caps.h"
+#include "caps.h"
 #include <assert.h>
 #include <pwd.h>
 #include <stdio.h>

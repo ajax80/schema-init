@@ -1,6 +1,6 @@
-#include "../verify_diff.h"
-#include "../svc_keys.h"
-#include "../sha256.h"
+#include "verify_diff.h"
+#include "svc_keys.h"
+#include "sha256.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>

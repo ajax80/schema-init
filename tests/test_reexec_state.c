@@ -1,4 +1,4 @@
-#include "../reexec_state.h"
+#include "reexec_state.h"
 #include <assert.h>
 
 static reexec_svc_t out[MAX_SERVICES];

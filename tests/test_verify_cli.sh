@@ -512,8 +512,8 @@ has "[UNRESOLVED] boot entries $T/no-bls" || fail "blsdir-missing: line"
 rm "$T/grubenv"
 
 # the Pi's --check binary is the one schema-init-pi execs (v0.4.29 shipped /usr/sbin, which a deb lacks)
-w=$(sed -n 's|.*P(path, "\(/[^"]*/schema-init\)").*|\1|p' schema-init-pi.c | head -n 1)
-d=$(sed -n 's|.*F(pi_init, "SCHEMA_VERIFY_PI_INIT", "\([^"]*\)").*|\1|p' verify.c)
+w=$(sed -n 's|.*P(path, "\(/[^"]*/schema-init\)").*|\1|p' src/schema-init-pi.c | head -n 1)
+d=$(sed -n 's|.*F(pi_init, "SCHEMA_VERIFY_PI_INIT", "\([^"]*\)").*|\1|p' src/verify.c)
 [ -n "$w" ] && [ "$w" = "$d" ] || fail "pi: verify checks '$d', schema-init-pi execs '$w'"
 
 # a Pi: no grubenv, cmdline.txt; services from schema-init --check on it

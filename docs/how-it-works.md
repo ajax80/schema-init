@@ -147,7 +147,7 @@ Each step is logged to `/var/log/schema-init/shutdown.log`.
 
 ## Shared memory interface
 
-Running processes can read service state via POSIX shared memory at `/schema-init`:
+Running processes can read service state via POSIX shared memory at `/schema-init`. Compile this example with `-Iinclude` from the repository root.
 
 ```c
 #include "schema_shm.h"

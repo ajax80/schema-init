@@ -1,4 +1,4 @@
-#include "../reexec_state.h"
+#include "reexec_state.h"
 #include <assert.h>
 #include <stdio.h>
 

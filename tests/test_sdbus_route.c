@@ -1,4 +1,4 @@
-#include "../sdbus_route.h"
+#include "sdbus_route.h"
 #include <dbus/dbus.h>
 #include <assert.h>
 #include <stdio.h>

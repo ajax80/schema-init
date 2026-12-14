@@ -1,4 +1,4 @@
-#include "../systemctl_shim.h"
+#include "systemctl_shim.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

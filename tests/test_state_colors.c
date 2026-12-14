@@ -1,4 +1,4 @@
-#include "../state_colors.h"
+#include "state_colors.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

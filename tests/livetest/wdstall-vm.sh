@@ -16,7 +16,7 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$ROOT"/{sbin,bin,usr/bin,etc/schema-init/services,proc,sys,dev,run,tmp,sys/fs/cgroup}
 cp "$REPO/schema-init" "$ROOT/sbin/schema-init"
 # static: the initramfs has no libc
-cc -static -O2 -std=c99 -D_GNU_SOURCE -I"$REPO" -o "$ROOT/usr/bin/schema-ctl" "$REPO/schema-ctl.c"
+make -s -C "$REPO" vm-schema-ctl SCTL="$ROOT/usr/bin/schema-ctl" || exit 1
 cc -static -O2 -std=c11 -D_GNU_SOURCE -o "$ROOT/usr/bin/staller" "$REPO/tests/livetest/wdstall-staller.c"
 zstd -dq -o "$ROOT/i6300esb.ko" /lib/modules/$(uname -r)/kernel/drivers/watchdog/i6300esb.ko.zst
 printf '#!/bin/sh\n/bin/busybox mount -t devtmpfs dev /dev\n/bin/busybox insmod /i6300esb.ko\nexec /sbin/schema-init\n' > "$ROOT/init"

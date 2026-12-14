@@ -1,4 +1,4 @@
-#include "../sdbus_wire.h"
+#include "sdbus_wire.h"
 #include <dbus/dbus.h>
 #include <assert.h>
 #include <stdio.h>

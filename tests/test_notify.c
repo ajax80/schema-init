@@ -1,5 +1,5 @@
-#include "../service.h"
-#include "../notify.h"
+#include "service.h"
+#include "notify.h"
 #include <assert.h>
 #include <dirent.h>
 #include <stdlib.h>

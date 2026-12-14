@@ -1,4 +1,4 @@
-#include "../schema-udev.h"
+#include "schema-udev.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

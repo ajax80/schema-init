@@ -1,4 +1,4 @@
-#include "../sdbus_state.h"
+#include "sdbus_state.h"
 #include <assert.h>
 #include <stdio.h>
 #include <sys/mman.h>

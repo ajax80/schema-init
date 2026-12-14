@@ -1,4 +1,4 @@
-#include "../uaccess.h"
+#include "uaccess.h"
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>

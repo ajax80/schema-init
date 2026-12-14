@@ -1,4 +1,4 @@
-#include "../verify_boot.h"
+#include "verify_boot.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>

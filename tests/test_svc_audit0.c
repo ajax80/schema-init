@@ -1,6 +1,6 @@
 /* Loader checks from the 2026-11-12 audit, Tier 0: a malformed key refuses
  * the service instead of loading it as something else. */
-#include "../service.h"
+#include "service.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

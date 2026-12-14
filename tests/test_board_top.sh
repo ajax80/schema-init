@@ -49,7 +49,7 @@ int main(int c, char **v) {
     return 0;
 }
 CEOF
-gcc -O2 -std=c99 -D_GNU_SOURCE -I. -o "$T/mk" "$T/mk.c" -lrt || fail "mk build"
+gcc -O2 -std=c99 -D_GNU_SOURCE -iquote include -o "$T/mk" "$T/mk.c" -lrt || fail "mk build"
 
 mk() { S=/schema-top-$$-$1${2:-}; SHMS="$SHMS $S"; "$T/mk" "$S" "$@" || fail "mk $*"; }
 ln -sf "$PWD/schema-board" "$T/schema-top"
