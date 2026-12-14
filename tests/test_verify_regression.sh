@@ -41,6 +41,7 @@ CMDLINE="root=UUID=1118 ro init=/sbin/schema-init"
 # the new reporter on the old tree; each edit checked, so a changed tree fails loudly
 bolt() {
     W=$1
+    # Both pinned revisions predate src/ and include/. Their Makefiles expect a flat tree.
     for f in check.c check.h karg.c karg.h pi_target.h pi_bootguard.h svc_serial.c svc_serial.h sha256.c sha256.h; do
         case "$f" in
             *.c) cp "$REPO/src/$f" "$W/$f" ;;

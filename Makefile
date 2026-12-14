@@ -89,6 +89,7 @@ schema-init-static:
 # native sha256.o left over would link into the cross binary
 # verify's modules, not the service stack: src/svc_keys.c is the serializer's key table alone
 SCHEMA_CTL_SRCS = src/schema-ctl.c src/verify.c src/verify_gate.c src/verify_baseline.c src/verify_boot.c src/verify_root.c src/verify_diff.c src/verify_disk.c src/svc_keys.c src/karg.c src/sha256.c src/ctl_log.c
+# The guest has no libc. Use fixed static flags here because packager CFLAGS can require dynamic linking.
 vm-schema-ctl:
 	$(CC) -static -O2 -std=c99 -D_GNU_SOURCE -iquote include $(if $(VM_VERSION),-DSCHEMA_INIT_VERSION='"$(VM_VERSION)"') -o "$(SCTL)" $(SCHEMA_CTL_SRCS) -lrt
 

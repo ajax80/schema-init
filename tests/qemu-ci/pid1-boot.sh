@@ -21,11 +21,11 @@ trap 'rm -rf "$WORK"' EXIT
 static() { file -L "$1" | grep -Eq 'static(ally|-pie) linked'; }
 static "$BB" || { echo "FAIL: $BB is not a static busybox"; exit 1; }
 
-make -s schema-init
+make -s -C "$REPO" schema-init
 # make goes by timestamps: a sanitizer build (STATIC_LDFLAGS=) would look up to date
 static schema-init || { echo "FAIL: ./schema-init is not static; make clean first"; exit 1; }
 # schema-ctl is dynamic in the tree; the guest has no libc
-make -s vm-schema-ctl SCTL="$WORK/schema-ctl" VM_VERSION=ci
+make -s -C "$REPO" vm-schema-ctl SCTL="$WORK/schema-ctl" VM_VERSION=ci
 
 mkdir -p "$ROOT"/bin "$ROOT"/sbin "$ROOT"/usr/bin "$ROOT"/etc/schema-init/services \
          "$ROOT"/dev "$ROOT"/proc "$ROOT"/sys "$ROOT"/run "$ROOT"/tmp "$ROOT"/var/log
