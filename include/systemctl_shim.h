@@ -42,12 +42,17 @@ __attribute__((unused)) static const char *shim_ctl(void) {
 
 /* PID 1 is still systemd (the -migrate RPM is installed but the box has not
  * booted schema-init, or never will): hand every call to the real systemctl.
+ * So does --root, which only edits unit files under a directory: dracut runs
+ * it in image-build chroots, where /proc/1 is the build host's init.
  * Returns its path, or NULL to handle the call ourselves. */
-__attribute__((unused)) static const char *shim_passthrough(void) {
-    const char *e = getenv("SCHEMA_PID1_COMM");
-    const char *comm = (e && *e) ? e : "/proc/1/comm";
-    e = getenv("SCHEMA_REAL_SYSTEMCTL");
+__attribute__((unused)) static const char *shim_passthrough(int argc, char **argv) {
+    const char *e = getenv("SCHEMA_REAL_SYSTEMCTL");
     const char *real = (e && *e) ? e : "/usr/bin/systemctl.real";
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--root") == 0 || strncmp(argv[i], "--root=", 7) == 0)
+            return access(real, X_OK) == 0 ? real : NULL;
+    e = getenv("SCHEMA_PID1_COMM");
+    const char *comm = (e && *e) ? e : "/proc/1/comm";
     char buf[32] = {0};
     FILE *f = fopen(comm, "r");
     if (!f) return NULL;
