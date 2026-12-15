@@ -123,6 +123,9 @@ Requires:  %{name} = %{version}-%{release}
 Conflicts: %{name}-migrate < %{version}-%{release}
 # dissect_policy.py runs under python3 every boot on a flipped box
 Requires:  python3
+# both buses run stock dbus-daemon until a broker flip and after a rollback;
+# F45 no longer pulls it in (dbus-broker only), so a fresh install had no bus
+Requires:  /usr/bin/dbus-daemon
 %description daemons
 The reclaimed udev daemon and D-Bus broker. A box whose udev or D-Bus was
 flipped onto them (ISO install, migrate wizard) needs these kept current;
