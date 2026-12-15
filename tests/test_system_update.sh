@@ -1,0 +1,73 @@
+#!/bin/sh
+# schema-system-update runs the offline update /system-update points at (#694).
+set -e
+cd "$(dirname "$0")/.."
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fail=0
+ok() { if eval "$2"; then echo "  ok  $1"; else echo "  FAIL $1"; cat "$T/calls" 2>/dev/null; fail=1; fi; }
+
+# pk writes its results file the way pk-offline-update does, when STUB_RESULTS is set
+printf '#!/bin/sh\n[ -n "$STUB_RESULTS" ] && printf "[PackageKit Offline Update Results]\\nSuccess=%%s\\n" "$STUB_RESULTS" > "%s/results"\n' "$T" > "$T/pk.pre"
+for s in pk dnf5 reboot poweroff; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\nexit ${STUB_RC:-0}\n' "$s" "$T" > "$T/$s"
+    chmod +x "$T/$s"
+done
+{ cat "$T/pk.pre"; tail -n +2 "$T/pk"; } > "$T/pk.new" && mv "$T/pk.new" "$T/pk" && chmod +x "$T/pk"
+mkdir -p "$T/PackageKit/prepared-update" "$T/libdnf5/offline"
+run() {
+    : > "$T/calls"
+    SCHEMA_SYSUPD_LINK="$T/system-update" SCHEMA_SYSUPD_CONSOLE="$T/console" \
+    SCHEMA_PK_OFFLINE="$T/pk" SCHEMA_PK_ACTION="$T/action" SCHEMA_PK_RESULTS="$T/results" SCHEMA_DNF5="$T/dnf5" \
+    SCHEMA_DNF5_STATE="$T/libdnf5/offline/offline-transaction-state.toml" \
+    SCHEMA_REBOOT="$T/reboot" SCHEMA_POWEROFF="$T/poweroff" \
+        sh scripts/schema-system-update > "$T/out" 2>&1 && rc=0 || rc=$?
+}
+
+run
+ok "no link: nothing runs" '[ $rc = 0 ] && [ ! -s "$T/calls" ]'
+
+ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
+run
+ok "PackageKit link: pk-offline-update runs, then reboot" '[ "$(cat "$T/calls")" = "$(printf "pk \nreboot ")" ]'
+ok "link removed so the next boot is normal" '[ ! -e "$T/system-update" ] && [ ! -L "$T/system-update" ]'
+ok "told the console" 'grep -q "do not power off" "$T/console"'
+
+ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
+echo power-off > "$T/action"
+run
+ok "PackageKit power-off action: poweroff, not reboot" 'grep -qx "poweroff " "$T/calls" && ! grep -q reboot "$T/calls"'
+rm -f "$T/action"
+
+ln -sfn "$T/libdnf5/offline" "$T/system-update"
+printf '[offline-transaction-state]\npoweroff_after = false\nstatus = "ready"\n' > "$T/libdnf5/offline/offline-transaction-state.toml"
+run
+ok "dnf5 link: dnf5 offline _execute runs, then reboot" '[ "$(cat "$T/calls")" = "$(printf "dnf5 offline _execute\nreboot ")" ]'
+
+ln -sfn "$T/libdnf5/offline/" "$T/system-update"
+printf '[offline-transaction-state]\npoweroff_after = true\n' > "$T/libdnf5/offline/offline-transaction-state.toml"
+run
+ok "dnf5 poweroff_after (link with trailing /): poweroff" 'grep -q "^dnf5 offline _execute" "$T/calls" && grep -qx "poweroff " "$T/calls"'
+
+ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
+STUB_RC=1 run
+ok "failed update: link still removed, still reboots, exit nonzero" '[ $rc != 0 ] && [ ! -L "$T/system-update" ] && grep -q "^reboot" "$T/calls"'
+
+# pk-offline-update exits 1 when its D-Bus reboot request fails, after the
+# install went through (DBox 12-15): its results file is what Discover reads
+ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
+STUB_RESULTS=true STUB_RC=1 run
+ok "PackageKit exit 1 but results Success=true: success, reboot" '[ $rc = 0 ] && grep -q "updates installed" "$T/out" && grep -q "^reboot" "$T/calls"'
+ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
+STUB_RESULTS=false STUB_RC=1 run
+ok "PackageKit results Success=false: failure" '[ $rc != 0 ] && grep -q "update failed" "$T/out"'
+printf '[PackageKit Offline Update Results]\nSuccess=true\n' > "$T/results"
+ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
+STUB_RC=1 run
+ok "a stale Success=true from an earlier run does not count" '[ $rc != 0 ]'
+
+
+ln -sfn "$T/elsewhere" "$T/system-update"
+run
+ok "unknown target: nothing runs, link removed, boot continues" '[ $rc = 0 ] && [ ! -s "$T/calls" ] && [ ! -L "$T/system-update" ]'
+exit $fail
