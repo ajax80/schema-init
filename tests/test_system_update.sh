@@ -10,9 +10,10 @@ ok() { if eval "$2"; then echo "  ok  $1"; else echo "  FAIL $1"; cat "$T/calls"
 # pk writes its results file the way pk-offline-update does, when STUB_RESULTS is set
 printf '#!/bin/sh\n[ -n "$STUB_RESULTS" ] && printf "[PackageKit Offline Update Results]\\nSuccess=%%s\\n" "$STUB_RESULTS" > "%s/results"\n' "$T" > "$T/pk.pre"
 for s in pk dnf5 reboot poweroff; do
-    printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\nexit ${STUB_RC:-0}\n' "$s" "$T" > "$T/$s"
+    printf '#!/bin/sh\necho "%s $*${DNF_SYSTEM_UPGRADE_NO_REBOOT:+ NO_REBOOT}" >> "%s/calls"\nexit ${STUB_RC:-0}\n' "$s" "$T" > "$T/$s"
     chmod +x "$T/$s"
 done
+for s in reboot poweroff; do sed -i 's/exit ${STUB_RC:-0}/exit 0/' "$T/$s"; done
 { cat "$T/pk.pre"; tail -n +2 "$T/pk"; } > "$T/pk.new" && mv "$T/pk.new" "$T/pk" && chmod +x "$T/pk"
 mkdir -p "$T/PackageKit/prepared-update" "$T/libdnf5/offline"
 run() {
@@ -20,7 +21,7 @@ run() {
     SCHEMA_SYSUPD_LINK="$T/system-update" SCHEMA_SYSUPD_CONSOLE="$T/console" \
     SCHEMA_PK_OFFLINE="$T/pk" SCHEMA_PK_ACTION="$T/action" SCHEMA_PK_RESULTS="$T/results" SCHEMA_DNF5="$T/dnf5" \
     SCHEMA_DNF5_STATE="$T/libdnf5/offline/offline-transaction-state.toml" \
-    SCHEMA_REBOOT="$T/reboot" SCHEMA_POWEROFF="$T/poweroff" \
+    SCHEMA_REBOOT="$T/reboot" SCHEMA_POWEROFF="$T/poweroff" SCHEMA_SYSUPD_HOLD="echo held >> $T/calls" \
         sh scripts/schema-system-update > "$T/out" 2>&1 && rc=0 || rc=$?
 }
 
@@ -29,7 +30,7 @@ ok "no link: nothing runs" '[ $rc = 0 ] && [ ! -s "$T/calls" ]'
 
 ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
 run
-ok "PackageKit link: pk-offline-update runs, then reboot" '[ "$(cat "$T/calls")" = "$(printf "pk \nreboot ")" ]'
+ok "PackageKit link: pk-offline-update runs, then reboot" '[ "$(cat "$T/calls")" = "$(printf "pk \nreboot \nheld")" ]'
 ok "link removed so the next boot is normal" '[ ! -e "$T/system-update" ] && [ ! -L "$T/system-update" ]'
 ok "told the console" 'grep -q "do not power off" "$T/console"'
 
@@ -42,7 +43,7 @@ rm -f "$T/action"
 ln -sfn "$T/libdnf5/offline" "$T/system-update"
 printf '[offline-transaction-state]\npoweroff_after = false\nstatus = "ready"\n' > "$T/libdnf5/offline/offline-transaction-state.toml"
 run
-ok "dnf5 link: dnf5 offline _execute runs, then reboot" '[ "$(cat "$T/calls")" = "$(printf "dnf5 offline _execute\nreboot ")" ]'
+ok "dnf5 link: dnf5 offline _execute runs, then reboot" '[ "$(cat "$T/calls")" = "$(printf "dnf5 offline _execute NO_REBOOT\nreboot \nheld")" ]'
 
 ln -sfn "$T/libdnf5/offline/" "$T/system-update"
 printf '[offline-transaction-state]\npoweroff_after = true\n' > "$T/libdnf5/offline/offline-transaction-state.toml"
@@ -66,6 +67,20 @@ ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
 STUB_RC=1 run
 ok "a stale Success=true from an earlier run does not count" '[ $rc != 0 ]'
 
+
+# a distro upgrade from Discover points the link at prepared-upgrade
+mkdir -p "$T/PackageKit/prepared-upgrade"
+ln -sfn "$T/PackageKit/prepared-upgrade" "$T/system-update"
+run
+ok "PackageKit prepared-upgrade: pk-offline-update runs" 'grep -q "^pk" "$T/calls" && grep -q "^reboot" "$T/calls"'
+
+# reboot only asks PID 1: the oneshot must not exit and release the desktop
+ok "holds after asking to reboot (desktop stays ordered after it)" 'grep -qx held "$T/calls"'
+ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
+printf '#!/bin/sh\necho "reboot $*" >> "%s/calls"\nexit 1\n' "$T" > "$T/reboot"
+run
+ok "reboot refused: no hold, exit nonzero so the failure shows" '! grep -qx held "$T/calls" && [ $rc != 0 ]'
+printf '#!/bin/sh\necho "reboot $*" >> "%s/calls"\n' "$T" > "$T/reboot"
 
 ln -sfn "$T/elsewhere" "$T/system-update"
 run

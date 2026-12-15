@@ -20,7 +20,7 @@ say() {
 after=reboot
 rc=0
 case "${target%/}" in
-*/PackageKit/prepared-update)
+*/PackageKit/prepared-update|*/PackageKit/prepared-upgrade)
     [ "$(cat "$PK_ACTION" 2>/dev/null)" = power-off ] && after=poweroff
     say "installing updates (PackageKit); do not power off"
     rm -f "$PK_RESULTS"
@@ -31,7 +31,9 @@ case "${target%/}" in
 */libdnf5/offline)
     grep -qE '^poweroff_after *= *true' "$DNF5_STATE" 2>/dev/null && after=poweroff
     say "installing updates (dnf5 offline); do not power off"
-    ${SCHEMA_DNF5:-dnf5} offline _execute || rc=$? ;;
+    # its own D-Bus reboot request fails here and would make it exit nonzero
+    # after a good transaction; we reboot below
+    DNF_SYSTEM_UPGRADE_NO_REBOOT=1 ${SCHEMA_DNF5:-dnf5} offline _execute || rc=$? ;;
 *)
     say "/system-update -> $target is no updater we know; removed, booting on"
     rm -f "$LINK"
@@ -43,5 +45,9 @@ esac
 # update must not run again at every boot.
 rm -f "$LINK"
 [ "$rc" = 0 ] && say "updates installed; ${after}ing" || say "update failed (exit $rc); ${after}ing"
-if [ "$after" = poweroff ]; then ${SCHEMA_POWEROFF:-poweroff}; else ${SCHEMA_REBOOT:-reboot}; fi
+if [ "$after" = poweroff ]; then ${SCHEMA_POWEROFF:-poweroff}; else ${SCHEMA_REBOOT:-reboot}; fi ||
+    { say "could not $after; booting on"; exit 1; }
+# that only asks PID 1 and returns: exiting now would finish this oneshot and
+# start the desktop ordered after it while the box shuts down
+eval "${SCHEMA_SYSUPD_HOLD:-exec sleep infinity}"
 exit "$rc"
