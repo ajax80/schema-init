@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Finish setting up schema
-Exec=/usr/bin/schema-wizard
+Exec=/usr/bin/schema-wizard --autostart
 Icon=drive-harddisk
 Terminal=false
 X-KDE-autostart-phase=2

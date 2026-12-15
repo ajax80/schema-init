@@ -596,6 +596,7 @@ static void test_passthrough(void) {
     snprintf(real, sizeof real, "%s/systemctl.real", dir);
     setenv("SCHEMA_PID1_COMM", comm, 1);
     setenv("SCHEMA_REAL_SYSTEMCTL", real, 1);
+    setenv("SCHEMA_PID1_ROOT", "/", 1);                         /* PID 1 shares our root */
     FILE *f;
 
     f = fopen(comm, "w"); fputs("systemd\n", f); fclose(f);
@@ -617,7 +618,18 @@ static void test_passthrough(void) {
     assert(shim_passthrough(1, plain) == NULL);                 /* unreadable -> shim */
     assert(shim_passthrough(6, root_eq) != NULL);               /* --root needs no PID 1 */
 
+    /* kiwi's config.sh runs plain `systemctl set-default` in the image chroot,
+     * where /proc/1 is the build host's schema-init: a root other than PID 1's
+     * means a chroot, and the real systemctl edits it offline */
+    f = fopen(comm, "w"); fputs("schema-init\n", f); fclose(f);
+    setenv("SCHEMA_PID1_ROOT", dir, 1);
+    assert(shim_passthrough(1, plain) && strcmp(shim_passthrough(1, plain), real) == 0);
+    setenv("SCHEMA_PID1_ROOT", "/nonexistent-shim-root", 1);    /* no /proc: bare chroot */
+    assert(shim_passthrough(1, plain) && strcmp(shim_passthrough(1, plain), real) == 0);
+    unlink(comm);
+
     unlink(real); rmdir(dir);
+    unsetenv("SCHEMA_PID1_ROOT");
     unsetenv("SCHEMA_PID1_COMM");
     unsetenv("SCHEMA_REAL_SYSTEMCTL");
 }

@@ -1,0 +1,10 @@
+[copr:copr.fedorainfracloud.org:ajax80:schema-init]
+name=Copr repo for schema-init owned by ajax80
+baseurl=https://download.copr.fedorainfracloud.org/results/ajax80/schema-init/fedora-$releasever-$basearch/
+type=rpm-md
+skip_if_unavailable=True
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/ajax80/schema-init/pubkey.gpg
+repo_gpgcheck=0
+enabled=1
+enabled_metadata=1
