@@ -36,6 +36,8 @@ kernel
 grubby
 yad
 polkit
+# the rail's system bus; F45 installs dbus-broker only
+dbus-daemon
 NetworkManager
 openssh-server
 chrony
