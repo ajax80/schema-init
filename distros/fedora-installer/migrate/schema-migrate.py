@@ -1156,7 +1156,7 @@ def dismiss(root="/"):
     return 0
 
 AUTOSTART_ENTRY = ("[Desktop Entry]\nType=Application\nName=Finish setting up schema\n"
-                   "Exec=/usr/bin/schema-wizard\nIcon=drive-harddisk\nTerminal=false\n"
+                   "Exec=/usr/bin/schema-wizard --autostart\nIcon=drive-harddisk\nTerminal=false\n"
                    "X-KDE-autostart-phase=2\n")
 
 def _write_as_user(path, data, uid):
