@@ -585,6 +585,10 @@ static void test_is_active_from_shm(void) {
 }
 
 static void test_passthrough(void) {
+    char *plain[] = { "systemctl", NULL };
+    char *root_eq[] = { "systemctl", "-q", "--root=/sysroot", "add-wants", "initrd.target", "x.service", NULL };
+    char *root_sep[] = { "systemctl", "--root", "/sysroot", "enable", "x.service", NULL };
+    char *rootish[] = { "systemctl", "--rootless", NULL };
     char dir[] = "/tmp/shim-pt-XXXXXX";
     assert(mkdtemp(dir));
     char comm[256], real[256];
@@ -595,17 +599,23 @@ static void test_passthrough(void) {
     FILE *f;
 
     f = fopen(comm, "w"); fputs("systemd\n", f); fclose(f);
-    assert(shim_passthrough() == NULL);                 /* real missing -> handle it */
+    assert(shim_passthrough(1, plain) == NULL);                 /* real missing -> handle it */
     f = fopen(real, "w"); fputs("#!/bin/sh\n", f); fclose(f);
     chmod(real, 0755);
-    assert(shim_passthrough() != NULL);                 /* PID 1 systemd -> real */
-    assert(strcmp(shim_passthrough(), real) == 0);
+    assert(shim_passthrough(1, plain) != NULL);                 /* PID 1 systemd -> real */
+    assert(strcmp(shim_passthrough(1, plain), real) == 0);
 
     f = fopen(comm, "w"); fputs("schema-init\n", f); fclose(f);
-    assert(shim_passthrough() == NULL);                 /* schema-init PID 1 -> shim */
+    assert(shim_passthrough(1, plain) == NULL);                 /* schema-init PID 1 -> shim */
+    /* --root edits files under a directory and never asks PID 1: dracut runs
+     * it in build chroots, where /proc/1 is the build host's init */
+    assert(shim_passthrough(6, root_eq) && strcmp(shim_passthrough(6, root_eq), real) == 0);
+    assert(shim_passthrough(5, root_sep) && strcmp(shim_passthrough(5, root_sep), real) == 0);
+    assert(shim_passthrough(2, rootish) == NULL);
 
     unlink(comm);
-    assert(shim_passthrough() == NULL);                 /* unreadable -> shim */
+    assert(shim_passthrough(1, plain) == NULL);                 /* unreadable -> shim */
+    assert(shim_passthrough(6, root_eq) != NULL);               /* --root needs no PID 1 */
 
     unlink(real); rmdir(dir);
     unsetenv("SCHEMA_PID1_COMM");
