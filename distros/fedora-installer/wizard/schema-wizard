@@ -1,2 +1,11 @@
 #!/bin/sh
+# A live session is a throwaway overlay: migrating it would convert nothing
+# that survives, so the wizard waits for the installed system.
+if grep -qwF rd.live.image "${SCHEMA_CMDLINE:-/proc/cmdline}"; then
+    [ "$1" = --autostart ] && exit 0
+    msg="Install this system first. Set up schema runs on the installed system, not in the live session."
+    kdialog --sorry "$msg" 2>/dev/null || echo "$msg" >&2
+    exit 1
+fi
+[ "$1" = --autostart ] && shift
 exec python3 /usr/libexec/schema-init/wizard/main.py "$@"
