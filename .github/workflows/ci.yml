@@ -9,9 +9,14 @@ permissions:
   contents: read
 
 jobs:
+  # F45 runs beside F44 ahead of the migration (#679)
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: [44, 45]
     runs-on: ubuntu-latest
-    container: registry.fedoraproject.org/fedora:44
+    container: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
     steps:
       - uses: actions/checkout@v7
       - name: deps
