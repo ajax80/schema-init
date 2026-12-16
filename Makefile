@@ -473,6 +473,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) tests/test_svc_audit0.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/audit0 && $(TESTDIR)/audit0
 	sh tests/test_zram_sizes.sh
 	sh tests/test_binfmt_apply.sh
+	sh tests/test_system_update.sh
 	$(CC) $(CFLAGS) tests/test_group_key.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/groupkey && sh tests/test_group_key.sh $(TESTDIR)/groupkey
 	$(CC) $(CFLAGS) tests/test_cap_parse.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/cap-parse && $(TESTDIR)/cap-parse
 	$(CC) $(CFLAGS) tests/test_ambient_caps.c src/caps.c -o $(TESTDIR)/ambient-caps && $(TESTDIR)/ambient-caps

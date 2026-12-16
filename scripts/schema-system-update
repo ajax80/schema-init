@@ -1,0 +1,53 @@
+#!/bin/sh
+# Runs the offline update that /system-update points at, then reboots: what
+# systemd's system-update.target does. Discover/PackageKit ("Restart to apply
+# updates") and dnf system-upgrade stage an update this way; without this they
+# never install under schema-init (#694). system-update.svc only starts when
+# the link exists, and the desktop is ordered after it.
+LINK=${SCHEMA_SYSUPD_LINK:-/system-update}
+CON=${SCHEMA_SYSUPD_CONSOLE:-/dev/console}
+PK_ACTION=${SCHEMA_PK_ACTION:-/var/lib/PackageKit/offline-update-action}
+PK_RESULTS=${SCHEMA_PK_RESULTS:-/var/lib/PackageKit/offline-update-competed}
+DNF5_STATE=${SCHEMA_DNF5_STATE:-/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml}
+
+target=$(readlink "$LINK") || exit 0
+say() {
+    echo "schema-system-update: $*"
+    echo "schema-system-update: $*" >> "$CON" 2>/dev/null || :
+}
+
+# read before running: both updaters may delete their state when done
+after=reboot
+rc=0
+case "${target%/}" in
+*/PackageKit/prepared-update|*/PackageKit/prepared-upgrade)
+    [ "$(cat "$PK_ACTION" 2>/dev/null)" = power-off ] && after=poweroff
+    say "installing updates (PackageKit); do not power off"
+    rm -f "$PK_RESULTS"
+    ${SCHEMA_PK_OFFLINE:-/usr/libexec/pk-offline-update} || rc=$?
+    # it exits 1 when its D-Bus reboot request fails after a good install;
+    # the results file (what Discover shows) is the verdict
+    grep -qx 'Success=true' "$PK_RESULTS" 2>/dev/null && rc=0 ;;
+*/libdnf5/offline)
+    grep -qE '^poweroff_after *= *true' "$DNF5_STATE" 2>/dev/null && after=poweroff
+    say "installing updates (dnf5 offline); do not power off"
+    # its own D-Bus reboot request fails here and would make it exit nonzero
+    # after a good transaction; we reboot below
+    DNF_SYSTEM_UPGRADE_NO_REBOOT=1 ${SCHEMA_DNF5:-dnf5} offline _execute || rc=$? ;;
+*)
+    say "/system-update -> $target is no updater we know; removed, booting on"
+    rm -f "$LINK"
+    exit 0 ;;
+esac
+
+# The updater asks systemd over D-Bus to reboot, which may not answer here.
+# The link goes either way, as systemd's system-update-cleanup does: a failed
+# update must not run again at every boot.
+rm -f "$LINK"
+[ "$rc" = 0 ] && say "updates installed; ${after}ing" || say "update failed (exit $rc); ${after}ing"
+if [ "$after" = poweroff ]; then ${SCHEMA_POWEROFF:-poweroff}; else ${SCHEMA_REBOOT:-reboot}; fi ||
+    { say "could not $after; booting on"; exit 1; }
+# that only asks PID 1 and returns: exiting now would finish this oneshot and
+# start the desktop ordered after it while the box shuts down
+eval "${SCHEMA_SYSUPD_HOLD:-exec sleep infinity}"
+exit "$rc"
