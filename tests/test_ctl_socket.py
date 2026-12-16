@@ -336,11 +336,13 @@ try:
         with open("/dev/shm/schema-user-%d" % os.geteuid(), "rb") as f:
             return int.from_bytes(f.read(8)[4:8], sys.byteorder)
     # let the reset above finish (held comes back up), then watch an idle window:
-    # before the gate seq moved on every loop pass
-    _end = time.monotonic() + 20
+    # before the gate seq moved on every loop pass. The quiet window outlasts
+    # the longest default retry backoff step (4 s): longpath dies on purpose
+    # and keeps retrying for ~8 s before it goes DORMANT
+    _end = time.monotonic() + 30
     _s0 = _seq()
     while time.monotonic() < _end:
-        time.sleep(1.5)
+        time.sleep(4.5)
         if _seq() == _s0:
             break
         _s0 = _seq()
