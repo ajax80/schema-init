@@ -38,6 +38,20 @@ with tempfile.TemporaryDirectory() as t:
     p = fb._props("/org/freedesktop/systemd1/unit/" + m.escape_unit_name("system-update.target"))
     check("fallback unit reports Wants", "dnf5-offline-transaction.service" in list(p["Wants"]))
 
+# systemd's bus_label_escape: every byte outside [A-Za-z0-9] is _XX, '_' too
+check("escape matches systemd", m.escape_unit_name("getty@tty1.service") == "getty_40tty1_2eservice"
+      and m.escape_unit_name("foo_bar.target") == "foo_5fbar_2etarget" and m.escape_unit_name("") == "_")
+for n in ("a_2db.target", "getty@tty1.service", "foo_bar.target", "x\\y:z+w.service", "dbus-:1.2-org.x"):
+    check("round-trips " + n, m.unescape_unit_name(m.escape_unit_name(n)) == n)
+import dbus
+for n in ("getty@tty1.service", "", "a:b+c\\d.service"):
+    check("valid object path for %r" % n, dbus.ObjectPath(m.unit_object_path(n)) is not None)
+
+# a managed unit reports Wants too
+src = open(os.path.join(HERE, "..", "scripts", "schema-systemd1.py")).read()
+i = src.index("def _unit_props(self):")
+check("managed units report Wants", "'Wants'" in src[i:src.index("\n    def ", i + 10)])
+
 path = m.unit_object_path("system-update.target")
 check("LoadUnit path for an unmanaged unit is the systemd one",
       path == "/org/freedesktop/systemd1/unit/system_2dupdate_2etarget")

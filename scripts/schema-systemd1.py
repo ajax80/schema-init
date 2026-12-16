@@ -234,8 +234,13 @@ def authorize(bus, sender, interactive, action, details, what, proceed, deny):
 
 
 def escape_unit_name(name):
-    # Systemd-like escaping: replace '.' with '_2e', '-' with '_2d', etc.
-    return name.replace('.', '_2e').replace('-', '_2d')
+    # systemd's bus_label_escape: every byte outside [A-Za-z0-9] becomes _XX,
+    # '_' included, and "" is "_". sd-bus clients (systemctl) build unit
+    # paths this way themselves, so anything else misses them.
+    if not name:
+        return '_'
+    return ''.join(chr(b) if chr(b).isascii() and chr(b).isalnum() else '_%02x' % b
+                   for b in name.encode())
 
 def unit_object_path(name):
     return '/org/freedesktop/systemd1/unit/' + escape_unit_name(name)
@@ -255,7 +260,17 @@ def unit_wants(name, dirs=None):
     return sorted(wants)
 
 def unescape_unit_name(escaped):
-    return escaped.replace('_2e', '.').replace('_2d', '-')
+    if escaped == '_':
+        return ''
+    out, i = bytearray(), 0
+    while i < len(escaped):
+        if escaped[i] == '_' and re.fullmatch('[0-9a-fA-F]{2}', escaped[i+1:i+3]):
+            out.append(int(escaped[i+1:i+3], 16))
+            i += 3
+        else:
+            out += escaped[i].encode()
+            i += 1
+    return out.decode(errors='replace')
 
 def svc_name(unit):
     for suffix in ('.service', '.target', '.socket', '.timer', '.mount', '.path'):
@@ -620,6 +635,7 @@ class Systemd1Unit(dbus.service.Object):
         return {
             'Id': dbus.String(self.name),
             'Names': dbus.Array([dbus.String(self.name)], signature='s'),
+            'Wants': dbus.Array([dbus.String(w) for w in unit_wants(self.name)], signature='s'),
             'Description': dbus.String(self.description),
             'LoadState': dbus.String('loaded'),
             'ActiveState': dbus.String(self.active_state),
