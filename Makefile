@@ -373,6 +373,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_deb_version.sh
 	sh tests/test_devuan_boot.sh
 	sh tests/test_autostart_runner.sh
+	sh tests/test_autologin_gpu_wait.sh
 	sh tests/test_plasma_watchdog.sh
 	sh tests/test_bootok.sh
 	$(CC) $(CFLAGS) tests/test_ready_timer.c -o $(TESTDIR)/ready-timer && $(TESTDIR)/ready-timer

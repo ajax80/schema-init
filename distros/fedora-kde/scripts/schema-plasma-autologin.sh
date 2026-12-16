@@ -7,6 +7,53 @@
 #
 # bash, not sh, for $BASHPID: the process that joins the session-scope cgroup
 # must be the one that execs the compositor.
+# Without drm in the initramfs the real GPU driver loads after switch-root, and
+# on a fast box the session can get here first and start kwin on the firmware
+# framebuffer (simpledrm binds as "simple-framebuffer"). Wait until a card has a
+# real driver and no firmware card is left: on a hybrid laptop the discrete GPU
+# can bind before the one that owns the boot display. Carry on after 30s so a
+# machine with only a firmware framebuffer still gets its desktop.
+# First boot of a new kernel with an akmod (nvidia): akmods builds the module
+# at boot (~5 min on blakbox) and the driver binds only after that. kwin started
+# on the firmware framebuffer then draws nothing once nvidia-drm takes the
+# display, so the 30s only counts while no akmods build is running (20 min cap).
+# SCHEMA_SYSFS, SCHEMA_GPU_TICK and SCHEMA_GPU_{GRACE,CAP}_CS are for
+# tests/test_autologin_gpu_wait.sh.
+# Deadlines read /proc/uptime: a tick count drifts with the cost of each poll.
+uptime_cs() { local u; read -r u _ < /proc/uptime; u=${u%.*}${u#*.}; echo $((10#$u)); }
+gpu_wait() {
+    local sys=${SCHEMA_SYSFS:-/sys} tick=${SCHEMA_GPU_TICK:-0.1}
+    local grace=${SCHEMA_GPU_GRACE_CS:-3000} cap=${SCHEMA_GPU_CAP_CS:-120000}
+    local start now last told="" c d real fw
+    start=$(uptime_cs); last=$start
+    while :; do
+        real="" fw=""
+        for c in "$sys"/class/drm/card*; do
+            case "${c##*/}" in *-*) continue ;; esac
+            d=$(readlink "$c/device/driver" 2>/dev/null) || continue
+            case "${d##*/}" in
+                simple-framebuffer|efi-framebuffer|vesa-framebuffer|simpledrm|efidrm|vesadrm) fw=1 ;;
+                *) real="${c##*/} ${d##*/}" ;;
+            esac
+        done
+        [ -n "$real" ] && [ -z "$fw" ] && { echo "gpu_ready $real"; return 0; }
+        now=$(uptime_cs)
+        if pgrep -x 'akmods|akmodsbuild' >/dev/null 2>&1; then
+            last=$now
+            if [ -z "$told" ]; then
+                told=1
+                echo "gpu_wait_akmods"
+                printf '\nschema-init: waiting for the graphics driver while akmods runs.\n' \
+                    2>/dev/null > "/dev/tty${SCHEMA_VTNR:-1}" || :
+            fi
+        fi
+        [ $((now - last)) -ge "$grace" ] || [ $((now - start)) -ge "$cap" ] && break
+        sleep "$tick"
+    done
+    echo "gpu_wait_timeout"
+}
+[ "${1:-}" = --gpu-wait ] && { gpu_wait; exit 0; }
+
 exec >> /var/log/schema-autologin.log 2>&1
 # ready_path for this service: kwin's wayland socket appearing means the
 # compositor is up. A fixed marker keeps the .svc independent of the uid.
@@ -35,27 +82,7 @@ mkdir -p "/run/user/$SCHEMA_UID"
 chown "$SCHEMA_UID:$SCHEMA_UID" "/run/user/$SCHEMA_UID"
 chmod 700 "/run/user/$SCHEMA_UID"
 
-# Without drm in the initramfs the real GPU driver loads after switch-root, and
-# on a fast box the session can get here first and start kwin on the firmware
-# framebuffer (simpledrm binds as "simple-framebuffer"). Wait until a card has a
-# real driver and no firmware card is left: on a hybrid laptop the discrete GPU
-# can bind before the one that owns the boot display. Carry on after 30s so a
-# machine with only a firmware framebuffer still gets its desktop.
-( set +x
-  for _ in $(seq 1 300); do
-      real="" fw=""
-      for c in /sys/class/drm/card*; do
-          case "${c##*/}" in *-*) continue ;; esac
-          d=$(readlink "$c/device/driver" 2>/dev/null) || continue
-          case "${d##*/}" in
-              simple-framebuffer|efi-framebuffer|vesa-framebuffer|simpledrm|efidrm|vesadrm) fw=1 ;;
-              *) real="${c##*/} ${d##*/}" ;;
-          esac
-      done
-      [ -n "$real" ] && [ -z "$fw" ] && { echo "gpu_ready $real"; exit 0; }
-      sleep 0.1
-  done
-  echo "gpu_wait_timeout" )
+( set +x; gpu_wait )
 
 # input devices coldplugged so libinput sees the keyboard/mouse
 udevadm trigger --subsystem-match=input --action=add 2>/dev/null || true
