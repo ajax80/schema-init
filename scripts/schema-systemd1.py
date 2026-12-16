@@ -234,11 +234,47 @@ def authorize(bus, sender, interactive, action, details, what, proceed, deny):
 
 
 def escape_unit_name(name):
-    # Systemd-like escaping: replace '.' with '_2e', '-' with '_2d', etc.
-    return name.replace('.', '_2e').replace('-', '_2d')
+    # systemd's bus_label_escape: every byte outside [A-Za-z0-9] becomes _XX,
+    # '_' included, and "" is "_". sd-bus clients (systemctl) build unit
+    # paths this way themselves, so anything else misses them.
+    if not name:
+        return '_'
+    return ''.join(chr(b) if chr(b).isascii() and chr(b).isalnum() else '_%02x' % b
+                   for b in name.encode())
+
+def unit_object_path(name):
+    return '/org/freedesktop/systemd1/unit/' + escape_unit_name(name)
+
+def unit_wants(name, dirs=None):
+    # what systemd reads into Wants= from the .wants/ symlink dirs; dnf5
+    # offline reboot checks system-update.target's for its service (#694)
+    # the name can come from a caller-built fallback path: a unit name never
+    # holds '/' or NUL nor starts with '.', so nothing else gets listed as root
+    if not name or '/' in name or '\0' in name or name.startswith('.'):
+        return []
+    if dirs is None:
+        dirs = os.environ.get('SCHEMA_UNIT_DIRS',
+                              '/etc/systemd/system:/run/systemd/system:/usr/lib/systemd/system').split(':')
+    wants = set()
+    for d in dirs:
+        try:
+            wants.update(os.listdir(os.path.join(d, name + '.wants')))
+        except OSError:
+            pass
+    return sorted(wants)
 
 def unescape_unit_name(escaped):
-    return escaped.replace('_2e', '.').replace('_2d', '-')
+    if escaped == '_':
+        return ''
+    out, i = bytearray(), 0
+    while i < len(escaped):
+        if escaped[i] == '_' and re.fullmatch('[0-9a-fA-F]{2}', escaped[i+1:i+3]):
+            out.append(int(escaped[i+1:i+3], 16))
+            i += 3
+        else:
+            out += escaped[i].encode()
+            i += 1
+    return out.decode(errors='replace')
 
 def svc_name(unit):
     for suffix in ('.service', '.target', '.socket', '.timer', '.mount', '.path'):
@@ -453,6 +489,7 @@ class UnknownUnitFallback(dbus.service.FallbackObject):
             'Id': dbus.String(name),
             'Names': dbus.Array([dbus.String(name)], signature='s'),
             'Description': dbus.String(name),
+            'Wants': dbus.Array([dbus.String(w) for w in unit_wants(name)], signature='s'),
             'LoadState': dbus.String('not-found'),
             'ActiveState': dbus.String('inactive'),
             'SubState': dbus.String('dead'),
@@ -602,6 +639,7 @@ class Systemd1Unit(dbus.service.Object):
         return {
             'Id': dbus.String(self.name),
             'Names': dbus.Array([dbus.String(self.name)], signature='s'),
+            'Wants': dbus.Array([dbus.String(w) for w in unit_wants(self.name)], signature='s'),
             'Description': dbus.String(self.description),
             'LoadState': dbus.String('loaded'),
             'ActiveState': dbus.String(self.active_state),
@@ -947,7 +985,12 @@ class Systemd1Manager(dbus.service.Object):
 
     @dbus.service.method('org.freedesktop.systemd1.Manager', in_signature='s', out_signature='o')
     def LoadUnit(self, name):
-        return self.GetUnit(name)
+        # systemd's LoadUnit answers for any name (a missing one loads as
+        # not-found), unlike GetUnit; the fallback object serves its path
+        self.poll_and_update()
+        if name in self.units:
+            return dbus.ObjectPath(self.units[name].path)
+        return dbus.ObjectPath(unit_object_path(name))
 
     @dbus.service.method('org.freedesktop.systemd1.Manager', in_signature='', out_signature='a(ssssssouso)')
     def ListUnits(self):
