@@ -4038,6 +4038,7 @@ static int svc_parse_line(service_t *svc, struct parse_ctx *pc, char *line, cons
     } else if (strcmp(line, "restart_sec") == 0) {
         int v = atoi(val);
         svc->restart_sec = v < 0 ? 0 : v > 3600 ? 3600 : v;
+        svc->restart_sec_set = *val != 0;      /* empty (a drop-in's reset) is unset */
     } else if (strcmp(line, "start_timeout_sec") == 0) {
         /* empty (a drop-in's reset) goes back to unset */
         svc->start_timeout_set = *val != 0;
