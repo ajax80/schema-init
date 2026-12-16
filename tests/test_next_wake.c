@@ -45,6 +45,17 @@ int main(void) {
     service_t r;
     memset(&r, 0, sizeof r);
     struct timespec now = { 100, 500 };
+    /* restart_sec unset: 250 ms doubling per retry, capped at 4 s */
+    static const long step_ms[] = { 250, 250, 500, 1000, 2000, 4000, 4000 };
+    for (int n = 0; n < 7; n++) {
+        r.restart_count = n;
+        svc_hold_retry(&r, &now);
+        long ms = (r.restart_at.tv_sec - now.tv_sec) * 1000 + (r.restart_at.tv_nsec - now.tv_nsec) / 1000000;
+        assert(ms == step_ms[n]);
+        assert(svc_retry_held(&r, &now));
+    }
+    r.restart_count = 0;
+    r.restart_sec_set = 1;
     svc_hold_retry(&r, &now);
     assert(!svc_retry_held(&r, &now));
     r.restart_sec = 5;

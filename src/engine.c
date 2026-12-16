@@ -1511,13 +1511,39 @@ int svc_held_on_socket(const service_t *svc) {
 /* A ready_path counts only once it is not the file that was already there
  * at spawn: a marker or socket left by a crashed run must not promote the new
  * one. ctime catches a rewrite in place and a new file on a reused inode. */
+/* A socket file exists from bind(), before listen(), and outlives a crashed
+ * owner: clients get ECONNREFUSED until someone accepts on it. Only a refused
+ * or vanished connect says no; anything else (EACCES, a full backlog, a path
+ * too long to try) is left to the old exists-check. */
+static int socket_accepting(const char *path) {
+    static const int types[] = { SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM };
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    size_t i;
+    if (strlen(path) >= sizeof sa.sun_path) return 1;
+    memcpy(sa.sun_path, path, strlen(path) + 1);
+    for (i = 0; i < sizeof types / sizeof types[0]; i++) {
+        int fd = socket(AF_UNIX, types[i] | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        int rc, err;
+        if (fd < 0) return 1;
+        rc = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+        err = errno;
+        close(fd);
+        if (rc == 0) return 1;
+        if (err == EPROTOTYPE) continue;
+        return err != ECONNREFUSED && err != ENOENT;
+    }
+    return 1;
+}
+
 static int ready_path_fresh(const service_t *svc) {
     struct stat st;
     if (stat(svc->ready_path, &st) != 0) return 0;
-    return !(svc->ready_stale_ino && st.st_ino == svc->ready_stale_ino &&
-             st.st_dev == svc->ready_stale_dev &&
-             st.st_ctim.tv_sec == svc->ready_stale_ctime.tv_sec &&
-             st.st_ctim.tv_nsec == svc->ready_stale_ctime.tv_nsec);
+    if (svc->ready_stale_ino && st.st_ino == svc->ready_stale_ino &&
+        st.st_dev == svc->ready_stale_dev &&
+        st.st_ctim.tv_sec == svc->ready_stale_ctime.tv_sec &&
+        st.st_ctim.tv_nsec == svc->ready_stale_ctime.tv_nsec)
+        return 0;
+    return !S_ISSOCK(st.st_mode) || socket_accepting(svc->ready_path);
 }
 
 /* ── ready_path liveness ─────────────────────────────────────────────

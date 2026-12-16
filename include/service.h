@@ -490,6 +490,7 @@ typedef struct {
     char             cgroup_path[256]; /* /sys/fs/cgroup/schema-init/<name>   */
     struct timespec  dormant_until;    /* CLOCK_MONOTONIC when DORMANT->NEW_PROCESS fires */
     int              restart_sec;      /* wait this long before respawning a dead service; 0 = at once */
+    uint8_t          restart_sec_set;  /* restart_sec= written: unset means the default backoff */
     struct timespec  restart_at;       /* CLOCK_MONOTONIC before which a retry may not spawn */
     uint8_t          dormant_count;    /* backoff multiplier: delay = min(300<<n, 3600) */
     uint8_t          circuit_broken;   /* crash-loop breaker excised it; reset/start clears */
@@ -557,11 +558,33 @@ typedef struct {
     int              dyn_uid;            /* allocated dynamic uid (= gid), 0 none yet */
 } service_t;
 
-/* restart_sec: systemd's RestartSec=. Without it a service that dies at once
- * (no network yet) burns its retries within one pass and goes DORMANT. */
+/* restart_sec: systemd's RestartSec=. Unset, retries back off 250 ms, 500 ms,
+ * 1 s, 2 s, then 4 s: a service that dies at once (its bus not up yet) used to
+ * burn all five within a second and go DORMANT. restart_sec=0 written out
+ * keeps the immediate retries. */
+#define SVC_BACKOFF_BASE_MS 250
+#define SVC_BACKOFF_MAX_SHIFT 4
 static inline void svc_hold_retry(service_t *svc, const struct timespec *now) {
-    svc->restart_at.tv_sec  = svc->restart_sec > 0 ? now->tv_sec + svc->restart_sec : 0;
-    svc->restart_at.tv_nsec = svc->restart_sec > 0 ? now->tv_nsec : 0;
+    long ms;
+    int shift;
+    if (svc->restart_sec > 0) {
+        svc->restart_at.tv_sec  = now->tv_sec + svc->restart_sec;
+        svc->restart_at.tv_nsec = now->tv_nsec;
+        return;
+    }
+    if (svc->restart_sec_set) {
+        svc->restart_at.tv_sec = svc->restart_at.tv_nsec = 0;
+        return;
+    }
+    shift = svc->restart_count > 0 ? svc->restart_count - 1 : 0;
+    if (shift > SVC_BACKOFF_MAX_SHIFT) shift = SVC_BACKOFF_MAX_SHIFT;
+    ms = (long)SVC_BACKOFF_BASE_MS << shift;
+    svc->restart_at.tv_sec  = now->tv_sec + ms / 1000;
+    svc->restart_at.tv_nsec = now->tv_nsec + (ms % 1000) * 1000000L;
+    if (svc->restart_at.tv_nsec >= 1000000000L) {
+        svc->restart_at.tv_sec++;
+        svc->restart_at.tv_nsec -= 1000000000L;
+    }
 }
 
 static inline int svc_retry_held(const service_t *svc, const struct timespec *now) {
