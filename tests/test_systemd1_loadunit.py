@@ -33,6 +33,14 @@ with tempfile.TemporaryDirectory() as t:
           w == ["dnf5-offline-transaction.service", "packagekit-offline-update.service"])
     check("no .wants dir: empty", m.unit_wants("graphical.target", dirs) == [])
 
+    # a decoded fallback path is caller-chosen: it must not walk out of the
+    # unit dirs and list some other directory as root
+    os.makedirs(os.path.join(t, "secret.wants"))
+    open(os.path.join(t, "secret.wants", "leak"), "w").close()
+    for bad in ("../secret", "../../" + os.path.basename(t) + "/secret", "/" + t.strip("/") + "/secret",
+                "..", ".hidden", "a\0b"):
+        check("refuses %r" % bad, m.unit_wants(bad, dirs) == [])
+
     os.environ["SCHEMA_UNIT_DIRS"] = ":".join(dirs)
     fb = object.__new__(m.UnknownUnitFallback)
     p = fb._props("/org/freedesktop/systemd1/unit/" + m.escape_unit_name("system-update.target"))

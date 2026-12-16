@@ -248,6 +248,10 @@ def unit_object_path(name):
 def unit_wants(name, dirs=None):
     # what systemd reads into Wants= from the .wants/ symlink dirs; dnf5
     # offline reboot checks system-update.target's for its service (#694)
+    # the name can come from a caller-built fallback path: a unit name never
+    # holds '/' or NUL nor starts with '.', so nothing else gets listed as root
+    if not name or '/' in name or '\0' in name or name.startswith('.'):
+        return []
     if dirs is None:
         dirs = os.environ.get('SCHEMA_UNIT_DIRS',
                               '/etc/systemd/system:/run/systemd/system:/usr/lib/systemd/system').split(':')
