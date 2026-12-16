@@ -237,6 +237,23 @@ def escape_unit_name(name):
     # Systemd-like escaping: replace '.' with '_2e', '-' with '_2d', etc.
     return name.replace('.', '_2e').replace('-', '_2d')
 
+def unit_object_path(name):
+    return '/org/freedesktop/systemd1/unit/' + escape_unit_name(name)
+
+def unit_wants(name, dirs=None):
+    # what systemd reads into Wants= from the .wants/ symlink dirs; dnf5
+    # offline reboot checks system-update.target's for its service (#694)
+    if dirs is None:
+        dirs = os.environ.get('SCHEMA_UNIT_DIRS',
+                              '/etc/systemd/system:/run/systemd/system:/usr/lib/systemd/system').split(':')
+    wants = set()
+    for d in dirs:
+        try:
+            wants.update(os.listdir(os.path.join(d, name + '.wants')))
+        except OSError:
+            pass
+    return sorted(wants)
+
 def unescape_unit_name(escaped):
     return escaped.replace('_2e', '.').replace('_2d', '-')
 
@@ -453,6 +470,7 @@ class UnknownUnitFallback(dbus.service.FallbackObject):
             'Id': dbus.String(name),
             'Names': dbus.Array([dbus.String(name)], signature='s'),
             'Description': dbus.String(name),
+            'Wants': dbus.Array([dbus.String(w) for w in unit_wants(name)], signature='s'),
             'LoadState': dbus.String('not-found'),
             'ActiveState': dbus.String('inactive'),
             'SubState': dbus.String('dead'),
@@ -947,7 +965,12 @@ class Systemd1Manager(dbus.service.Object):
 
     @dbus.service.method('org.freedesktop.systemd1.Manager', in_signature='s', out_signature='o')
     def LoadUnit(self, name):
-        return self.GetUnit(name)
+        # systemd's LoadUnit answers for any name (a missing one loads as
+        # not-found), unlike GetUnit; the fallback object serves its path
+        self.poll_and_update()
+        if name in self.units:
+            return dbus.ObjectPath(self.units[name].path)
+        return dbus.ObjectPath(unit_object_path(name))
 
     @dbus.service.method('org.freedesktop.systemd1.Manager', in_signature='', out_signature='a(ssssssouso)')
     def ListUnits(self):
