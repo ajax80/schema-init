@@ -16,12 +16,17 @@
 # First boot of a new kernel with an akmod (nvidia): akmods builds the module
 # at boot (~5 min on blakbox) and the driver binds only after that. kwin started
 # on the firmware framebuffer then draws nothing once nvidia-drm takes the
-# display, so the 30s only counts while no akmods build is running.
-# SCHEMA_SYSFS / SCHEMA_GPU_TICK / SCHEMA_GPU_GRACE are for tests/test_autologin_gpu_wait.sh.
+# display, so the 30s only counts while no akmods build is running (20 min cap).
+# SCHEMA_SYSFS, SCHEMA_GPU_TICK and SCHEMA_GPU_{GRACE,CAP}_CS are for
+# tests/test_autologin_gpu_wait.sh.
+# Deadlines read /proc/uptime: a tick count drifts with the cost of each poll.
+uptime_cs() { local u; read -r u _ < /proc/uptime; u=${u%.*}${u#*.}; echo $((10#$u)); }
 gpu_wait() {
-    sys=${SCHEMA_SYSFS:-/sys} tick=${SCHEMA_GPU_TICK:-0.1} grace=${SCHEMA_GPU_GRACE:-300}
-    idle=0 total=0 told=""
-    while [ $idle -lt "$grace" ] && [ $total -lt 12000 ]; do
+    local sys=${SCHEMA_SYSFS:-/sys} tick=${SCHEMA_GPU_TICK:-0.1}
+    local grace=${SCHEMA_GPU_GRACE_CS:-3000} cap=${SCHEMA_GPU_CAP_CS:-120000}
+    local start now last told="" c d real fw
+    start=$(uptime_cs); last=$start
+    while :; do
         real="" fw=""
         for c in "$sys"/class/drm/card*; do
             case "${c##*/}" in *-*) continue ;; esac
@@ -32,18 +37,17 @@ gpu_wait() {
             esac
         done
         [ -n "$real" ] && [ -z "$fw" ] && { echo "gpu_ready $real"; return 0; }
-        if pgrep -x akmods >/dev/null 2>&1 || pgrep -x akmodsbuild >/dev/null 2>&1; then
-            idle=0
+        now=$(uptime_cs)
+        if pgrep -x 'akmods|akmodsbuild' >/dev/null 2>&1; then
+            last=$now
             if [ -z "$told" ]; then
                 told=1
                 echo "gpu_wait_akmods"
-                printf '\nschema-init: building the graphics driver for this kernel; the desktop starts when it is done.\n' \
+                printf '\nschema-init: waiting for the graphics driver while akmods runs.\n' \
                     2>/dev/null > "/dev/tty${SCHEMA_VTNR:-1}" || :
             fi
-        else
-            idle=$((idle + 1))
         fi
-        total=$((total + 1))
+        [ $((now - last)) -ge "$grace" ] || [ $((now - start)) -ge "$cap" ] && break
         sleep "$tick"
     done
     echo "gpu_wait_timeout"
