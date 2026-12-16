@@ -84,6 +84,9 @@ install -Dm0755 scripts/schema-bootok %{buildroot}%{_bindir}/schema-bootok
 install -Dm0644 services/schema-verify-baseline.svc %{buildroot}%{_sysconfdir}/schema-init/services/schema-verify-baseline.svc
 install -Dm0644 services/selinux-autorelabel-mark.svc %{buildroot}%{_sysconfdir}/schema-init/services/selinux-autorelabel-mark.svc
 install -Dm0644 services/system-update.svc %{buildroot}%{_sysconfdir}/schema-init/services/system-update.svc
+# %posttrans adds it to a rail that lacks it (older installs): dnf5 offline
+# reboot needs org.freedesktop.systemd1 (#694)
+install -Dm0644 services/schema-systemd1.svc %{buildroot}%{_datadir}/%{name}/schema-systemd1.svc
 install -Dm0755 scripts/schema-system-update %{buildroot}%{_libexecdir}/schema-init/schema-system-update
 install -Dm0755 scripts/schema-doctor.py %{buildroot}/usr/local/bin/schema-doctor
 install -Dm0755 scripts/schema-logind.py %{buildroot}/usr/local/bin/schema-logind.py
@@ -548,6 +551,26 @@ if [ -S /run/schema-init.sock ] && [ /proc/1/root -ef / ] &&
    %{_bindir}/schema-ctl status schema-systemd1 2>/dev/null | grep -q '^schema-systemd1 .*pid=[1-9]'; then
     %{_bindir}/schema-ctl restart schema-systemd1 >/dev/null || echo "schema-init: restart schema-systemd1 to pick up the upgrade"
 fi
+# Rails from before the ISO shipped schema-systemd1.svc have no
+# org.freedesktop.systemd1, so dnf5 offline reboot fails (#694). Add it once:
+# the marker keeps a deleted copy deleted. Only beside a dbus.svc, with the
+# shim's Python modules importable, and when nothing already runs the shim.
+svcd=%{_sysconfdir}/schema-init/services
+st=%{_sharedstatedir}/schema-init
+if [ -f "$svcd/sysprep.svc" ]; then
+    mkdir -p "$st"
+    [ -e "$svcd/schema-systemd1.svc" ] && touch "$st/rail-systemd1-added"
+    if [ ! -e "$st/rail-systemd1-added" ] && [ -f "$svcd/dbus.svc" ] &&
+       python3 -c 'import dbus, dbus.service; from gi.repository import GLib' 2>/dev/null &&
+       ! grep -qsE '^exec=.*/schema-systemd1(\.py)?$' "$svcd"/*.svc &&
+       cp %{_datadir}/%{name}/schema-systemd1.svc "$svcd/schema-systemd1.svc"; then
+        touch "$st/rail-systemd1-added"
+        if [ "$(cat /proc/1/comm 2>/dev/null)" = schema-init ] && [ /proc/1/root -ef / ] && [ -S /run/schema-init.sock ]; then
+            %{_bindir}/schema-ctl add "$svcd/schema-systemd1.svc" >/dev/null ||
+                echo "schema-init: org.freedesktop.systemd1 (schema-systemd1) starts at next boot"
+        fi
+    fi
+fi
 
 %files
 %license LICENSE fonts/OFL.terminus
@@ -567,6 +590,7 @@ fi
 %config(noreplace) %{_sysconfdir}/schema-init/services/schema-verify-baseline.svc
 %config(noreplace) %{_sysconfdir}/schema-init/services/selinux-autorelabel-mark.svc
 %config(noreplace) %{_sysconfdir}/schema-init/services/system-update.svc
+%{_datadir}/%{name}/schema-systemd1.svc
 %{_libexecdir}/schema-init/schema-system-update
 %{_bindir}/schema-analyze
 /usr/local/bin/schema-doctor
