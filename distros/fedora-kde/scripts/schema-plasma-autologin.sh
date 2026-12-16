@@ -7,6 +7,49 @@
 #
 # bash, not sh, for $BASHPID: the process that joins the session-scope cgroup
 # must be the one that execs the compositor.
+# Without drm in the initramfs the real GPU driver loads after switch-root, and
+# on a fast box the session can get here first and start kwin on the firmware
+# framebuffer (simpledrm binds as "simple-framebuffer"). Wait until a card has a
+# real driver and no firmware card is left: on a hybrid laptop the discrete GPU
+# can bind before the one that owns the boot display. Carry on after 30s so a
+# machine with only a firmware framebuffer still gets its desktop.
+# First boot of a new kernel with an akmod (nvidia): akmods builds the module
+# at boot (~5 min on blakbox) and the driver binds only after that. kwin started
+# on the firmware framebuffer then draws nothing once nvidia-drm takes the
+# display, so the 30s only counts while no akmods build is running.
+# SCHEMA_SYSFS / SCHEMA_GPU_TICK / SCHEMA_GPU_GRACE are for tests/test_autologin_gpu_wait.sh.
+gpu_wait() {
+    sys=${SCHEMA_SYSFS:-/sys} tick=${SCHEMA_GPU_TICK:-0.1} grace=${SCHEMA_GPU_GRACE:-300}
+    idle=0 total=0 told=""
+    while [ $idle -lt "$grace" ] && [ $total -lt 12000 ]; do
+        real="" fw=""
+        for c in "$sys"/class/drm/card*; do
+            case "${c##*/}" in *-*) continue ;; esac
+            d=$(readlink "$c/device/driver" 2>/dev/null) || continue
+            case "${d##*/}" in
+                simple-framebuffer|efi-framebuffer|vesa-framebuffer|simpledrm|efidrm|vesadrm) fw=1 ;;
+                *) real="${c##*/} ${d##*/}" ;;
+            esac
+        done
+        [ -n "$real" ] && [ -z "$fw" ] && { echo "gpu_ready $real"; return 0; }
+        if pgrep -x akmods >/dev/null 2>&1 || pgrep -x akmodsbuild >/dev/null 2>&1; then
+            idle=0
+            if [ -z "$told" ]; then
+                told=1
+                echo "gpu_wait_akmods"
+                printf '\nschema-init: building the graphics driver for this kernel; the desktop starts when it is done.\n' \
+                    2>/dev/null > "/dev/tty${SCHEMA_VTNR:-1}" || :
+            fi
+        else
+            idle=$((idle + 1))
+        fi
+        total=$((total + 1))
+        sleep "$tick"
+    done
+    echo "gpu_wait_timeout"
+}
+[ "${1:-}" = --gpu-wait ] && { gpu_wait; exit 0; }
+
 exec >> /var/log/schema-autologin.log 2>&1
 # ready_path for this service: kwin's wayland socket appearing means the
 # compositor is up. A fixed marker keeps the .svc independent of the uid.
@@ -35,27 +78,7 @@ mkdir -p "/run/user/$SCHEMA_UID"
 chown "$SCHEMA_UID:$SCHEMA_UID" "/run/user/$SCHEMA_UID"
 chmod 700 "/run/user/$SCHEMA_UID"
 
-# Without drm in the initramfs the real GPU driver loads after switch-root, and
-# on a fast box the session can get here first and start kwin on the firmware
-# framebuffer (simpledrm binds as "simple-framebuffer"). Wait until a card has a
-# real driver and no firmware card is left: on a hybrid laptop the discrete GPU
-# can bind before the one that owns the boot display. Carry on after 30s so a
-# machine with only a firmware framebuffer still gets its desktop.
-( set +x
-  for _ in $(seq 1 300); do
-      real="" fw=""
-      for c in /sys/class/drm/card*; do
-          case "${c##*/}" in *-*) continue ;; esac
-          d=$(readlink "$c/device/driver" 2>/dev/null) || continue
-          case "${d##*/}" in
-              simple-framebuffer|efi-framebuffer|vesa-framebuffer|simpledrm|efidrm|vesadrm) fw=1 ;;
-              *) real="${c##*/} ${d##*/}" ;;
-          esac
-      done
-      [ -n "$real" ] && [ -z "$fw" ] && { echo "gpu_ready $real"; exit 0; }
-      sleep 0.1
-  done
-  echo "gpu_wait_timeout" )
+( set +x; gpu_wait )
 
 # input devices coldplugged so libinput sees the keyboard/mouse
 udevadm trigger --subsystem-match=input --action=add 2>/dev/null || true
