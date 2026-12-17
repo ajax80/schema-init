@@ -58,6 +58,8 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
 
 **Start in a virtual machine with an empty virtual disk.** Download the Fedora 44 installer ISO from the [latest release](https://github.com/ajax80/schema-init/releases/latest), [verify the download](docs/verifying-releases.md), then boot the VM from the ISO. The installer writes to the disk you select. On real hardware, your existing boot entries stay in the GRUB menu, and you can back out with one reboot at every step.
 
+**Or try it live first.** The [Fedora 44 KDE live ISO](https://archive.org/details/schema-init-live-fedora44-45b146f9) (3.4 GiB, SHA-256 `a3631bd0d54145a13dece0bcd3d0731791148789285fa1852e6341f216da1fe3`) boots a full desktop without touching your disk. The live session runs stock systemd. Install from it, and at first login schema-wizard switches the installed system to schema-init as PID 1.
+
 Prefer to build it yourself? [Build, test and boot from source in a VM](docs/install.md#build-from-source-any-distro).
 
 <details>
