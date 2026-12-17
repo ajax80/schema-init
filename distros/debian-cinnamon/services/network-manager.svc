@@ -9,3 +9,6 @@ private_tmp=1
 protect_system=1
 protect_home=0
 syscall_deny=0
+# NetworkManager takes ~2.7 s to exit cleanly on SIGTERM (VM, 12-16), past
+# the 3 s default under shutdown load; systemd gives it 90 s.
+stop_timeout_sec=10
