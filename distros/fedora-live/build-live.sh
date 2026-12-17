@@ -49,12 +49,16 @@ install -Dm0644 "$REPO/distros/fedora-live/copr-schema-init.repo" \
 cd "$WORK/desc"
 # kiwi-build, Fedora's wrapper, passes --color-output, which kiwi 11 dropped;
 # these are its two calls with its generators' arguments
+# kaccounts-fedora rides in on kaccounts-integration-qt6's Supplements (stock
+# 45-1.4 lacks it); its kded plugin reads a secret, and the passwordless live
+# user gets KWallet's create-a-wallet popup over the Welcome Center.
 release="schema.$(git -C "$REPO" rev-parse --short HEAD)"
 sudo kiwi-ng --type=iso --profile=KDE-Desktop-Live --kiwi-file=Fedora.kiwi \
     system build --description . --target-dir "$WORK/out-build" \
     $(scripts/fedora-live-iso-label-generator Fedora.kiwi KDE-Desktop-Live --output-kiwi-args) \
     --add-repo "file://$WORK/repo,rpm-md,schema-local,1,false,false" \
-    --add-package schema-init-wizard --add-package schema-init-session
+    --add-package schema-init-wizard --add-package schema-init-session \
+    --delete-package kaccounts-fedora
 sudo kiwi-ng result bundle --target-dir "$WORK/out-build" --bundle-dir "$WORK/out" --id="$release" \
     --bundle-format="$(scripts/fedora-kiwi-bundle-format-generator Fedora.kiwi KDE-Desktop-Live)"
 ls -lh "$WORK"/out/*.iso
