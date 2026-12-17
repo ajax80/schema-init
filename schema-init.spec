@@ -367,6 +367,17 @@ if grep -qs '^exec=/usr/libexec/schema-init/schema-sysctl-apply$' "$svcd/sysctl.
     fi
 fi
 
+# network-manager.svc had no stop_timeout_sec: NetworkManager's ~2.7 s clean
+# exit ran past the 3 s default at shutdown and it was KILLED. Give a copy
+# without its own 10 s, once; it applies from the next boot.
+if grep -qs '^exec=/usr/sbin/NetworkManager$' "$svcd/network-manager.svc" &&
+   [ ! -e "$st/nm-stop-timeout-added" ]; then
+    mkdir -p "$st"
+    grep -qs '^stop_timeout_sec=' "$svcd/network-manager.svc" ||
+        sed -i '$a stop_timeout_sec=10' "$svcd/network-manager.svc"
+    touch "$st/nm-stop-timeout-added"
+fi
+
 %{_bindir}/schema-import --bus-overrides >/dev/null 2>&1 || :
 # The core package ships selinux-autorelabel-mark.svc now; an earlier import
 # that skipped the stock unit left a note beside it. if, not &&: this is the
