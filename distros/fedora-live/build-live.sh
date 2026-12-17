@@ -2,26 +2,43 @@
 # Fedora KDE live ISO with schema-init on board (#680). The live session runs
 # stock systemd; the installed system opens schema-wizard at first login and
 # migrates in place, the same proven path COPR users take.
-#   distros/fedora-live/build-live.sh WORKDIR    (as yourself; it sudos for kiwi)
-# WORKDIR needs ~25 GB; the ISO lands in WORKDIR/out.
+#   distros/fedora-live/build-live.sh WORKDIR [RELEASE]    (as yourself; it sudos for kiwi)
+# RELEASE is 44 (default) or 45. WORKDIR needs ~25 GB; the ISO lands in WORKDIR/out.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-WORK=$(realpath "${1:?usage: build-live.sh WORKDIR}")
-# fedora-kiwi-descriptions f44; bump deliberately, it is Fedora's own spin definition
-KIWI_REF=dfc49a5
+WORK=$(realpath "${1:?usage: build-live.sh WORKDIR [RELEASE]}")
+REL=${2:-44}
+# Fedora's own spin definitions (moved off pagure to the forge in 2026); bump
+# each pin deliberately
+KIWI_URL=https://forge.fedoraproject.org/releng/fedora-kiwi-descriptions.git
+case "$REL" in
+44) KIWI_REF=dfc49a5 ;;
+45) KIWI_REF=daf3593 ;;
+*) echo "no kiwi pin for Fedora $REL" >&2; exit 1 ;;
+esac
 mkdir -p "$WORK"
 
-# RPMs from git HEAD, so the ISO carries exactly the commit it is built from
+# RPMs from git HEAD, so the ISO carries exactly the commit it is built from,
+# built in a fedora:$REL container: built on the host they would be the
+# host's release (an fc44 schema-init in an F45 image)
 sudo rm -rf "$WORK/rpmbuild" "$WORK/repo" "$WORK/out" "$WORK/out-build"
-make -C "$REPO" srpm RELDIR="$WORK/rpmbuild/srpm" >/dev/null
-ls "$WORK"/rpmbuild/srpm/*.src.rpm >/dev/null
-rpmbuild --rebuild --define "_topdir $WORK/rpmbuild" "$WORK"/rpmbuild/srpm/*.src.rpm > "$WORK/rpmbuild.log" 2>&1 ||
+mkdir -p "$WORK/rpmbuild"
+git -C "$REPO" diff --quiet HEAD -- . ':!tests/livetest/boot-logs' ||
+    { echo "uncommitted changes in $REPO: commit them first (the RPMs build from HEAD)" >&2; exit 1; }
+podman run --rm -v "$REPO":/src:ro,Z -v "$WORK/rpmbuild":/out:Z "registry.fedoraproject.org/fedora:$REL" sh -euc '
+    dnf -y -q --disablerepo=fedora-cisco-openh264 install git-core make rpm-build dnf-plugins-core
+    git config --global --add safe.directory "*"
+    git clone -q /src /work && cd /work
+    dnf -y -q --disablerepo=fedora-cisco-openh264 builddep schema-init.spec
+    make srpm RELDIR=/out/srpm >/dev/null
+    rpmbuild --rebuild --define "_topdir /out" /out/srpm/*.src.rpm' > "$WORK/rpmbuild.log" 2>&1 ||
     { tail -30 "$WORK/rpmbuild.log"; exit 1; }
 mkdir -p "$WORK/repo"
 cp "$WORK"/rpmbuild/RPMS/*/*.rpm "$WORK/repo/"
 createrepo_c -q "$WORK/repo"
 
-[ -d "$WORK/desc/.git" ] || git clone -q https://pagure.io/fedora-kiwi-descriptions.git "$WORK/desc"
+[ -d "$WORK/desc/.git" ] || git clone -q "$KIWI_URL" "$WORK/desc"
+git -C "$WORK/desc" remote set-url origin "$KIWI_URL"
 git -C "$WORK/desc" fetch -q origin
 git -C "$WORK/desc" checkout -q -f "$KIWI_REF"
 git -C "$WORK/desc" clean -qfdx
@@ -32,12 +49,16 @@ install -Dm0644 "$REPO/distros/fedora-live/copr-schema-init.repo" \
 cd "$WORK/desc"
 # kiwi-build, Fedora's wrapper, passes --color-output, which kiwi 11 dropped;
 # these are its two calls with its generators' arguments
+# kaccounts-fedora rides in on kaccounts-integration-qt6's Supplements (stock
+# 45-1.4 lacks it); its kded plugin reads a secret, and the passwordless live
+# user gets KWallet's create-a-wallet popup over the Welcome Center.
 release="schema.$(git -C "$REPO" rev-parse --short HEAD)"
 sudo kiwi-ng --type=iso --profile=KDE-Desktop-Live --kiwi-file=Fedora.kiwi \
     system build --description . --target-dir "$WORK/out-build" \
     $(scripts/fedora-live-iso-label-generator Fedora.kiwi KDE-Desktop-Live --output-kiwi-args) \
     --add-repo "file://$WORK/repo,rpm-md,schema-local,1,false,false" \
-    --add-package schema-init-wizard --add-package schema-init-session
+    --add-package schema-init-wizard --add-package schema-init-session \
+    --delete-package kaccounts-fedora
 sudo kiwi-ng result bundle --target-dir "$WORK/out-build" --bundle-dir "$WORK/out" --id="$release" \
     --bundle-format="$(scripts/fedora-kiwi-bundle-format-generator Fedora.kiwi KDE-Desktop-Live)"
 ls -lh "$WORK"/out/*.iso
