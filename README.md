@@ -49,10 +49,10 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/rail-vt.png">
-  <img src="docs/images/rail-vt.webp" alt="Accelerated Fedora 44 console recording showing schema-init starting services, then stopping them during shutdown.">
+  <img src="docs/images/rail-vt.webp" alt="Fedora 45 console recording showing schema-init starting services, then stopping them during shutdown.">
 </picture>
 
-[Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the boot and shutdown rail](https://cdn.jsdelivr.net/gh/ajax80/schema-init@3cf01372e985ba8be423b9cc96758d499a8f4563/assets/schema-init-rail.mp4) (39 s · Fedora 44 VM · idle pauses trimmed)
+[Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the boot and shutdown rail](https://cdn.jsdelivr.net/gh/ajax80/schema-init@cbe9cd98b74a4fbfb0b5ef48320f731b9df216cf/assets/schema-init-rail.mp4) (26 s · Fedora 45 VM · still stretches shortened)
 
 ## Try it
 
