@@ -360,9 +360,12 @@ verification.
   from both kiwi pins into the fixtures.
 - [ ] **Step 2: Write failing** `tests/test_build_live_patch.sh`:
   - Patching each `config.sh` puts the hook text on the lines immediately
-    before the final `exit 0`, outside any `if` block (check this with
-    `bash -n` and by running the patched file with `kiwi_profiles=KDE-Desktop-Live`
-    and a stub `schema-migrate` on PATH: the stub must be called).
+    before the final `exit 0`, outside any `if` block. Check this with
+    `bash -n` on the whole patched file. Then run **only the tail**, from the
+    hook marker to EOF, with `kiwi_profiles=KDE-Desktop-Live` and a stub
+    `schema-migrate` on PATH: the stub must be called, and with a stub that
+    exits 1 the tail must exit 1. Never execute the whole `config.sh`, which
+    runs `rm -rf` on the host.
   - Patching twice fails (duplicate hook).
   - A copy with the anchor removed fails.
   - The patched grub template has exactly 1 `init=/usr/bin/schema-init` in the
