@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.40
+Version:        0.4.41
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -639,6 +639,25 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Thu Dec 17 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.41-1
+- Fedora 45: -daemons requires dbus-daemon, which F45 no longer installs
+  (#693); CI runs the test job on Fedora 45 beside 44 (#679)
+- Offline updates: system-update.svc runs staged offline updates at boot
+  (#695), and schema-systemd1 answers LoadUnit for any unit and reports
+  Wants (#694, #696, #697)
+- Engine: ready_path on a socket waits for a real listener, and a service
+  with no restart_sec= backs off 250 ms to 4 s between retries (#698)
+- Plasma autologin waits for a boot-time akmods build before starting kwin,
+  so a new kernel no longer leaves a blank desktop on NVIDIA (#700)
+- network-manager gets stop_timeout_sec=10 instead of being killed after
+  3 s at shutdown (#704)
+- The wizard's autostart waits for a human login, not the live session's
+  autologin (#705, #706)
+- systemctl --root goes to the real systemctl (#691)
+- Live ISOs: Fedora 44 and 45 KDE live images with schema-init on board,
+  built from Fedora's own kiwi descriptions (#680, #692, #708)
+- Source tree moved to src/ and include/ (#688)
+
 * Sat Dec 12 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.40-1
 - Safe multi-user VT switching in schema-logind (#671): one VT transition
   coordinator owns release, acquire and device authority, with one signal
