@@ -1538,9 +1538,12 @@ def _deploy_image_profile(profile, run, flip):
     import_enabled_units(m, run=run)
     install_image_service(m, "desktop-groups")
     _add_unit_dep("plasma-autologin", "desktop-groups")
-    if os.path.exists(P("etc/schema-init/services/livesys.svc")):
-        _add_unit_dep("desktop-groups", "livesys")
-        _add_unit_dep("plasma-autologin", "livesys")
+    # Fedora orders both livesys units Before=display-manager: livesys creates
+    # liveuser, livesys-late finishes its session setup
+    for live in ("livesys", "livesys-late"):
+        if os.path.exists(P("etc/schema-init/services/%s.svc" % live)):
+            _add_unit_dep("desktop-groups", live)
+            _add_unit_dep("plasma-autologin", live)
     install_image_service(m, "mount-fstab")
     install_kernel_hook(m)
     _install_boot_default(m)

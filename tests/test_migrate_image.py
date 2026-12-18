@@ -227,6 +227,9 @@ for release in (44, 45):
         for name in ("livesys", "livesys-late"):
             check(name, "condition=kernel_cmdline:rd.live.image" in (services / (name + ".svc")).read_text())
         for name in ("desktop-groups", "plasma-autologin"):
-            check(name, "dep=livesys" in (services / (name + ".svc")).read_text().splitlines())
+            lines = (services / (name + ".svc")).read_text().splitlines()
+            check(name, "dep=livesys" in lines)
+            # livesys-late is Before=display-manager too: the session waits for it
+            check(name + " after livesys-late", "dep=livesys-late" in lines)
         for name in ("plasmalogin", "sddm", "display-manager"):
             check(name, not (services / (name + ".svc")).exists())

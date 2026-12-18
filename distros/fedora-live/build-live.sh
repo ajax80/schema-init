@@ -1,4 +1,8 @@
 #!/bin/bash
+# Fedora KDE live ISO that boots schema-init by default (#680). Inside kiwi's
+# chroot, schema-migrate --image lays down the rail with both flips done, so
+# the live session and any install from it run schema-init; a stock systemd
+# entry stays in the boot menu as the fallback.
 #   distros/fedora-live/build-live.sh WORKDIR [RELEASE]    (as yourself; it sudos for kiwi)
 # RELEASE is 44 (default) or 45. WORKDIR needs ~25 GB; the ISO lands in WORKDIR/out.
 set -euo pipefail
