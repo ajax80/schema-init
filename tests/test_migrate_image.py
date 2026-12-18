@@ -89,3 +89,67 @@ with tempfile.TemporaryDirectory() as tmp:
     (services / "livesys.svc").touch()
     m.deploy_prevent_set(manifest)
     check("live ordering", "dep=livesys" in (services / "desktop-groups.svc").read_text())
+
+
+def snapshot(root):
+    return {p.relative_to(root): p.read_bytes() if p.is_file() else None
+            for p in root.rglob("*")}
+
+
+def run(cmd, **kwargs):
+    calls.append(cmd)
+    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+def flip(step):
+    flips.append(step)
+    assert not (root / m.stage.STAGE_PATH).exists()
+    if failure == step:
+        return subprocess.CompletedProcess([step], 1)
+    if step == "dbus-confirm":
+        for rel in ("etc/schema-init/schema-udev.live", "etc/schema-init/dbus-broker",
+                    "var/lib/schema-init/dbus.svc.stock", "usr/bin/schema-udev.bak-preflip"):
+            if failure != rel:
+                (root / rel).touch()
+        (root / "var/lib/schema-init/firstboot.state").write_text("done\n")
+        (root / "var/lib/schema-init/dbus-flip.state").write_text(
+            "armed" if failure == "armed" else "done\n")
+    return subprocess.CompletedProcess([step], 0)
+
+
+for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        m = fixture(root)
+        calls, flips = [], []
+        before = snapshot(root)
+        with patch.dict(os.environ, {"SCHEMA_IMAGE_BUILD": ""}):
+            try:
+                m.do_image_deploy(run, flip)
+            except m.ImageRefused:
+                pass
+            else:
+                raise AssertionError("unguarded image deploy")
+        assert before == snapshot(root) and not calls and not flips
+        with patch.object(m, "image_context", return_value=True), \
+             patch.object(m, "_rpm_owned", return_value=False), \
+             patch.object(os, "uname", side_effect=AssertionError), \
+             patch.object(m, "_boot_id", side_effect=AssertionError):
+            try:
+                m.do_image_deploy(run, flip)
+            except RuntimeError as exc:
+                assert failure and failure in str(exc), exc
+                check(failure, m.stage.read_stage(tmp) == m.stage.INSTALLED
+                      and not (root / m.stage.STAGE_PATH).exists())
+                if failure == "dbus-arm":
+                    assert flips == ["arm", "confirm", "dbus-arm"]
+                continue
+        assert failure is None
+        check("flips", flips == ["arm", "confirm", "dbus-arm", "dbus-confirm"])
+        check("only import", len(calls) == 1 and calls[0][1:] == [m._import_script(), "--enabled"])
+        check("stage", m.stage.read_stage(tmp) == m.stage.R3_DONE
+              and m.stage.read_extra(tmp)["image"] is True)
+        manifest = m.Manifest.load()
+        check("image manifest", manifest.image is True and not manifest.grub and not manifest.packages)
+        check("boot", (root / m.BOOT_DEFAULT).exists() and (root / m.HOOK_REL).exists())
+        check("no static home mount", not (root / "etc/schema-init/services/mount-home.svc").exists())

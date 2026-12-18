@@ -385,16 +385,21 @@ def install_kernel_hook(manifest):
     return dst
 
 
-def seed_boot_entries(kernel, manifest, run=subprocess.run):
-    had_hook = os.path.exists(P(HOOK_REL))
-    hook = install_kernel_hook(manifest)
-    before = set(os.listdir(P("boot/loader/entries")))
+def _install_boot_default(manifest):
     marker = P(BOOT_DEFAULT)
     had_marker = os.path.exists(marker)
     if not had_marker:
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         open(marker, "w").close()
         manifest.add_file("/" + BOOT_DEFAULT)
+    return had_marker
+
+
+def seed_boot_entries(kernel, manifest, run=subprocess.run):
+    had_hook = os.path.exists(P(HOOK_REL))
+    hook = install_kernel_hook(manifest)
+    before = set(os.listdir(P("boot/loader/entries")))
+    had_marker = _install_boot_default(manifest)
     try:
         os.remove(P("boot/loader/entries/" + LEGACY_ENTRY))
     except OSError:
@@ -576,13 +581,14 @@ class Manifest:
     PATH = "var/lib/schema-init/migrate-manifest.json"
 
     def __init__(self, files=None, packages=None, boot_entry=None, grub=None, links=None,
-                 snapshot=None):
+                 snapshot=None, image=False):
         self.files = list(files or [])
         self.packages = list(packages or [])
         self.boot_entry = boot_entry
         self.grub = dict(grub or {})
         self.links = dict(links or {})
         self.snapshot = snapshot
+        self.image = image
 
     def add_file(self, path):
         if path not in self.files:
@@ -601,7 +607,7 @@ class Manifest:
         with open(p, "w") as fh:
             json.dump({"files": self.files, "packages": self.packages,
                        "boot_entry": self.boot_entry, "grub": self.grub,
-                       "links": self.links, "snapshot": self.snapshot}, fh, indent=2)
+                       "links": self.links, "snapshot": self.snapshot, "image": self.image}, fh, indent=2)
         os.chmod(p, 0o644)
         return p
 
@@ -614,7 +620,7 @@ class Manifest:
         except (OSError, ValueError):
             d = {}
         return cls(d.get("files"), d.get("packages"), d.get("boot_entry"), d.get("grub"),
-                   d.get("links"), d.get("snapshot"))
+                   d.get("links"), d.get("snapshot"), d.get("image", False))
 
 
 def _rpm_owned(rel):
@@ -1464,6 +1470,61 @@ def import_enabled_units(manifest, run=subprocess.run, dry_run=False):
     return added
 
 
+def _deploy_dependencies(dry_run=False):
+    _add_unit_dep("network-manager", "coldplug-modules", dry_run=dry_run)
+    _add_unit_dep("network-manager", "udev-trigger", dry_run=dry_run)
+    _add_unit_dep("network-manager", "resolv-unstub", dry_run=dry_run)
+    # both read and write /var/lib/schema-init (the wizard stage, timer stamps);
+    # journal-sink writes /var/log (the other rails gate it the same way)
+    _add_unit_dep("schema-doctor", "mount-fstab", dry_run=dry_run)
+    _add_unit_dep("journal-sink", "mount-fstab", dry_run=dry_run)
+    _add_unit_dep("schema-migrate-finish", "mount-fstab", dry_run=dry_run)
+
+
+def finalize_image_flips(flip=_default_flip):
+    for step in ("arm", "confirm", "dbus-arm", "dbus-confirm"):
+        result = flip(step)
+        if result.returncode:
+            raise RuntimeError("image flip failed at %s: %s" % (step, getattr(result, "stderr", "") or getattr(result, "stdout", "") or ""))
+    for rel in (UDEV_LIVE_FLAG, "etc/schema-init/dbus-broker",
+                "var/lib/schema-init/dbus.svc.stock", "usr/bin/schema-udev.bak-preflip",
+                "var/lib/schema-init/firstboot.state", "var/lib/schema-init/dbus-flip.state"):
+        if not os.path.isfile(P(rel)):
+            raise RuntimeError("missing image flip artifact: " + rel)
+        if rel.endswith(".state"):
+            with open(P(rel)) as f:
+                state = f.read().strip()
+            if state != "done":
+                raise RuntimeError("%s: expected done, got %s" % (rel, state))
+    stage.write_stage(stage.R3_DONE, root=ROOT, extra={"image": True})
+
+
+def do_image_deploy(run=subprocess.run, flip=_default_flip):
+    if not image_context():
+        raise ImageRefused("--image requires SCHEMA_IMAGE_BUILD=1 in an image chroot without an init at PID 1")
+    if ROOT != "/" and flip is _default_flip:
+        raise ImageRefused("the flip helper requires the image chroot as /")
+    profile = build_image_profile()
+    write_profile(profile)
+    m = Manifest(image=True)
+    generate_module_load(m, image=True)
+    provision_binaries(m, run=run, prebuilt=True)
+    deploy_prevent_set(m)
+    generate_udev_units(m)
+    install_flip_seatbelt(m)
+    generate_nm_config(m)
+    _deploy_dependencies()
+    install_unit_helpers(m)
+    install_session_support(profile, m)
+    import_enabled_units(m, run=run)
+    install_runtime_mount_fstab(m)
+    install_kernel_hook(m)
+    _install_boot_default(m)
+    m.save()
+    finalize_image_flips(flip)
+    return m
+
+
 def do_deploy(run=subprocess.run, dry_run=False, prebuilt=False):
     profile = build_profile(run=run)
     if profile["kernel"] not in stock_entries():
@@ -1484,14 +1545,7 @@ def do_deploy(run=subprocess.run, dry_run=False, prebuilt=False):
     install_flip_seatbelt(m, dry_run=dry_run)
     generate_nm_config(m, dry_run=dry_run)
     ensure_user_groups(profile, run=run, dry_run=dry_run)
-    _add_unit_dep("network-manager", "coldplug-modules", dry_run=dry_run)
-    _add_unit_dep("network-manager", "udev-trigger", dry_run=dry_run)
-    _add_unit_dep("network-manager", "resolv-unstub", dry_run=dry_run)
-    # both read and write /var/lib/schema-init (the wizard stage, timer stamps);
-    # journal-sink writes /var/log (the other rails gate it the same way)
-    _add_unit_dep("schema-doctor", "mount-fstab", dry_run=dry_run)
-    _add_unit_dep("journal-sink", "mount-fstab", dry_run=dry_run)
-    _add_unit_dep("schema-migrate-finish", "mount-fstab", dry_run=dry_run)
+    _deploy_dependencies(dry_run)
     install_unit_helpers(m, dry_run=dry_run)
     install_session_support(profile, m, dry_run=dry_run)
     install_packages(m, run=run, dry_run=dry_run)
