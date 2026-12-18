@@ -59,7 +59,18 @@ people we want to reach.
 - Fedora's `config.sh` (in the descriptions) runs in the image chroot at the end
   of kiwi's prepare step. It writes `/etc/sysconfig/livesys` for the live
   session. Anything we add has to run after the packages are installed, in that
-  chroot, with no systemd running.
+  chroot, with no systemd running. **It ends in `exit 0`**, so a line appended
+  to the file never runs (Troy, confirmed at `daf3593`).
+- `components/liveinstall.xml` declares `firmware="uefi"`, `bootloader
+  name="grub2"` with the x86 template. Whether the finished ISO also boots
+  legacy BIOS, and from which config, is to be read off the built ISO's El
+  Torito catalog, not assumed.
+- `schema-import.py` already maps `ConditionKernelCommandLine` to
+  `kernel_cmdline` (~L1187), and `service.c` honours it (~L1340).
+  `ExecCondition=` is warned about and dropped (~L1707).
+- `--uninstall` already copes with a missing snapshot (~L598). Its real
+  dependencies are the manifest's grub state (`saved_entry_was`), links and
+  packages, which a chroot-built image has no honest values for.
 - The live boot menu comes from `grub-x86.cfg.iso-template` in the descriptions.
   It has the entries "Start", "Test this media & start", and a Troubleshooting
   submenu with basic graphics. `set default="1"` (the media-check entry).
@@ -105,6 +116,9 @@ strangers would get the less-proven route.
 for it, and failures land on exactly the person we're trying to win over.
 Rejected.
 
+Reviewed as a cold builder by Troy (Heads Up thread a6bc77fdb77d4031). His
+findings are folded in above.
+
 Jonathan picked A, and picked "installed system is schema-init from first boot"
 over "stock systemd, wizard at first login".
 
@@ -113,7 +127,19 @@ over "stock systemd, wizard at first login".
 ### 1. `schema-migrate --image` (new mode)
 
 Run inside the image chroot (`ROOT=/`, but not a running system). The flag puts
-the migrator in "this is an image, not a live box" mode:
+the migrator in "this is an image, not a live box" mode. `ROOT=/` means every
+existing "is this an offline target" guard reads as "live host", so image mode
+is an explicit context of its own, not inferred from `ROOT`:
+
+- **Refuse on a real root.** `--image` refuses unless it sees evidence it is in
+  an image build: no PID 1 that is an init (in a kiwi chroot `/proc/1` is the
+  host's or absent), plus an explicit marker the build passes in (an env var
+  set only by `build-live.sh`). Run by accident on a real box, it exits
+  non-zero having changed nothing.
+- **No host side effects.** Tests prove that image mode calls none of: grubby,
+  `grub2-*`, btrfs snapshot, reboot, `systemctl` against a live manager, any
+  D-Bus bus, device probing (udevadm, blkid on host devices), or host
+  `/proc`/`/sys` facts (`os.uname`, boot_id, btime).
 
 - **Kernel:** the single kernel installed in the image (from
   `/lib/modules/*` with a `vmlinuz`, or `rpm -q kernel-core`), not
@@ -134,30 +160,47 @@ the migrator in "this is an image, not a live box" mode:
   and dormant, as on a finished box. The image's own shipped binaries are the
   rollback baseline. That is what `arm` does today, minus the running-system
   backup and the boot counter.
-- **Stage:** write `R3_DONE` directly, with `extra={"image": true}`. That is a
-  new legal path for image mode only: `INSTALLED → R3_DONE`. The wizard
-  autostart stays off.
-- Writes no manifest for uninstall beyond what deploy writes today. Uninstall
-  from a box installed off this ISO is the same as from a wizard box. The
-  builder confirms that `--uninstall` works on a box with `image: true` (it may
-  need the missing snapshot handled).
+- **Stage:** the wizard's transition graph in `stage.py` does not change. Image
+  mode has its own finaliser that writes `R3_DONE` (with
+  `extra={"image": true}`) as its very last step, only after it has checked
+  that both flips and their rollback artifacts are in place. Any failure
+  before that leaves the stage unwritten and fails the build.
+- **Uninstall:** the image writes a manifest marked as an image manifest, with
+  no `saved_entry_was` and no package list. Until the installed system has a
+  real stock fallback entry on disk, `--uninstall` on an image-born box refuses
+  and says why. Once it has one, uninstall works from the installed system's
+  real state. Tested: install from the ISO → kernel update → uninstall →
+  boots stock.
 
 The unit tests run `--image` against a temp tree (`MIGRATE_ROOT`), as the
 existing tests do.
 
 ### 2. `build-live.sh`
 
-- After it checks out the descriptions, it appends one guarded call to the
-  descriptions' `config.sh` (Live profiles only): `schema-migrate --image`,
-  logging to `/var/log/schema-init/image-build.log` in the image. Any failure
-  fails the build. A copied hook script is equally fine, as long as it runs
-  after package install and before kiwi packs the image.
+- After it checks out the descriptions, it inserts one call to
+  `schema-migrate --image` into the descriptions' `config.sh`, inside the Live
+  branch and **before the final `exit 0`** (and before Fedora's last-step
+  cleanup that removes `/usr/bin/rm`). The insertion is anchored on a
+  specific, checked line for each kiwi pin. The build fails if the anchor is
+  missing or appears twice, or if the hook exits non-zero. Logs go to
+  `/var/log/schema-init/image-build.log` in the image.
+- Before kiwi packs the image, `build-live.sh` checks the result **from outside
+  the chroot**:
+  - the rail directory is populated;
+  - the stage reads `R3_DONE` with `image: true`;
+  - `boot-default` and the kernel-install hook are present;
+  - the flip state files say done;
+  - the livesys `.svc` files carry their `kernel_cmdline` condition.
+
+  Any miss fails the build.
 - `schema-init` (the PID 1 package) has to be in the image, not just
   wizard+session. Check that the current package set pulls it in; add
   `--add-package` for whatever the deploy needs (e.g. `dbus-daemon` on F45,
   as `schema.ks` already notes).
-- It patches the descriptions' `grub-x86.cfg.iso-template` (see section 3) and
-  the BIOS/isolinux config, if kiwi uses a separate one for BIOS boot.
+- It patches the descriptions' `grub-x86.cfg.iso-template` (see section 3).
+  BIOS handling gets touched only if the built ISO turns out to boot legacy
+  BIOS from a different config. The El Torito catalog and a SeaBIOS boot
+  settle that first.
 
 ### 3. Live boot menu
 
@@ -179,41 +222,76 @@ verifies each item in a VM and fixes it in the importer or the prevent set,
 not with a live-only hand-written rail:
 
 - `livesys.service` / `livesys-late.service` (create `liveuser`, autologin,
-  session tweaks). These must keep their condition on `rd.live.image`, so the
-  installed system doesn't run them.
+  session tweaks). Read their real F44 and F45 unit files: conditions, which
+  target or generator pulls them in, desktop-specific helpers, and ordering
+  before the display manager. They must keep their `rd.live.image` condition.
+  Any `ExecCondition=` they use is dropped by the importer today, so it needs
+  handling. Test both ways: they run on the live boot, and they don't run on
+  the installed boot.
 - The display manager autologin into Plasma via schema-logind.
 - The dmsquash-live overlay root, already mounted by the initrd before PID 1.
   Check that the rail's `mount-fstab` doesn't fight it.
 - Anaconda (`liveinst`) launches and completes an install while PID 1 is
-  schema-init. It brings its own D-Bus and may call `systemctl`. The
-  `schema-systemctl` shim has to cover it, or this becomes a known
-  limitation, decided with Jonathan before release.
+  schema-init. This covers its D-Bus activation, storage enumeration, its
+  `systemctl` calls (through the `schema-systemctl` shim), and completion,
+  including with no network. F44 and F45 are traced separately.
 
 ### 5. The installed system
 
-Anaconda copies the image root, so the rail, R3_DONE, `boot-default` and the
-kernel-install hook come along. When Anaconda installs the kernel and runs
-kernel-install, the hook writes a `schema-<ver>.conf` entry and makes it the
-default. On first boot it boots schema-init, with the stock entry still in the
-menu. The builder checks two things:
+The installed system is a second environment, tested on its own. Nothing
+carries over from the live session except what is in the image itself. Don't
+rely on liveuser's UID, writes to the live overlay, the ISO's kernel args,
+machine-id, or any state of the builder's boot.
 
-- Anaconda's live payload cleanup (removing liveuser and live-only config) does
-  not remove our files.
-- The hook does run during Anaconda's bootloader step. If it doesn't, the
-  builder adds a small Anaconda post-install step to the image, not a wizard
-  step.
+Expected path: Anaconda copies the image root, so the rail, R3_DONE,
+`boot-default` and the kernel-install hook come along. When Anaconda installs
+the kernel and runs kernel-install, the hook writes a `schema-<ver>.conf` entry
+and makes it the default.
+
+That path is unproven, and running the hook proves little. The hook exits 0
+with no entries dir, and its set-default step returns quietly without the
+marker or `grub2-editenv` and ignores write errors. So the check reads the
+**final target on disk after Anaconda's cleanup and its last GRUB writes**:
+
+- real BLS twins exist: a stock entry and a `schema-<ver>.conf` for the same
+  kernel;
+- the effective default is the schema entry (read from grubenv/grub.cfg, not
+  from the hook's output);
+- the schema entry has exactly one `init=`, and no entry carries `rd.live.*`
+  or a `root=live:` arg;
+- our files survived the live payload cleanup.
+
+Then an unattended cold boot, with checks on the booted system:
+
+- it boots schema-init;
+- the installed account logs in, and there is no liveuser and no autologin.
+
+Then the stock entry, checked the same way:
+
+- it boots systemd with stock udev and both stock buses.
+
+If the hook path fails, add one idempotent target finaliser that runs after
+Anaconda has written the stock entries, with the target `/boot` mounted, and
+does what the hook should have. Use it only once a trace of a real F44 and F45
+install shows where it has to hook in. Don't promise a particular Anaconda hook
+ahead of that.
+
+Install from either boot entry gives the same schema-first target, since both
+boot the same image (this is our call).
 
 ### 6. Verification (the gate before upload)
 
 In a UEFI VM and a BIOS VM, for both F44 and F45:
 
+0. The build's outside-the-chroot checks (section 2) pass.
 1. The default entry boots to the Plasma desktop as liveuser.
    `/proc/1/exe` is schema-init. `schema-ctl verify` reports no failures.
    Network, audio and Dolphin all work. No wizard appears.
 2. The stock entry boots to the same desktop under systemd.
-3. Install from the schema-init session to a blank disk. Then reboot: it boots
-   schema-init with no wizard. The stock entry is in the menu. A `dnf upgrade`
-   that brings a kernel keeps the default on a schema-init entry.
+3. Install from the schema-init session to a blank disk, once with the
+   network and once without. Every installed-system check in section 5 passes.
+   A `dnf upgrade` that brings a kernel keeps the default on a schema-init
+   entry. Uninstall after that kernel update boots stock.
 
 Then one real-hardware boot from a USB stick, on Jonathan's hardware, before
 the release notes link it.
@@ -224,7 +302,7 @@ the release notes link it.
   through, or an `Image` profile source). Keep the running-box path unchanged
   and fully covered by its existing tests.
 - Whether the config.sh hook is appended inline or copied as a script.
-- The BIOS boot menu mechanics under kiwi (isolinux template vs grub for both).
+- The BIOS boot menu mechanics, only if the built ISO shows they're needed.
 - Fixes for whatever live plumbing doesn't import cleanly, in the importer or
   prevent set.
 - Updating the README "Try it" text and the release-notes template to say the
