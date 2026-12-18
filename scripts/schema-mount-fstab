@@ -21,6 +21,9 @@ PSEUDO='proc|sysfs|tmpfs|devtmpfs|devpts|cgroup|cgroup2|mqueue|hugetlbfs|debugfs
 
 log() { printf 'schema-mount-fstab: %s\n' "$*"; }
 
+# no fstab at all (a live image) is an empty one, as under systemd: /tmp's
+# tmp.mount still applies. One that exists but can't be read is an error.
+[ -e "$FSTAB" ] || FSTAB=/dev/null
 [ -r "$FSTAB" ] || { log "cannot read $FSTAB"; exit 1; }
 
 has_opt() { case ",$1," in *",$2,"*) return 0 ;; esac; return 1; }

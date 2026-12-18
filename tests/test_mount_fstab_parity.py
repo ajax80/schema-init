@@ -66,7 +66,8 @@ def run(fstab, mounted='', fail='', units=None, args=(), parallel=1, hold=''):
             if wants:
                 os.symlink('../tmp.mount', os.path.join(d, 'local-fs.target.wants', 'tmp.mount'))
             ud.append(d)
-        open(os.path.join(t, 'fstab'), 'w').write(fstab)
+        if fstab is not None:
+            open(os.path.join(t, 'fstab'), 'w').write(fstab)
         open(os.path.join(t, 'cmdline'), 'w').write('fsck.mode=skip\n')
         env = dict(os.environ, T=t, PATH=b + ':' + os.environ['PATH'],
                    SCHEMA_FSTAB=os.path.join(t, 'fstab'), SCHEMA_CONSOLE=os.path.join(t, 'console'),
@@ -173,5 +174,11 @@ check('full pass: an fstab tmpfs /tmp mounted once, not mounted then remounted',
 rc, calls, out = run('', units=WANTED, mounted='/tmp')
 check('/tmp already mounted: left alone', calls == [], calls)
 
+# a live image has no /etc/fstab at all: under systemd that is nothing to mount,
+# not a failure, and tmp.mount still applies
+rc, calls, out = run(None, units=WANTED)
+check('no fstab file: exit 0, wanted tmp.mount still mounted',
+      rc == 0 and calls == ['mount -t tmpfs -o mode=1777,strictatime,nosuid,nodev,size=50%,nr_inodes=1m,usrquota tmpfs /tmp'],
+      (rc, calls, out))
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
