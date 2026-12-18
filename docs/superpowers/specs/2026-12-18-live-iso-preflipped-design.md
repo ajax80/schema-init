@@ -151,6 +151,25 @@ is an explicit context of its own, not inferred from `ROOT`:
   visibility tweak, and boot-entry seeding. The image has no BLS entries, and
   the live ISO boots from kiwi's grub config. The installed system gets its
   entries later from the kernel-install hook (section 4).
+- **Nothing from the build host or the image's build-time state that the target
+  won't share:**
+  - **Mounts:** no per-entry `mount-*.svc` from the image's fstab. Anaconda
+    writes the installed system's fstab after the image is built. Image mode
+    lays down the ISO rail's runtime `mount-fstab.svc`
+    (`/usr/libexec/schema-init/schema-mount-fstab`, which reads `/etc/fstab`
+    at every boot). The existing barrier logic already keeps it.
+  - **Modules:** no module list read from `/proc/modules` (that would be the
+    builder's hardware). The `coldplug-modules` unit is still written, so
+    `network-manager`'s dep holds, but it loads nothing. Modalias loading is
+    the udev owner's job.
+  - **Users:** none exist at build time: livesys creates `liveuser` at boot,
+    and Anaconda creates the installed account. A boot-time oneshot,
+    `desktop-groups`, adds each human account (uid 1000–64999) to the
+    `DESKTOP_GROUPS` that exist. It does at every boot what
+    `ensure_user_groups` does once at deploy, and `plasma-autologin` depends on
+    it.
+  - **Packages:** no `dnf install` from inside the chroot. `build-live.sh`
+    adds what the rail needs with `--add-package`.
 - **Still do** everything that lays down the rail: the prevent set, host
   units, module-load, udev units, NM config, user groups, unit helpers,
   session support, the enabled-unit import, the recovery card, and
@@ -242,6 +261,12 @@ not with a live-only hand-written rail:
   because both entries boot the same image. The builder files an issue with
   the trace of what broke, so it can be fixed later and the note removed.
 
+Login is schema-init's own: `plasma-autologin` logs the first human account
+straight into Plasma, with no display manager, as on every wizard-migrated box.
+On the live boot that account is `liveuser`, so `plasma-autologin` (and
+`desktop-groups`) must run after livesys has created it. Fedora's display
+manager unit (`sddm` or `plasmalogin`) must not be imported into the rail.
+
 ### 5. The installed system
 
 The installed system is a second environment, tested on its own. Nothing
@@ -270,7 +295,9 @@ marker or `grub2-editenv` and ignores write errors. So the check reads the
 Then an unattended cold boot, with checks on the booted system:
 
 - it boots schema-init;
-- the installed account logs in, and there is no liveuser and no autologin.
+- it logs straight into the account created in the installer (schema-init's
+  normal login), which is in the desktop groups;
+- no `liveuser` account exists.
 
 Then the stock entry, checked the same way:
 
