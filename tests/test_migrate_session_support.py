@@ -30,6 +30,7 @@ os.environ["MIGRATE_ROOT"] = root; os.environ["MIGRATE_KERNEL"] = "6.10.0"
 spec = importlib.util.spec_from_file_location("sm_sess", os.path.join(REPO, "distros/fedora-installer/migrate/schema-migrate.py"))
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 m.main(["--deploy", "--prebuilt"], run=lambda *a, **k: type("R", (), {"returncode": 0, "stdout": ""})())
+check("wizard skips desktop-groups", not os.path.exists(os.path.join(root, "etc/schema-init/services/desktop-groups.svc")))
 
 def mode(rel):
     return stat.S_IMODE(os.stat(os.path.join(root, rel)).st_mode)

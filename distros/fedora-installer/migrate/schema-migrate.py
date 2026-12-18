@@ -168,8 +168,6 @@ def deploy_prevent_set(manifest, dry_run=False):
                 manifest.add_file("/" + rel)
                 if name == "sshd":
                     manifest.add_file("/" + rel + ".disabled")
-    if "desktop-groups" in ps["service"]:
-        _add_unit_dep("plasma-autologin", "desktop-groups", dry_run)
     return written
 
 
@@ -307,9 +305,9 @@ def build_image_profile():
     }
 
 
-def install_runtime_mount_fstab(manifest):
-    rel = "/etc/schema-init/services/mount-fstab.svc"
-    src = find_source("distros/fedora-installer/rail/services/mount-fstab.svc")
+def install_image_service(manifest, name):
+    rel = "/etc/schema-init/services/" + name + ".svc"
+    src = find_source("distros/fedora-installer/rail/services/" + name + ".svc")
     _copy_into(src, P(rel), manifest, False)
     manifest.add_file(rel)
 
@@ -1538,10 +1536,12 @@ def _deploy_image_profile(profile, run, flip):
     install_unit_helpers(m)
     install_session_support(profile, m)
     import_enabled_units(m, run=run)
+    install_image_service(m, "desktop-groups")
+    _add_unit_dep("plasma-autologin", "desktop-groups")
     if os.path.exists(P("etc/schema-init/services/livesys.svc")):
         _add_unit_dep("desktop-groups", "livesys")
         _add_unit_dep("plasma-autologin", "livesys")
-    install_runtime_mount_fstab(m)
+    install_image_service(m, "mount-fstab")
     install_kernel_hook(m)
     _install_boot_default(m)
     m.save()

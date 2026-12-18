@@ -88,12 +88,9 @@ with tempfile.TemporaryDirectory() as tmp:
     check("empty coldplug", (root / "usr/local/bin/schema-coldplug-modules.sh").read_text()
           == "#!/bin/sh\nexit 0\n")
     services = root / "etc/schema-init/services"
-    m.install_runtime_mount_fstab(manifest)
+    m.install_image_service(manifest, "mount-fstab")
     check("runtime fstab", "exec=/usr/libexec/schema-init/schema-mount-fstab"
           in (services / "mount-fstab.svc").read_text())
-    m.deploy_prevent_set(manifest)
-    check("desktop ordering", "dep=desktop-groups" in (services / "plasma-autologin.svc").read_text()
-          and "dep=livesys" not in (services / "desktop-groups.svc").read_text())
 
 
 def snapshot(root):
@@ -154,6 +151,7 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
                 continue
         assert failure is None
         services = root / "etc/schema-init/services"
+        check("desktop ordering", "dep=desktop-groups" in (services / "plasma-autologin.svc").read_text().splitlines())
         for unit in ("desktop-groups", "plasma-autologin"):
             check(unit, "dep=livesys" in (services / (unit + ".svc")).read_text().splitlines())
         check("flips", flips == ["arm", "confirm", "dbus-arm", "dbus-confirm"])
