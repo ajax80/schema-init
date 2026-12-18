@@ -1395,6 +1395,8 @@ _QUIRKS = {"intel_lpmd": lambda f: None if f.get("cpu_vendor") == "GenuineIntel"
 
 
 def _denied(name):
+    if os.environ.get("SCHEMA_IMAGE_BUILD") == "1" and name in ("display-manager", "plasmalogin", "sddm"):
+        return "image desktop is started by plasma-autologin"
     if name in _DENY:
         return _DENY[name]
     if name.startswith("abrt-"):

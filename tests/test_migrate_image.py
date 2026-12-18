@@ -201,3 +201,32 @@ with tempfile.TemporaryDirectory() as tmp:
         check("uninstall with fallback", rail.exists() and m.main(["--uninstall"], run=run) == 0
               and not rail.exists() and entry.exists())
         check("no empty saved entry", all("saved_entry=" not in cmd for cmd in calls))
+
+
+for release in (44, 45):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        m = fixture(root)
+        units = root / "usr/lib/systemd/system"
+        units.mkdir()
+        wants = root / "etc/systemd/system/multi-user.target.wants"
+        fixtures = Path(__file__).parent / f"fixtures/livesys-f{release}"
+        for name in ("livesys", "livesys-late", "plasmalogin", "sddm"):
+            unit = name + ".service"
+            if name.startswith("livesys"):
+                (units / unit).write_bytes((fixtures / unit).read_bytes())
+            else:
+                (units / unit).write_text("[Service]\nExecStart=/usr/bin/" + name + "\n")
+            (wants / unit).symlink_to("/usr/lib/systemd/system/" + unit)
+        (wants.parent / "display-manager.service").symlink_to("/usr/lib/systemd/system/plasmalogin.service")
+        failure = None
+        flips = []
+        with patch.object(m, "image_context", return_value=True), patch.object(m, "_rpm_owned", return_value=False):
+            m.do_image_deploy(flip=flip)
+        services = root / "etc/schema-init/services"
+        for name in ("livesys", "livesys-late"):
+            check(name, "condition=kernel_cmdline:rd.live.image" in (services / (name + ".svc")).read_text())
+        for name in ("desktop-groups", "plasma-autologin"):
+            check(name, "dep=livesys" in (services / (name + ".svc")).read_text().splitlines())
+        for name in ("plasmalogin", "sddm", "display-manager"):
+            check(name, not (services / (name + ".svc")).exists())
