@@ -22,6 +22,7 @@ service dbus
 service seatd
 service schema-logind
 service schema-systemd1
+service desktop-groups
 service plasma-autologin
 service polkitd
 service bluetoothd

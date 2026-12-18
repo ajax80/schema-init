@@ -97,6 +97,7 @@ install -Dm0755 scripts/schema-sysctl-apply %{buildroot}%{_libexecdir}/schema-in
 install -Dm0755 scripts/schema-binfmt-apply %{buildroot}%{_libexecdir}/schema-init/schema-binfmt-apply
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-udevd-launch %{buildroot}%{_libexecdir}/schema-init/schema-udevd-launch
 install -Dm0644 distros/fedora-installer/rail/services/udevd.svc %{buildroot}%{_datadir}/%{name}/udevd.svc
+install -Dm0755 distros/fedora-installer/rail/scripts/schema-desktop-groups.sh %{buildroot}%{_libexecdir}/schema-init/schema-desktop-groups.sh
 install -Dm0755 scripts/schema-mount-fstab %{buildroot}%{_libexecdir}/schema-init/schema-mount-fstab
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-sysprep.sh %{buildroot}/usr/local/bin/schema-sysprep.sh
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-sshd-start.sh %{buildroot}/usr/local/bin/schema-sshd-start.sh
@@ -619,6 +620,7 @@ fi
 %{_libexecdir}/schema-init/schema-binfmt-apply
 %{_libexecdir}/schema-init/schema-udevd-launch
 %{_libexecdir}/schema-init/schema-mount-fstab
+%{_libexecdir}/schema-init/schema-desktop-groups.sh
 %{_libexecdir}/schema-init/schema-bus-activate
 %{_libexecdir}/schema-init/schema-import
 %{_bindir}/schema-import

@@ -10,6 +10,7 @@ import glob as _glob
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -166,6 +167,10 @@ def deploy_prevent_set(manifest, dry_run=False):
                 manifest.add_file("/" + rel)
                 if name == "sshd":
                     manifest.add_file("/" + rel + ".disabled")
+    if "desktop-groups" in ps["service"]:
+        if os.path.exists(P("etc/schema-init/services/livesys.svc")):
+            _add_unit_dep("desktop-groups", "livesys", dry_run)
+        _add_unit_dep("plasma-autologin", "desktop-groups", dry_run)
     return written
 
 
@@ -274,6 +279,40 @@ def bootloader_kind():
     if glob.glob(P("boot/loader/entries/*.conf")):
         return "bls"
     return "unknown"
+
+
+def image_kernel(root=ROOT):
+    versions = [os.path.basename(os.path.dirname(path))
+                for path in glob.glob(os.path.join(root, "lib/modules/*/vmlinuz"))
+                if os.path.isfile(path)]
+    if len(versions) != 1:
+        raise ImageRefused("expected exactly one installed image kernel, found %d" % len(versions))
+    return versions[0]
+
+
+def build_image_profile():
+    kernel = image_kernel()
+    script = _import_script()
+    if not script:
+        raise RuntimeError("schema-import not found")
+    enabled = runpy.run_path(script)["enabled_units"]()
+    units = [name.removesuffix(".service") for name in enabled if name.endswith(".service")]
+    return {
+        "platform": detect_platform()[0],
+        "user": None,
+        "uid": None,
+        "services": classify_services(units, load_prevent_set()),
+        "mounts": [],
+        "bootloader": "image",
+        "kernel": kernel,
+    }
+
+
+def install_runtime_mount_fstab(manifest):
+    rel = "/etc/schema-init/services/mount-fstab.svc"
+    src = find_source("distros/fedora-installer/rail/services/mount-fstab.svc")
+    _copy_into(src, P(rel), manifest, False)
+    manifest.add_file(rel)
 
 
 def build_profile(run=subprocess.run):
@@ -816,18 +855,20 @@ def _add_unit_dep(unit, dep, dry_run=False):
 MODULE_LOAD_DENY = {"binfmt_misc"}
 
 
-def generate_module_load(manifest, dry_run=False):
+def generate_module_load(manifest, dry_run=False, image=False):
     try:
-        mods = [ln.split()[0] for ln in open("/proc/modules") if ln.strip()]
+        mods = [] if image else [ln.split()[0] for ln in open("/proc/modules") if ln.strip()]
     except OSError:
         mods = []
     mods = [m for m in mods if m not in MODULE_LOAD_DENY]
-    if not mods or dry_run:
+    if dry_run or (not image and not mods):
         return mods
     script = P("usr/local/bin/schema-coldplug-modules.sh")
     os.makedirs(os.path.dirname(script), exist_ok=True)
     with open(script, "w") as fh:
         fh.write("#!/bin/sh\n")
+        if image:
+            fh.write("exit 0\n")
         for m in mods:
             fh.write('modprobe %s 2>/dev/null || true\n' % m)
     os.chmod(script, 0o755)
