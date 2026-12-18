@@ -235,6 +235,12 @@ not with a live-only hand-written rail:
   schema-init. This covers its D-Bus activation, storage enumeration, its
   `systemctl` calls (through the `schema-systemctl` shim), and completion,
   including with no network. F44 and F45 are traced separately.
+  **If it can't be made to work, it does not block the release (Jonathan,
+  12-18).** The ISO ships with a note on the desktop's Install launcher, in the
+  README and in the release notes: "to install, reboot and pick the stock
+  entry". Installing from the stock entry still gives a schema-init system,
+  because both entries boot the same image. The builder files an issue with
+  the trace of what broke, so it can be fixed later and the note removed.
 
 ### 5. The installed system
 
