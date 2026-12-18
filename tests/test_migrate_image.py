@@ -1,3 +1,5 @@
+import io
+import sys
 import importlib.util
 import os
 from pathlib import Path
@@ -153,3 +155,42 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
         check("image manifest", manifest.image is True and not manifest.grub and not manifest.packages)
         check("boot", (root / m.BOOT_DEFAULT).exists() and (root / m.HOOK_REL).exists())
         check("no static home mount", not (root / "etc/schema-init/services/mount-home.svc").exists())
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    m = fixture(root)
+    calls, flips = [], []
+    before = snapshot(root)
+    with patch.dict(os.environ, {"SCHEMA_IMAGE_BUILD": ""}), patch.object(sys, "stderr", io.StringIO()) as err:
+        check("CLI requires opt-in", m.main(["--image"], run=run) == 2 and "SCHEMA_IMAGE_BUILD" in err.getvalue())
+    with patch.object(m, "image_context", return_value=False), patch.object(sys, "stderr", io.StringIO()):
+        check("CLI rejects init", m.main(["--image"], run=run) == 2)
+    with patch.object(m, "image_context", return_value=True), patch.object(sys, "stderr", io.StringIO()):
+        check("real helper requires chroot", m.main(["--image"], run=run) == 2)
+        check("no mixed actions", m.main(["--image", "--uninstall"], run=run, flip=flip) == 2)
+    check("no refusal writes", before == snapshot(root) and not calls)
+    with patch.object(m, "image_context", return_value=True), patch.object(m, "_rpm_owned", return_value=False):
+        failure = "dbus-arm"
+        log = root / "var/log/schema-init/image-build.log"
+        with patch.object(sys, "stderr", io.StringIO()):
+            check("CLI failure", m.main(["--image"], run=run, flip=flip) == 1
+                  and "dbus-arm" in log.read_text())
+        failure = None
+        check("CLI deploy", m.main(["--image"], run=run, flip=flip) == 0
+              and m.stage.read_stage(tmp) == m.stage.R3_DONE)
+        before = snapshot(root)
+        calls.clear()
+        with patch.object(sys, "stderr", io.StringIO()) as err:
+            check("uninstall refused", m.main(["--uninstall"], run=run) == 1
+                  and "has no stock boot entry yet" in err.getvalue())
+        check("uninstall preserved image", before == snapshot(root) and not calls)
+        m.restore_grub({}, run=run)
+        check("empty grub state", not calls)
+        entry = root / "boot/loader/entries/f-6.18.0.conf"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("version 6.18.0\n")
+        rail = root / "etc/schema-init/services/mount-fstab.svc"
+        check("uninstall with fallback", rail.exists() and m.main(["--uninstall"], run=run) == 0
+              and not rail.exists() and entry.exists())
+        check("no empty saved entry", all("saved_entry=" not in cmd for cmd in calls))

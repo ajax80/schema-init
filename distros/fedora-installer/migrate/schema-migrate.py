@@ -5,6 +5,7 @@ in place, non-destructively, with a fallback boot entry and post-reboot heal.
 Stdlib only. MIGRATE_ROOT prefixes filesystem paths (tests inject a temp tree);
 MIGRATE_REPO points at the schema-init tree on the USB.
 """
+import contextlib
 import glob
 import glob as _glob
 import json
@@ -633,6 +634,9 @@ def _rpm_owned(rel):
 
 def uninstall(run=subprocess.run):
     m = Manifest.load()
+    if m.image and not stock_entries():
+        raise RuntimeError("this system was installed from the schema-init live ISO and has no stock boot "
+                           "entry yet — boot it once after a kernel install, or add one with kernel-install, then retry")
     restore_grub(m.grub, run=run)
     removed = 0
     for rel in m.files:
@@ -1485,7 +1489,8 @@ def finalize_image_flips(flip=_default_flip):
     for step in ("arm", "confirm", "dbus-arm", "dbus-confirm"):
         result = flip(step)
         if result.returncode:
-            raise RuntimeError("image flip failed at %s: %s" % (step, getattr(result, "stderr", "") or getattr(result, "stdout", "") or ""))
+            detail = getattr(result, "stderr", "") or getattr(result, "stdout", "")
+            raise RuntimeError("image flip failed at %s: %s" % (step, detail or result.returncode))
     for rel in (UDEV_LIVE_FLAG, "etc/schema-init/dbus-broker",
                 "var/lib/schema-init/dbus.svc.stock", "usr/bin/schema-udev.bak-preflip",
                 "var/lib/schema-init/firstboot.state", "var/lib/schema-init/dbus-flip.state"):
@@ -1505,6 +1510,18 @@ def do_image_deploy(run=subprocess.run, flip=_default_flip):
     if ROOT != "/" and flip is _default_flip:
         raise ImageRefused("the flip helper requires the image chroot as /")
     profile = build_image_profile()
+    log = P("var/log/schema-init/image-build.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    with open(log, "a") as out, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        print("Deploying image for kernel", profile["kernel"])
+        try:
+            return _deploy_image_profile(profile, run, flip)
+        except Exception as exc:
+            print("Image deploy failed:", exc)
+            raise
+
+
+def _deploy_image_profile(profile, run, flip):
     write_profile(profile)
     m = Manifest(image=True)
     generate_module_load(m, image=True)
@@ -1624,10 +1641,11 @@ def reboot_pending(run=subprocess.run):
         return None
 
 
-def main(argv, run=subprocess.run):
+def main(argv, run=subprocess.run, flip=_default_flip):
     import argparse
     ap = argparse.ArgumentParser(prog="schema-migrate")
     ap.add_argument("--discover", action="store_true", help="preview the profile, change nothing")
+    ap.add_argument("--image", action="store_true", help="deploy and finalize inside an image build chroot")
     ap.add_argument("--deploy", action="store_true", help="run the flip")
     ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     ap.add_argument("--uninstall", action="store_true", help="reverse a prior migration")
@@ -1650,6 +1668,20 @@ def main(argv, run=subprocess.run):
     ap.add_argument("--advanced-no-dbus-broker", action="store_true")
     ap.add_argument("--advanced-no-doctor-timers", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.image:
+        if len(argv) != 1:
+            print("--image must be used alone", file=sys.stderr)
+            return 2
+        try:
+            do_image_deploy(run=run, flip=flip)
+        except ImageRefused as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        except Exception as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        return 0
 
     os.environ.setdefault("MIGRATE_ADV", ",".join(
         k for k in ("no-fallback-entry", "no-snapshot", "no-udev-flip", "no-dbus-broker", "no-doctor-timers")
@@ -1696,7 +1728,11 @@ def main(argv, run=subprocess.run):
         return 0
 
     if args.uninstall:
-        res = uninstall(run=run)
+        try:
+            res = uninstall(run=run)
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            return 1
         print("uninstalled: %d files, packages=%s" % (res["files_removed"], res["packages"]))
         if res.get("relabel"):
             print("the next boot relabels SELinux file contexts (a few minutes, then it reboots once more)")
