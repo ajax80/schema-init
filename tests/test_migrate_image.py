@@ -94,9 +94,6 @@ with tempfile.TemporaryDirectory() as tmp:
     m.deploy_prevent_set(manifest)
     check("desktop ordering", "dep=desktop-groups" in (services / "plasma-autologin.svc").read_text()
           and "dep=livesys" not in (services / "desktop-groups.svc").read_text())
-    (services / "livesys.svc").touch()
-    m.deploy_prevent_set(manifest)
-    check("live ordering", "dep=livesys" in (services / "desktop-groups.svc").read_text())
 
 
 def snapshot(root):
@@ -106,6 +103,8 @@ def snapshot(root):
 
 def run(cmd, **kwargs):
     calls.append(cmd)
+    if "--enabled" in cmd and (root / "etc/systemd/system/multi-user.target.wants/livesys.service").exists():
+        (root / "etc/schema-init/services/livesys.svc").touch()
     return subprocess.CompletedProcess(cmd, 0, "", "")
 
 
@@ -130,6 +129,7 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
         root = Path(tmp)
         m = fixture(root)
         calls, flips = [], []
+        (root / "etc/systemd/system/multi-user.target.wants/livesys.service").touch()
         before = snapshot(root)
         with patch.dict(os.environ, {"SCHEMA_IMAGE_BUILD": ""}):
             try:
@@ -153,6 +153,9 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
                     assert flips == ["arm", "confirm", "dbus-arm"]
                 continue
         assert failure is None
+        services = root / "etc/schema-init/services"
+        for unit in ("desktop-groups", "plasma-autologin"):
+            check(unit, "dep=livesys" in (services / (unit + ".svc")).read_text().splitlines())
         check("flips", flips == ["arm", "confirm", "dbus-arm", "dbus-confirm"])
         check("only import", len(calls) == 1 and calls[0][1:] == [m._import_script(), "--enabled"])
         check("stage", m.stage.read_stage(tmp) == m.stage.R3_DONE

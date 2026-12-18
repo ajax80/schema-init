@@ -169,8 +169,6 @@ def deploy_prevent_set(manifest, dry_run=False):
                 if name == "sshd":
                     manifest.add_file("/" + rel + ".disabled")
     if "desktop-groups" in ps["service"]:
-        if os.path.exists(P("etc/schema-init/services/livesys.svc")):
-            _add_unit_dep("desktop-groups", "livesys", dry_run)
         _add_unit_dep("plasma-autologin", "desktop-groups", dry_run)
     return written
 
@@ -1540,6 +1538,9 @@ def _deploy_image_profile(profile, run, flip):
     install_unit_helpers(m)
     install_session_support(profile, m)
     import_enabled_units(m, run=run)
+    if os.path.exists(P("etc/schema-init/services/livesys.svc")):
+        _add_unit_dep("desktop-groups", "livesys")
+        _add_unit_dep("plasma-autologin", "livesys")
     install_runtime_mount_fstab(m)
     install_kernel_hook(m)
     _install_boot_default(m)
