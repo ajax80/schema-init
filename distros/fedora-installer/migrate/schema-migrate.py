@@ -1073,6 +1073,20 @@ def arm_flip(root="/", flip=_default_flip):
     stage.transition(stage.R2_PENDING, root=root, extra={"armed_boot": _boot_id()})
     return 0
 
+class ImageRefused(RuntimeError):
+    pass
+
+
+def image_context(proc_root="/proc"):
+    if os.environ.get("SCHEMA_IMAGE_BUILD") != "1":
+        return False
+    try:
+        with open(os.path.join(proc_root, "1/comm")) as f:
+            return f.read().strip() not in {"systemd", "schema-init", "init"}
+    except FileNotFoundError:
+        return True
+
+
 def _boot_id():
     try:
         return open("/proc/sys/kernel/random/boot_id").read().strip()
