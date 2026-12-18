@@ -21,6 +21,13 @@ for name in ("firstboot.state", "dbus-flip.state"):
         sys.exit(name + " is incomplete")
 if "condition=kernel_cmdline:rd.live.image" not in (services / "livesys.svc").read_text().splitlines():
     sys.exit("missing livesys.svc kernel_cmdline condition")
+import re
+mid = root / "etc/machine-id"
+if mid.exists() and re.fullmatch(r"[0-9a-f]{32}", mid.read_text().strip()):
+    sys.exit("etc/machine-id is baked in: every boot and install would share it")
+svc = services / "machine-id.svc"
+if not svc.is_file() or "dep=machine-id" not in (services / "dbus.svc").read_text().splitlines():
+    sys.exit("dbus does not wait for machine-id.svc")
 for name in ("sddm.svc", "plasmalogin.svc", "display-manager.svc"):
     if (services / name).exists():
         sys.exit("unexpected " + name)

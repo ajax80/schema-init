@@ -226,6 +226,7 @@ install-migrate: schema-udev schema-systemctl verify-rules-live schema-dbus
 	install -m 0755 verify-rules-live $(DESTDIR)$(PREFIX)/libexec/schema-init/verify-rules-live
 	install -m 0755 distros/fedora-installer/rail/scripts/schema-desktop-groups.sh $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-desktop-groups.sh
 	install -m 0755 scripts/schema-mount-fstab $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-mount-fstab
+	install -m 0755 scripts/schema-machine-id $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-machine-id
 	install -m 0755 schema-dbus $(DESTDIR)$(BINDIR)/schema-dbus
 	install -m 0755 scripts/schema-dbus-run.sh $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-dbus-run.sh
 	install -m 0755 scripts/schema-dbus-flip.sh $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-dbus-flip.sh
@@ -337,6 +338,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_board_look.sh
 	sh tests/test_board_top.sh
 	sh tests/test_desktop_groups.sh
+	sh tests/test_machine_id.sh
 	sh tests/test_plasma_layout_heal.sh
 	sh tests/test_plasma_xdisplay.sh
 	sh tests/test_plasma_xkb.sh

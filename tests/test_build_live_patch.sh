@@ -41,7 +41,13 @@ touch "$svc"/{1..20}.svc "$svc/../boot-default" "$tmp/usr/lib/kernel/install.d/9
 echo condition=kernel_cmdline:rd.live.image > "$svc/livesys.svc"
 echo done | tee "$state/firstboot.state" > "$state/dbus-flip.state"
 echo '{"stage":"R3_DONE","image":true}' > "$state/wizard-stage.json"
+touch "$svc/machine-id.svc"; echo dep=machine-id > "$svc/dbus.svc"
+echo uninitialized > "$tmp/etc/machine-id"
 "$live/check-image.sh" "$tmp"
+echo 0123456789abcdef0123456789abcdef > "$tmp/etc/machine-id"
+if "$live/check-image.sh" "$tmp" 2>"$tmp/error"; then exit 1; fi
+grep -q "baked in" "$tmp/error"
+echo uninitialized > "$tmp/etc/machine-id"
 sed -i s/R3_DONE/R1_PENDING/ "$state/wizard-stage.json"
 if "$live/check-image.sh" "$tmp" 2>"$tmp/error"; then exit 1; fi
 grep -q R3_DONE "$tmp/error"

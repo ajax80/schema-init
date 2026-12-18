@@ -107,6 +107,10 @@ def run(cmd, **kwargs):
 
 def flip(step):
     flips.append(step)
+    mid = root / "etc/machine-id"
+    if step == "dbus-arm" and mid.exists():
+        # the broker smoke test needs a real id, which must not ship
+        assert len(mid.read_text().strip()) == 32, mid.read_text()
     assert not (root / m.stage.STAGE_PATH).exists()
     if failure == step:
         return subprocess.CompletedProcess([step], 1)
@@ -127,6 +131,7 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
         m = fixture(root)
         calls, flips = [], []
         (root / "etc/systemd/system/multi-user.target.wants/livesys.service").touch()
+        (root / "etc/machine-id").write_text("uninitialized\n")
         before = snapshot(root)
         with patch.dict(os.environ, {"SCHEMA_IMAGE_BUILD": ""}):
             try:
@@ -148,13 +153,18 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
                       and not (root / m.stage.STAGE_PATH).exists())
                 if failure == "dbus-arm":
                     assert flips == ["arm", "confirm", "dbus-arm"]
+                    check("machine-id restored after failed flip",
+                          (root / "etc/machine-id").read_text() == "uninitialized\n")
                 continue
         assert failure is None
         services = root / "etc/schema-init/services"
+        check("machine-id unit", (services / "machine-id.svc").exists()
+              and "dep=machine-id" in (services / "dbus.svc").read_text().splitlines())
         check("desktop ordering", "dep=desktop-groups" in (services / "plasma-autologin.svc").read_text().splitlines())
         for unit in ("desktop-groups", "plasma-autologin"):
             check(unit, "dep=livesys" in (services / (unit + ".svc")).read_text().splitlines())
         check("flips", flips == ["arm", "confirm", "dbus-arm", "dbus-confirm"])
+        check("machine-id left uninitialized", (root / "etc/machine-id").read_text() == "uninitialized\n")
         check("only import", len(calls) == 1 and calls[0][1:] == [m._import_script(), "--enabled"])
         check("stage", m.stage.read_stage(tmp) == m.stage.R3_DONE
               and m.stage.read_extra(tmp)["image"] is True)

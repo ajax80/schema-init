@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import time
 import importlib.util as _ilu
 
@@ -1487,12 +1488,38 @@ def _deploy_dependencies(dry_run=False):
     _add_unit_dep("schema-migrate-finish", "mount-fstab", dry_run=dry_run)
 
 
+@contextlib.contextmanager
+def _scratch_machine_id():
+    # dbus-arm starts the broker on a scratch socket, and libdbus aborts on the
+    # image's "uninitialized" machine-id. The image must ship it that way, so
+    # each boot and each install makes its own (machine-id.svc).
+    path = P("etc/machine-id")
+    try:
+        orig = open(path, "rb").read()
+    except FileNotFoundError:
+        orig = None
+    if orig is not None and re.fullmatch(rb"[0-9a-f]{32}\n?", orig):
+        yield
+        return
+    with open(path, "w") as f:
+        f.write(uuid.uuid4().hex + "\n")
+    try:
+        yield
+    finally:
+        if orig is None:
+            os.remove(path)
+        else:
+            with open(path, "wb") as f:
+                f.write(orig)
+
+
 def finalize_image_flips(flip=_default_flip):
-    for step in ("arm", "confirm", "dbus-arm", "dbus-confirm"):
-        result = flip(step)
-        if result.returncode:
-            detail = getattr(result, "stderr", "") or getattr(result, "stdout", "")
-            raise RuntimeError("image flip failed at %s: %s" % (step, detail or result.returncode))
+    with _scratch_machine_id():
+        for step in ("arm", "confirm", "dbus-arm", "dbus-confirm"):
+            result = flip(step)
+            if result.returncode:
+                detail = getattr(result, "stderr", "") or getattr(result, "stdout", "")
+                raise RuntimeError("image flip failed at %s: %s" % (step, detail or result.returncode))
     for rel in (UDEV_LIVE_FLAG, "etc/schema-init/dbus-broker",
                 "var/lib/schema-init/dbus.svc.stock", "usr/bin/schema-udev.bak-preflip",
                 "var/lib/schema-init/firstboot.state", "var/lib/schema-init/dbus-flip.state"):
@@ -1545,6 +1572,8 @@ def _deploy_image_profile(profile, run, flip):
             _add_unit_dep("desktop-groups", live)
             _add_unit_dep("plasma-autologin", live)
     install_image_service(m, "mount-fstab")
+    install_image_service(m, "machine-id")
+    _add_unit_dep("dbus", "machine-id")
     install_kernel_hook(m)
     _install_boot_default(m)
     m.save()
