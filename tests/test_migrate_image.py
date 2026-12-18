@@ -26,15 +26,21 @@ def load(root):
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     m = load(root)
-    comm = root / "1/comm"
-    comm.parent.mkdir()
-    os.environ.pop("SCHEMA_IMAGE_BUILD", None)
-    check("requires opt-in", not m.image_context(root))
+    link = root / "1/root"
+    link.parent.mkdir()
     os.environ["SCHEMA_IMAGE_BUILD"] = "1"
-    check("missing comm", m.image_context(root))
-    for name in ("systemd", "schema-init", "init", "bash"):
-        comm.write_text(name + "\n")
-        check(name, m.image_context(root) == (name == "bash"))
+    for target, expected in ((None, True), (root, False), (root.parent, True)):
+        if target:
+            link.symlink_to(target)
+        with patch.dict(os.environ):
+            del os.environ["SCHEMA_IMAGE_BUILD"]
+            check("requires opt-in", not m.image_context(root, root))
+        check(str(target), m.image_context(root, root) == expected)
+        link.unlink(missing_ok=True)
+    check("missing target", not m.image_context(root, root / "missing"))
+    for error in (PermissionError, OSError):
+        with patch.object(os, "stat", side_effect=[root.stat(), error]):
+            check(error.__name__, not m.image_context(root, root))
 
 
 def fixture(root):

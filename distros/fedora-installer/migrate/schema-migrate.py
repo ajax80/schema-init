@@ -1128,14 +1128,20 @@ class ImageRefused(RuntimeError):
     pass
 
 
-def image_context(proc_root="/proc"):
+def image_context(proc_root="/proc", root="/"):
     if os.environ.get("SCHEMA_IMAGE_BUILD") != "1":
         return False
     try:
-        with open(os.path.join(proc_root, "1/comm")) as f:
-            return f.read().strip() not in {"systemd", "schema-init", "init"}
+        current = os.stat(root)
+    except OSError:
+        return False
+    try:
+        host = os.stat(os.path.join(proc_root, "1/root/"))
     except FileNotFoundError:
         return True
+    except OSError:
+        return False
+    return not os.path.samestat(current, host)
 
 
 def _boot_id():
@@ -1506,7 +1512,7 @@ def finalize_image_flips(flip=_default_flip):
 
 def do_image_deploy(run=subprocess.run, flip=_default_flip):
     if not image_context():
-        raise ImageRefused("--image requires SCHEMA_IMAGE_BUILD=1 in an image chroot without an init at PID 1")
+        raise ImageRefused("--image requires SCHEMA_IMAGE_BUILD=1 in an image chroot")
     if ROOT != "/" and flip is _default_flip:
         raise ImageRefused("the flip helper requires the image chroot as /")
     profile = build_image_profile()
