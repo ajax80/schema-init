@@ -68,20 +68,28 @@ for key in USER UID GID HOME SHELL DATA_DIRS SEAT VTNR; do
     defaults[$key]=${!var-}
 done
 
+ticket() {
+    local path
+    for path in /boot/schema-init/first-account /var/lib/schema-init/first-account; do
+        [[ ! -e $path && ! -L $path ]] || return 0
+    done
+    return 1
+}
+
 blocked() {
-    printf 'schema-init: %s. See /var/log/schema-autologin.log. Reinstall if setup is incomplete.\n' "$1" | tee /dev/console
+    printf 'schema-init: %s. Details: /var/log/schema-autologin.log\n' "$1" | tee /dev/console
+    ticket && printf 'Account setup is not finished. Restart the computer to continue.\nIf this message comes back, reinstall Fedora.\n' | tee /dev/console
     exit 1
 }
 
 choose_login() {
-    if [ -x "$ACCOUNT" ]; then
-        LOGIN=$("$ACCOUNT" claim) || return 1
-    else
-        for path in /boot/schema-init/first-account /var/lib/schema-init/first-account; do
-            [[ ! -e $path && ! -L $path ]] || return 1
-        done
+    # Every desktop runs this and almost none has a ticket: those must not need
+    # the helper, or Python, to log in.
+    if ! ticket; then
         LOGIN=normal
+        return 0
     fi
+    LOGIN=$("$ACCOUNT" claim) || return 1
     if [[ $LOGIN == interrupted ]]; then
         LOGIN=$("$ACCOUNT" recover) || return 1
         if [[ $LOGIN == reboot ]]; then
@@ -228,20 +236,8 @@ stop_session() {
     if [[ $LOGIN == setup ]]; then stop_setup || blocked "Setup processes remain"; fi
     exit 0
 }
-trap 'release_session' EXIT
-trap 'stop_session' HUP INT TERM
-
-while true; do
-    choose_login || blocked "First-account login refused"
-    set +x
-    login_identity || blocked "Could not prepare the login account"
-    set -x
-    SESSION_SCOPE=""
-    rm -f "$READY"
-    mkdir -p "/run/user/$SCHEMA_UID" || blocked "Cannot create runtime directory"
-    chown "$SCHEMA_UID:$SCHEMA_GID" "/run/user/$SCHEMA_UID" || blocked "Cannot set runtime owner"
-    chmod 700 "/run/user/$SCHEMA_UID" || blocked "Cannot protect runtime directory"
-
+prepared=""
+prepare_display() {
     ( set +x; gpu_wait )
 
     # input devices coldplugged so libinput sees the keyboard/mouse
@@ -268,6 +264,23 @@ while true; do
     # A respawn after the user switched consoles must take its VT back: kwin draws
     # without it, but the kernel keeps feeding keys to the active VT's tty.
     timeout 5 chvt "$SCHEMA_VTNR" 2>/dev/null || true
+    prepared=1
+}
+
+trap 'release_session' EXIT
+trap 'stop_session' HUP INT TERM
+
+while true; do
+    choose_login || blocked "First-account login refused"
+    set +x
+    login_identity || blocked "Could not prepare the login account"
+    set -x
+    SESSION_SCOPE=""
+    mkdir -p "/run/user/$SCHEMA_UID" || blocked "Cannot create runtime directory"
+    chown "$SCHEMA_UID:$SCHEMA_GID" "/run/user/$SCHEMA_UID" || blocked "Cannot set runtime owner"
+    chmod 700 "/run/user/$SCHEMA_UID" || blocked "Cannot protect runtime directory"
+
+    [ -n "$prepared" ] || prepare_display
 
     rm -f "/run/user/$SCHEMA_UID"/wayland-* /tmp/.ICE-unix/* /tmp/.X*-lock 2>/dev/null || true
 

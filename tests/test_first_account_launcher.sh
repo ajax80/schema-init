@@ -3,8 +3,8 @@ set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 launcher=distros/fedora-kde/scripts/schema-plasma-autologin.sh
-sed -n '/^choose_login() {/,/^}/p; /^login_identity() {/,/^}/p; /^finish_setup() {/,/^}/p; /^stop_setup() {/,/^}/p' "$launcher" |
-    sed "s|/etc/schema-init/user.conf|$tmp/user.conf|g; s|/etc/passwd|$tmp/passwd|g; s|/run/plasma-setup|$tmp/home|g" > "$tmp/functions"
+sed -n '/^ticket() {/,/^}/p; /^choose_login() {/,/^}/p; /^login_identity() {/,/^}/p; /^finish_setup() {/,/^}/p; /^stop_setup() {/,/^}/p' "$launcher" |
+    sed "s|/etc/schema-init/user.conf|$tmp/user.conf|g; s|/etc/passwd|$tmp/passwd|g; s|/run/plasma-setup|$tmp/home|g; s|/boot/schema-init/first-account|$tmp/boot-ticket|g; s|/var/lib/schema-init/first-account|$tmp/root-ticket|g" > "$tmp/functions"
 source "$tmp/functions"
 declare -A defaults=([SEAT]=seat1)
 ACCOUNT=$tmp/account
@@ -37,9 +37,20 @@ pkill() { [[ $* == "-KILL -u 978" ]]; }
 schema-ctl() { echo "$*" >> "$tmp/actions"; }
 printf 'plasma-setup:x:978:976::%s/home:/bin/sh\n' "$tmp" > "$tmp/passwd"
 echo 'SCHEMA_USER=wrong' > "$tmp/user.conf"
+# No ticket files: an ordinary box must log in without asking the helper at all.
 claim_rc=1
 mode=normal
+choose_login
+[[ $LOGIN == normal && ! -e $tmp/actions ]]
+touch "$tmp/root-ticket"
 if choose_login; then exit 1; fi
+rm "$tmp/root-ticket"
+ln -s missing "$tmp/boot-ticket"
+if choose_login; then exit 1; fi
+mv "$ACCOUNT" "$ACCOUNT.off"
+if choose_login; then exit 1; fi
+mv "$ACCOUNT.off" "$ACCOUNT"
+# From here on there is a ticket (the dangling link above).
 claim_rc=0
 mode=interrupted
 ( choose_login )
@@ -74,3 +85,8 @@ for who in alice bob; do
     [[ $SCHEMA_USER == "$who" && $SCHEMA_UID == 1001 && $SCHEMA_GID == 1010 && $SCHEMA_HOME == "/home/$who" ]]
     [[ $SCHEMA_DATA_DIRS == "/home/$who/"* && $SCHEMA_SHELL == /bin/bash ]]
 done
+# The display is prepared once: gpu_wait costs 30s per login on a firmware framebuffer.
+[[ $(grep -c '^    \[ -n "$prepared" \] || prepare_display$' "$launcher") == 1 ]]
+[[ $(grep -c 'gpu_wait )$' "$launcher") == 1 ]]
+sed -n '/^prepare_display() {/,/^}/p' "$launcher" | grep -q 'gpu_wait )$'
+echo "PASS: first-account launcher"

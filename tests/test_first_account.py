@@ -140,6 +140,16 @@ class Account(unittest.TestCase):
         self.call("stock-gate")
         self.assertFalse((self.run / "setup").exists())
 
+    def test_second_account_before_reboot(self):
+        self.call("issue")
+        self.call("stock-gate")
+        self.success()
+        with (self.root / "etc/passwd").open("a") as f:
+            f.write("bob:x:1001:1001::/home/bob:/bin/bash\n")
+        self.reboot()
+        self.assertEqual(self.call("claim"), "normal")
+        self.assertFalse(self.boot.exists() or self.tie.exists())
+
     def test_invalid_account(self):
         self.call("issue")
         self.call("claim")
@@ -147,7 +157,7 @@ class Account(unittest.TestCase):
         for name, text in (("shadow", "alice:!secret:1::::::"), ("shadow", "alice::1::::::"),
                            ("group", "wheel:x:10:"), ("shells", "/bin/sh"),
                            ("passwd", "alice:x:1000:1000::/missing:/bin/bash"),
-                           ("passwd", "alice:x:1000:1000::/home/alice:/bin/bash\nb:x:1001:1::/:/bin/bash")):
+                           ("passwd", "b:x:1001:1::/:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash")):
             p = self.root / "etc" / name
             old = p.read_text()
             p.write_text(text)

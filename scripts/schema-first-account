@@ -146,7 +146,9 @@ def accounts():
 
 
 def complete(users, done):
-    if not done or not stat.S_ISREG(done.st_mode) or done.st_uid != OWNER or len(users) != 1:
+    # users[0] is who the autologin picks. More may follow: a finished stock setup
+    # is only seen on the next boot, and its owner may have added people by then.
+    if not done or not stat.S_ISREG(done.st_mode) or done.st_uid != OWNER or not users:
         return False
     name, _, uid, gid, _, home, shell = users[0]
     if not name or not Path(home).is_absolute() or ".." in Path(home).parts:

@@ -358,7 +358,9 @@ deletes the `/boot` file, then the root file, and login goes on as normal.
 Running setup also needs a matching nonce and UUID, no account with uid
 1000-64999, no `/etc/plasma-setup-done`, no `user.conf`, and no `rd.live.image`.
 Anything else is a refusal, logged with its reason. While either file exists, the
-launcher's fallbacks (`user.conf`, first uid, the `user` default) are off. A root
+launcher's fallbacks (`user.conf`, first uid, the `user` default) are off. With
+neither file, the launcher logs in without calling the helper, so no ordinary box
+depends on it. A root
 file alone, without success, stops with a message.
 
 **Stock side.** Two things could let the setup user in: Fedora's
@@ -386,9 +388,10 @@ these units.
 the post-install script removes the gate and leaves the stock entry as default.
 That is plain Fedora, with Fedora's own setup, and schema-init one menu line away.
 
-**Success** needs all of: a regular root-owned done flag; exactly one account with
-uid 1000-64999, with a home, a valid shell, wheel membership and an unlocked
-non-empty password. After the setup session the launcher kills everything left
+**Success** needs all of: a regular root-owned done flag; the first account with
+uid 1000-64999 (the one the autologin picks) has a home, a valid shell, wheel
+membership and an unlocked non-empty password. Others may follow it: a finished
+stock setup is only seen on the next boot. After the setup session the launcher kills everything left
 under the setup user and confirms it is gone, then records completion and reboots
 once. If success is first seen on a later boot, it cleans up and logs in.
 Credentials are never logged.
