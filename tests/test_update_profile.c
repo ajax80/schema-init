@@ -17,8 +17,8 @@ static void svc(const char *name, const char *rest) {
     FILE *f = fopen(p, "w");
     assert(f);
     fprintf(f, "name=%s\nexec=/bin/true\n%s", name, rest);
+    assert(fchmod(fileno(f), 0644) == 0);
     fclose(f);
-    assert(chmod(p, 0644) == 0);
 }
 
 static service_t *get(const char *name) {
