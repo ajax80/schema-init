@@ -1,0 +1,295 @@
+#!/usr/bin/python3 -I
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path("/")
+OWNER = 0
+STATES = ("issued", "claimed", "stock-ready", "stock-used")
+
+
+class Refused(Exception):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Refused(reason)
+
+
+def metadata(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def directory(path, create=False):
+    if path == ROOT:
+        return True
+    if not directory(path.parent, create):
+        return False
+    info = metadata(path)
+    if not info:
+        if not create:
+            return False
+        path.mkdir(mode=0o700 if path.name == "first-account" else 0o755, exist_ok=True)
+        sync(path.parent)
+        info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == OWNER and not info.st_mode & 0o022,
+            f"unsafe directory {path}")
+    return True
+
+
+def sync(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read(path):
+    if not directory(path.parent):
+        return None
+    info = metadata(path)
+    if not info:
+        return None
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == OWNER and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600, f"unsafe file {path}")
+    data = json.loads(path.read_text())
+    require(isinstance(data, dict), f"invalid record {path}")
+    return data
+
+
+def write(path, **data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        try:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+            sync(path.parent)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def remove(path):
+    if directory(path.parent) and metadata(path):
+        path.unlink()
+        sync(path.parent)
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def filesystem():
+    require((ROOT / "boot").stat().st_dev != ROOT.stat().st_dev, "/boot must be a separate filesystem")
+    uuid = command("findmnt", "-nro", "UUID", "-T", "/")
+    require(re.fullmatch(r"[a-fA-F0-9-]+", uuid), "cannot identify root filesystem")
+    boot_uuid = command("findmnt", "-nro", "UUID", "-M", "/boot")
+    require(re.fullmatch(r"[a-fA-F0-9-]+", boot_uuid) and boot_uuid.lower() != uuid.lower(),
+            "/boot must be mounted on its own filesystem")
+    return uuid
+
+
+def kernel():
+    return os.uname().release
+
+
+def select_stock():
+    version = kernel()
+    entries = []
+    for p in (ROOT / "boot/loader/entries").glob("*.conf"):
+        if p.stem.startswith("schema-") or "rescue" in p.stem or not p.stem.endswith("-" + version):
+            continue
+        require(not p.is_symlink(), "unsafe stock entry")
+        lines = p.read_text().splitlines()
+        if "version " + version in lines and not any("init=/usr/bin/schema-init" in s for s in lines):
+            entries.append(p.stem)
+    require(len(entries) == 1, "cannot identify unique stock kernel entry")
+    target = entries[0]
+
+    def pending():
+        return [s[11:] for s in command("grub2-editenv", "-", "list").splitlines()
+                if s.startswith("next_entry=") and s[11:]]
+
+    require(pending() in ([], [target]), "another next_entry is pending")
+    command("grub2-editenv", "-", "set", "next_entry=" + target)
+    require(pending() == [target], "next_entry readback failed")
+
+
+def rows(name, fields):
+    for line in (ROOT / "etc" / name).read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        row = line.split(":")
+        require(len(row) == fields, "invalid " + name)
+        yield row
+
+
+def accounts():
+    result = []
+    for row in rows("passwd", 7):
+        require(row[2].isdecimal(), "invalid passwd uid")
+        if 1000 <= int(row[2]) < 65000:
+            result.append(row)
+    return result
+
+
+def complete(users, done):
+    if not done or not stat.S_ISREG(done.st_mode) or done.st_uid != OWNER or len(users) != 1:
+        return False
+    name, _, uid, gid, _, home, shell = users[0]
+    if not name or not Path(home).is_absolute() or ".." in Path(home).parts:
+        return False
+    house = ROOT / home.lstrip("/")
+    if home == "/" or house.is_symlink() or not house.is_dir():
+        return False
+    executable = ROOT / shell.lstrip("/")
+    if not shell.startswith("/") or Path(shell).name in ("false", "nologin") or not executable.is_file() or not os.access(executable, os.X_OK):
+        return False
+    if shell not in (ROOT / "etc/shells").read_text().splitlines():
+        return False
+    if not any(g == "wheel" and (group == gid or name in members.split(","))
+               for g, _, group, members in rows("group", 4)):
+        return False
+    passwords = [row[1] for row in rows("shadow", 9) if row[0] == name]
+    return len(passwords) == 1 and bool(passwords[0]) and not passwords[0].startswith(("!", "*"))
+
+
+def transition(action, run):
+    boot = ROOT / "boot/schema-init/first-account"
+    tie = ROOT / "var/lib/schema-init/first-account"
+    marker = run / "claim"
+    if action == "stock-dm":
+        login = run / "login"
+        try:
+            if read(login) == {"allow": True}:
+                remove(login)
+                return
+        except (Refused, OSError, ValueError):
+            pass
+        for dm in ("plasmalogin", "sddm"):
+            remove(ROOT / f"etc/{dm}.conf.d/99-plasma-setup.conf")
+        return
+    if action == "stock-gate":
+        for name in ("setup", "login"):
+            remove(run / name)
+    ticket, identity = read(boot), read(tie)
+    if action == "issue":
+        require(ticket is None and identity is None, "ticket already exists")
+        uuid = filesystem()
+        require(not accounts() and not metadata(ROOT / "etc/plasma-setup-done")
+                and not metadata(ROOT / "etc/schema-init/user.conf"), "target is already configured")
+        nonce = secrets.token_hex(32)
+        directory(tie.parent, True)
+        mode = stat.S_IMODE(tie.parent.stat().st_mode)
+        for parent in (boot.parent, tie.parent):
+            directory(parent, True)
+            parent.chmod(0o700)
+            sync(parent)
+        write(tie, nonce=nonce, uuid=uuid, directory_mode=mode)
+        write(boot, nonce=nonce, state="issued")
+        return
+    if ticket is None and identity is None:
+        require(action in ("claim", "status", "stock-gate"), "no ticket")
+        if action != "stock-gate":
+            print("normal")
+        return
+    uuid = filesystem()
+    require(identity and identity.get("uuid") == uuid, "missing or mismatched root identity")
+    nonce = identity.get("nonce")
+    require(isinstance(nonce, str) and re.fullmatch("[0-9a-f]{64}", nonce), "invalid nonce")
+    state = None
+    if ticket is not None:
+        require(ticket.get("nonce") == nonce, "ticket nonce mismatch")
+        state = ticket.get("state")
+        require(state in STATES, "invalid ticket state")
+    if action == "status":
+        print(state or "root-only")
+        return
+    users = accounts()
+    done = metadata(ROOT / "etc/plasma-setup-done")
+    if complete(users, done):
+        if action == "claim":
+            require(not metadata(marker), "setup session still owns this boot")
+        remove(boot)
+        remove(tie)
+        mode = identity.get("directory_mode", 0o700)
+        if isinstance(mode, int) and mode in (0o750, 0o755, 0o711):
+            tie.parent.chmod(mode)
+            sync(tie.parent)
+        if action != "stock-gate":
+            print("normal")
+        return
+    require(state, "root identity without boot ticket")
+    require(not users and not done, "incomplete first account")
+    require(not metadata(ROOT / "etc/schema-init/user.conf"), "user.conf exists")
+    require(not any(x.split("=")[0] == "rd.live.image" for x in (ROOT / "proc/cmdline").read_text().split()),
+            "live boot")
+    if action == "stock-gate":
+        require(state in ("issued", "stock-ready"), "stock setup refused in " + state)
+        write(boot, nonce=nonce, state="stock-used")
+        try:
+            write(run / "setup", allow=True)
+            write(run / "login", allow=True)
+        except OSError:
+            remove(run / "setup")
+            remove(run / "login")
+            raise
+        return
+    boot_id = (ROOT / "proc/sys/kernel/random/boot_id").read_text().strip()
+    require(boot_id, "missing boot ID")
+    if action == "claim" and state == "issued":
+        write(marker, boot=boot_id)
+        write(boot, nonce=nonce, state="claimed")
+        print("setup")
+        return
+    require(state == "claimed" and action in ("claim", "recover"), "setup refused in " + state)
+    require((read(marker) or {}).get("boot") != boot_id, "setup already claimed this boot")
+    if action == "claim":
+        print("interrupted")
+        return
+    select_stock()
+    write(boot, nonce=nonce, state="stock-ready")
+    print("reboot")
+
+
+def main(action):
+    try:
+        require(os.geteuid() == OWNER, "root required")
+        require(action in ("issue", "claim", "status", "verify", "recover", "stock-gate", "stock-dm"),
+                "expected issue, claim, status, verify, recover, stock-gate or stock-dm")
+        run = ROOT / "run/schema-init/first-account"
+        directory(run, True)
+        fd = os.open(run, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.fchmod(fd, 0o700)
+            transition(action, run)
+        except Refused as exc:
+            if action != "stock-gate":
+                raise
+            print("schema-first-account:", exc, file=sys.stderr)
+        finally:
+            os.close(fd)
+        return 0
+    except Refused as exc:
+        print("schema-first-account:", exc, file=sys.stderr)
+        return 1
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print("schema-first-account:", type(exc).__name__, getattr(exc, "filename", ""), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1] if len(sys.argv) == 2 else ""))
