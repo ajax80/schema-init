@@ -51,6 +51,9 @@ def fixture(root):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     (root / "etc/os-release").write_text("ID=fedora\n")
+    ks = root / "usr/share/anaconda/interactive-defaults.ks"
+    ks.parent.mkdir(parents=True)
+    ks.write_text("# defaults\n")
     (root / "etc/fstab").write_text("UUID=a /home ext4 defaults 0 1\n")
     return load(root)
 
@@ -171,6 +174,16 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
         manifest = m.Manifest.load()
         check("image manifest", manifest.image is True and not manifest.grub and not manifest.packages)
         check("boot", (root / m.BOOT_DEFAULT).exists() and (root / m.HOOK_REL).exists())
+        units = root / "etc/systemd/system"
+        gate = units / "schema-first-account-gate.service"
+        link = units / "multi-user.target.wants/schema-first-account-gate.service"
+        drops = [units / (u + ".service.d/50-schema-first-account.conf") for u in ("plasma-setup", "display-manager")]
+        check("stock gate", "stock-gate" in gate.read_text() and link.resolve() == gate.resolve())
+        check("single-use passes", "ExecCondition=/usr/bin/rm /run/schema-init/first-account/setup\n" in drops[0].read_text()
+              and "schema-first-account stock-dm" in drops[1].read_text())
+        check("gate in manifest", all("/" + str(p.relative_to(root)) in manifest.files for p in [gate, link] + drops))
+        ks = (root / "usr/share/anaconda/interactive-defaults.ks").read_text()
+        check("post script", ks == "# defaults\n\n%post\n/usr/libexec/schema-init/schema-image-finish\n%end\n")
         check("no static home mount", not (root / "etc/schema-init/services/mount-home.svc").exists())
 
 

@@ -403,11 +403,19 @@ Credentials are never logged.
   failed write): no reboot and no login. The console explains what happened.
   Nothing personal is on the disk yet, so reinstalling is the documented way out.
 
-**Default entry.** The same post-install script sets `saved_entry` to the schema
-entry that twins the installed kernel, not a lexical newest and never rescue.
-Whether Anaconda writes grubenv after it is unproven: check on the detached disk.
+**Post-install script.** `schema-image-finish`, called from a `%post` in Anaconda's
+`interactive-defaults.ks`. Not `post-scripts/*.ks`: by the F44 and F45 source, those
+are parsed in Anaconda's main process but never reach the module that runs scripts.
+That file is deprecated upstream, so `check-image.sh` insists on our line. If the
+installer itself made an account, no ticket is issued.
 
-**Our wizard** stays quiet at `R3_DONE`: image mode removes its autostart.
+**Default entry.** After the ticket, it sets `saved_entry` to the twin of the entry
+Anaconda has just saved: not a lexical newest, never rescue, and only if the kernel,
+initramfs and a single `init=` are there. By the source, Anaconda writes grubenv
+before post scripts run; confirm on the detached disk.
+
+**Our wizard** stays quiet at `R3_DONE` with `image: true`. Its launcher decides:
+the autostart file is package-owned, so deleting it would last until the next update.
 
 **Graphical installer.** Image mode carries `webui-cockpit-ws` as a live-only,
 on-demand service, and the shim gains `systemctl --user show-environment`. Values

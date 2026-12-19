@@ -887,7 +887,7 @@ os.unlink(os.path.join(wants, "ssh.service"))
 open(os.path.join(unitdir, "goodcheck.service"), "w").write("[Service]\nType=oneshot\nExecStart=/usr/bin/good --check\n")
 check("a oneshot sharing a daemon's binary still imports", si.import_one("goodcheck")[0] == "imported")
 
-for n in ("rsyslog", "abrtd", "abrt-oops", "plasma-setup", "initial-setup"):
+for n in ("rsyslog", "abrtd", "abrt-oops", "plasma-setup", "initial-setup", "schema-first-account-gate"):
     open(os.path.join(unitdir, n + ".service"), "w").write("[Service]\nExecStart=/usr/sbin/%s -n\n[Install]\nWantedBy=x\n" % n)
     check("deny-listed: " + n, si.import_one(n)[0] == "skipped")
 open(os.path.join(unitdir, "intel_lpmd.service"), "w").write("[Service]\nExecStart=/usr/bin/intel_lpmd --systemd\n[Install]\nWantedBy=x\n")

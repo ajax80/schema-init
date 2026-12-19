@@ -1,0 +1,13 @@
+[Unit]
+Description=Decide whether first-account setup may run on this stock boot
+RequiresMountsFor=/boot /var/lib/schema-init
+Before=plasma-setup.service display-manager.service
+ConditionKernelCommandLine=!rd.live.image
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/schema-init/schema-first-account stock-gate
+
+[Install]
+WantedBy=multi-user.target

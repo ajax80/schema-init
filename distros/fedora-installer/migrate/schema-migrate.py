@@ -313,6 +313,33 @@ def install_image_service(manifest, name):
     manifest.add_file(rel)
 
 
+GATE_DIR = "etc/systemd/system/"
+GATE_UNITS = {"schema-first-account-gate.service": "schema-first-account-gate.service",
+              "plasma-setup.conf": "plasma-setup.service.d/50-schema-first-account.conf",
+              "display-manager.conf": "display-manager.service.d/50-schema-first-account.conf"}
+ANACONDA_DEFAULTS = "usr/share/anaconda/interactive-defaults.ks"
+
+
+def install_first_account_gate(manifest):
+    for name, rel in GATE_UNITS.items():
+        _copy_into(find_source("distros/fedora-live/units/" + name), P(GATE_DIR + rel), manifest, False)
+        manifest.add_file("/" + GATE_DIR + rel)
+    want = GATE_DIR + "multi-user.target.wants/schema-first-account-gate.service"
+    os.makedirs(os.path.dirname(P(want)), exist_ok=True)
+    if not os.path.islink(P(want)):
+        os.symlink("../schema-first-account-gate.service", P(want))
+    manifest.add_file("/" + want)
+
+
+def install_anaconda_post():
+    # Not post-scripts/*.ks: Anaconda 44 and 45 parse those in the main process,
+    # but the module that runs scripts only has the kickstart it was handed.
+    post = "\n%post\n/usr/libexec/schema-init/schema-image-finish\n%end\n"
+    with open(P(ANACONDA_DEFAULTS), "r+") as f:
+        if post not in f.read():
+            f.write(post)
+
+
 def build_profile(run=subprocess.run):
     plat, _ = detect_platform()
     user, uid = primary_user()
@@ -1576,6 +1603,8 @@ def _deploy_image_profile(profile, run, flip):
     _add_unit_dep("dbus", "machine-id")
     install_kernel_hook(m)
     _install_boot_default(m)
+    install_first_account_gate(m)
+    install_anaconda_post()
     m.save()
     finalize_image_flips(flip)
     return m

@@ -100,6 +100,7 @@ install -Dm0644 distros/fedora-installer/rail/services/udevd.svc %{buildroot}%{_
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-desktop-groups.sh %{buildroot}%{_libexecdir}/schema-init/schema-desktop-groups.sh
 install -Dm0755 scripts/schema-mount-fstab %{buildroot}%{_libexecdir}/schema-init/schema-mount-fstab
 install -Dm0755 scripts/schema-machine-id %{buildroot}%{_libexecdir}/schema-init/schema-machine-id
+install -Dm0755 scripts/schema-image-finish %{buildroot}%{_libexecdir}/schema-init/schema-image-finish
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-sysprep.sh %{buildroot}/usr/local/bin/schema-sysprep.sh
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-sshd-start.sh %{buildroot}/usr/local/bin/schema-sshd-start.sh
 install -Dm0755 distros/fedora-installer/rail/scripts/schema-zram-start.sh %{buildroot}/usr/local/bin/schema-zram-start.sh
@@ -623,6 +624,7 @@ fi
 %{_libexecdir}/schema-init/schema-first-account
 %{_libexecdir}/schema-init/schema-mount-fstab
 %{_libexecdir}/schema-init/schema-machine-id
+%{_libexecdir}/schema-init/schema-image-finish
 %{_libexecdir}/schema-init/schema-desktop-groups.sh
 %{_libexecdir}/schema-init/schema-bus-activate
 %{_libexecdir}/schema-init/schema-import

@@ -228,6 +228,7 @@ install-migrate: schema-udev schema-systemctl verify-rules-live schema-dbus
 	install -m 0755 distros/fedora-installer/rail/scripts/schema-desktop-groups.sh $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-desktop-groups.sh
 	install -m 0755 scripts/schema-mount-fstab $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-mount-fstab
 	install -m 0755 scripts/schema-machine-id $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-machine-id
+	install -m 0755 scripts/schema-image-finish $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-image-finish
 	install -m 0755 schema-dbus $(DESTDIR)$(BINDIR)/schema-dbus
 	install -m 0755 scripts/schema-dbus-run.sh $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-dbus-run.sh
 	install -m 0755 scripts/schema-dbus-flip.sh $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-dbus-flip.sh
@@ -245,6 +246,8 @@ install-migrate: schema-udev schema-systemctl verify-rules-live schema-dbus
 	install -d $(DESTDIR)$(DATADIR)/schema-init/migrate/distros/fedora-installer/rail/services
 	cp -a distros/fedora-installer/rail/services/. $(DESTDIR)$(DATADIR)/schema-init/migrate/distros/fedora-installer/rail/services/
 	chmod -R go-w $(DESTDIR)$(DATADIR)/schema-init/migrate/distros/fedora-installer/rail/services
+	install -d $(DESTDIR)$(DATADIR)/schema-init/migrate/distros/fedora-live/units
+	install -m 0644 distros/fedora-live/units/* $(DESTDIR)$(DATADIR)/schema-init/migrate/distros/fedora-live/units/
 	install -d $(DESTDIR)$(DATADIR)/schema-init/migrate/distros/fedora-installer/rail/scripts
 	cp -a distros/fedora-installer/rail/scripts/. $(DESTDIR)$(DATADIR)/schema-init/migrate/distros/fedora-installer/rail/scripts/
 	install -d $(DESTDIR)$(DATADIR)/schema-init/migrate/distros/fedora-kde/scripts
@@ -386,6 +389,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_autostart_runner.sh
 	sh tests/test_autologin_gpu_wait.sh
 	sh tests/test_wizard_launcher.sh
+	sh tests/test_image_finish.sh
 	sh tests/test_plasma_watchdog.sh
 	sh tests/test_bootok.sh
 	$(CC) $(CFLAGS) tests/test_ready_timer.c -o $(TESTDIR)/ready-timer && $(TESTDIR)/ready-timer

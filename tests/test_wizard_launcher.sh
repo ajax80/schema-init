@@ -19,7 +19,7 @@ fail() { echo "FAIL: $*"; exit 1; }
 run() {
     uid=$1 cl=$2; shift 2
     : > "$T/ran"
-    PATH="$T/bin:$PATH" SCHEMA_UID=$uid SCHEMA_CMDLINE="$T/$cl" SCHEMA_LOGIN_DEFS="$T/login.defs" sh "$W" "$@" >/dev/null 2>&1 || :
+    PATH="$T/bin:$PATH" SCHEMA_UID=$uid SCHEMA_CMDLINE="$T/$cl" SCHEMA_STAGE="$T/stage" SCHEMA_LOGIN_DEFS="$T/login.defs" sh "$W" "$@" >/dev/null 2>&1 || :
     [ -s "$T/ran" ] && echo ran || echo quiet
 }
 
@@ -27,6 +27,13 @@ run() {
 [ "$(run 1000 cmdline --autostart)" = ran ] || fail "autostart skipped a human login"
 [ "$(run 978 cmdline)" = ran ] || fail "a launch from the menu must not be blocked by uid"
 [ "$(run 1000 live --autostart)" = quiet ] || fail "autostart ran in the live session"
+# installed from the live ISO: both flips were done in the image, nothing to set up
+printf '{\n  "stage": "R3_DONE",\n  "image": true\n}' > "$T/stage"
+[ "$(run 1000 cmdline --autostart)" = quiet ] || fail "autostart nagged on an image install"
+[ "$(run 1000 cmdline)" = ran ] || fail "a launch from the menu must work on an image install"
+printf '{\n  "stage": "R3_DONE"\n}' > "$T/stage"
+[ "$(run 1000 cmdline --autostart)" = ran ] || fail "a migrated box must still see the final page"
+rm "$T/stage"
 printf 'UID_MIN 500\n' > "$T/login.defs"
 [ "$(run 978 cmdline --autostart)" = ran ] || fail "UID_MIN from login.defs not honoured"
 rm "$T/login.defs"

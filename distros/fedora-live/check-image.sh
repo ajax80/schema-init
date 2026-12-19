@@ -28,6 +28,22 @@ if mid.exists() and re.fullmatch(r"[0-9a-f]{32}", mid.read_text().strip()):
 svc = services / "machine-id.svc"
 if not svc.is_file() or "dep=machine-id" not in (services / "dbus.svc").read_text().splitlines():
     sys.exit("dbus does not wait for machine-id.svc")
+for name in ("boot/schema-init/first-account", "var/lib/schema-init/first-account"):
+    if (root / name).exists():
+        sys.exit(name + ": the image carries a first-account ticket")
+units = root / "etc/systemd/system"
+for name in ("schema-first-account-gate.service", "plasma-setup.service.d/50-schema-first-account.conf",
+             "display-manager.service.d/50-schema-first-account.conf"):
+    if not (units / name).is_file():
+        sys.exit("missing " + name)
+if not (units / "multi-user.target.wants/schema-first-account-gate.service").is_symlink():
+    sys.exit("schema-first-account-gate.service is not enabled")
+for name in ("schema-first-account", "schema-image-finish"):
+    if not (root / "usr/libexec/schema-init" / name).is_file():
+        sys.exit("missing " + name)
+ks = root / "usr/share/anaconda/interactive-defaults.ks"
+if not ks.is_file() or "/usr/libexec/schema-init/schema-image-finish" not in ks.read_text().splitlines():
+    sys.exit("interactive-defaults.ks does not run schema-image-finish")
 for name in ("sddm.svc", "plasmalogin.svc", "display-manager.svc"):
     if (services / name).exists():
         sys.exit("unexpected " + name)

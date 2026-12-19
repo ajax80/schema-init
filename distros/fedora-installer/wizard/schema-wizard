@@ -12,6 +12,10 @@ fi
 if [ "$1" = --autostart ]; then
     min=$(awk '$1 == "UID_MIN" { print $2 }' "${SCHEMA_LOGIN_DEFS:-/etc/login.defs}" 2>/dev/null)
     [ "${SCHEMA_UID:-$(id -u)}" -lt "${min:-1000}" ] && exit 0
+    # Installed from the live ISO: both flips were done in the image. The entry is
+    # skipped here, not deleted, because it is package-owned and would come back.
+    st="${SCHEMA_STAGE:-/var/lib/schema-init/wizard-stage.json}"
+    grep -q '"image": *true' "$st" 2>/dev/null && grep -q '"stage": *"R3_DONE"' "$st" && exit 0
     shift
 fi
 exec python3 /usr/libexec/schema-init/wizard/main.py "$@"

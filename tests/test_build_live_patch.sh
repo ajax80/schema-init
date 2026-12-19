@@ -43,7 +43,26 @@ echo done | tee "$state/firstboot.state" > "$state/dbus-flip.state"
 echo '{"stage":"R3_DONE","image":true}' > "$state/wizard-stage.json"
 touch "$svc/machine-id.svc"; echo dep=machine-id > "$svc/dbus.svc"
 echo uninitialized > "$tmp/etc/machine-id"
+sd=$tmp/etc/systemd/system
+mkdir -p "$sd"/{multi-user.target.wants,plasma-setup.service.d,display-manager.service.d} "$tmp/usr/libexec/schema-init" "$tmp/usr/share/anaconda" "$tmp/boot"
+touch "$sd/schema-first-account-gate.service" "$sd"/{plasma-setup,display-manager}.service.d/50-schema-first-account.conf
+ln -s ../schema-first-account-gate.service "$sd/multi-user.target.wants/"
+install -m 755 /dev/null "$tmp/usr/libexec/schema-init/schema-first-account"
+install -m 755 /dev/null "$tmp/usr/libexec/schema-init/schema-image-finish"
+printf '%%post\n/usr/libexec/schema-init/schema-image-finish\n%%end\n' > "$tmp/usr/share/anaconda/interactive-defaults.ks"
 "$live/check-image.sh" "$tmp"
+refuse() { if "$live/check-image.sh" "$tmp" 2>"$tmp/error"; then echo "accepted: $1"; exit 1; fi; grep -q "$1" "$tmp/error"; }
+for ticket in boot/schema-init var/lib/schema-init; do
+    mkdir -p "$tmp/$ticket"; touch "$tmp/$ticket/first-account"
+    refuse "first-account ticket"
+    rm "$tmp/$ticket/first-account"
+done
+mv "$sd/plasma-setup.service.d/50-schema-first-account.conf" "$tmp/held"
+refuse plasma-setup.service.d
+mv "$tmp/held" "$sd/plasma-setup.service.d/50-schema-first-account.conf"
+mv "$tmp/usr/share/anaconda/interactive-defaults.ks" "$tmp/held"
+refuse interactive-defaults
+mv "$tmp/held" "$tmp/usr/share/anaconda/interactive-defaults.ks"
 echo 0123456789abcdef0123456789abcdef > "$tmp/etc/machine-id"
 if "$live/check-image.sh" "$tmp" 2>"$tmp/error"; then exit 1; fi
 grep -q "baked in" "$tmp/error"
