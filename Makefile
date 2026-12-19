@@ -217,6 +217,7 @@ install-dbus-sp1: schema-dbus
 install-migrate: schema-udev schema-systemctl verify-rules-live schema-dbus
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(PREFIX)/libexec/schema-init
 	install -m 0755 distros/fedora-installer/migrate/schema-migrate.py $(DESTDIR)$(BINDIR)/schema-migrate
+	install -m 0755 scripts/schema-first-account $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-first-account
 	install -m 0755 schema-udev $(DESTDIR)$(BINDIR)/schema-udev
 	install -m 0755 schema-systemctl $(DESTDIR)$(BINDIR)/schema-systemctl
 	install -m 0755 distros/fedora-installer/schema-flip-apply.sh $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-flip-apply
@@ -338,6 +339,8 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_board_look.sh
 	sh tests/test_board_top.sh
 	sh tests/test_desktop_groups.sh
+	python3 tests/test_first_account.py
+	bash tests/test_first_account_launcher.sh
 	sh tests/test_machine_id.sh
 	sh tests/test_plasma_layout_heal.sh
 	sh tests/test_plasma_xdisplay.sh

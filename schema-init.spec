@@ -620,6 +620,7 @@ fi
 %{_libexecdir}/schema-init/schema-sysctl-apply
 %{_libexecdir}/schema-init/schema-binfmt-apply
 %{_libexecdir}/schema-init/schema-udevd-launch
+%{_libexecdir}/schema-init/schema-first-account
 %{_libexecdir}/schema-init/schema-mount-fstab
 %{_libexecdir}/schema-init/schema-machine-id
 %{_libexecdir}/schema-init/schema-desktop-groups.sh
