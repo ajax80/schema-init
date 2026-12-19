@@ -93,9 +93,14 @@ def command(*args):
 
 def filesystem():
     require((ROOT / "boot").stat().st_dev != ROOT.stat().st_dev, "/boot must be a separate filesystem")
-    uuid = command("findmnt", "-nro", "UUID", "-T", "/")
+    # From the disk, not findmnt's UUID column: that asks the udev database, which
+    # knows nothing yet about a filesystem the installer has just made.
+    def probe(*where):
+        return command("blkid", "-p", "-o", "value", "-s", "UUID", command("findmnt", "-nvro", "SOURCE", *where))
+
+    uuid = probe("-T", "/")
     require(re.fullmatch(r"[a-fA-F0-9-]+", uuid), "cannot identify root filesystem")
-    boot_uuid = command("findmnt", "-nro", "UUID", "-M", "/boot")
+    boot_uuid = probe("-M", "/boot")
     require(re.fullmatch(r"[a-fA-F0-9-]+", boot_uuid) and boot_uuid.lower() != uuid.lower(),
             "/boot must be mounted on its own filesystem")
     return uuid

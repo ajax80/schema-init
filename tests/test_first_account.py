@@ -217,8 +217,20 @@ class Account(unittest.TestCase):
             self.call("issue", False)
             self.assertFalse(self.tie.exists() or self.boot.exists())
 
+    def test_uuid_comes_from_the_disk(self):
+        # Right after mkfs the udev database still holds nothing: findmnt UUID is empty.
+        disk = {"/dev/vda3": "AB-12", "/dev/vda2": "cd-34"}
+        def command(*a):
+            if a[0] == "findmnt":
+                return "" if "UUID" in a else "/dev/vda2" if a[-1] == "/boot" else "/dev/vda3"
+            self.assertEqual(a[:2], ("blkid", "-p"))
+            return disk[a[-1]]
+        with patch.dict(self.g, filesystem=self.filesystem, command=command):
+            with patch.object(Path, "stat", side_effect=[unittest.mock.Mock(st_dev=1), unittest.mock.Mock(st_dev=2)]):
+                self.assertEqual(self.filesystem(), "AB-12")
+
     def test_boot_subvolume(self):
-        with patch.dict(self.g, filesystem=self.filesystem, command=unittest.mock.Mock(side_effect=["ab12", "ab12"])):
+        with patch.dict(self.g, filesystem=self.filesystem, command=lambda *a: "ab12"):
             with patch.object(Path, "stat", side_effect=[unittest.mock.Mock(st_dev=1), unittest.mock.Mock(st_dev=2)]):
                 with self.assertRaises(self.g["Refused"]):
                     self.filesystem()
