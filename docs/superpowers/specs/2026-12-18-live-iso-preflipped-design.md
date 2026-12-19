@@ -325,57 +325,77 @@ first boot: its boot utility tells the display manager to log in the
 user has no password, and a shipped polkit rule lets it create administrators.
 Its login is therefore a privileged operation.
 
-**The ticket.** "No accounts found" never opens setup. A one-time ticket does.
-It has two halves holding the same random nonce, written only by the installer's
-post-install script on the target. Both are root-owned, mode 0600:
+**The ticket.** "No accounts found" never opens setup. A one-time ticket does,
+written only by the installer's post-install script on the target. Both files are
+root-owned, mode 0600, in a root 0700 directory:
 
-- `/var/lib/schema-init/first-account/ticket`: nonce and root filesystem UUID
-- `/boot/schema-init/first-account`: the nonce
+- `/boot/schema-init/first-account`: a random nonce and the **state**. This is the
+  only authority on what may still happen.
+- `/var/lib/schema-init/first-account`: the same nonce and the root filesystem
+  UUID. It ties the root to the ticket and never carries state.
 
-The `/boot` half sits outside a root snapshot, so rolling root back cannot revive
-a used ticket. The issuer writes no ticket if `/boot` is not its own filesystem.
-**Boundary:** state on the disk cannot defeat a clone or rollback of the whole
-disk, and we don't claim it does. `check-image.sh` refuses an image with either
-half.
+`/boot` sits outside a root snapshot, so restoring root at any point cannot bring
+back a spent step. **Boundary:** nothing on the disk can defeat a clone or
+rollback of the whole disk, or of `/boot` itself, and we don't claim it does.
+`check-image.sh` refuses an image that carries either file.
 
-**One helper, `schema-first-account`, owns every transition** and takes a lock.
-Its directory is root 0700. It refuses symlinks, renames without replacing, and
-fsyncs file and directory before going on.
+**One helper, `schema-first-account`, owns every transition** and takes a lock. It
+refuses symlinks. Each state change is a new file, fsynced, renamed over the old
+one, then a directory fsync, and it is durable *before* the step it allows runs.
+States only move down this table:
 
-| State | On disk | schema-init boot | stock boot |
-|---|---|---|---|
-| none | no ticket | normal login, never setup | setup refused |
-| issued | both halves match | claim, then setup | claim, then setup |
-| claimed | root half renamed, `/boot` half gone | see below | refused |
-| retry | `claimed` plus `stock-attempt` | stop with a message | setup once, then refused |
-| complete | `claimed` plus verified success | delete state, normal login | delete state, normal login |
+| `/boot` state | schema-init boot | stock boot |
+|---|---|---|
+| `issued` | write `claimed`, run setup | write `stock-used`, run setup |
+| `claimed` | interrupted, see below | refuse |
+| `stock-ready` | stop with a message | write `stock-used`, run setup |
+| `stock-used` | stop with a message | refuse |
+| file absent | never setup | refuse |
 
-Setup also needs no account with uid 1000-64999, no `/etc/plasma-setup-done`, no
-`user.conf`, and no `rd.live.image`. The claim removes the `/boot` half first,
-then renames the root half, then setup starts. Any mismatch or leftover is a
-refusal, logged with its reason. While a ticket exists in any state, the
-launcher's fallbacks (`user.conf`, first uid, the `user` default) are off.
+**Verified success is checked first**, in every state and on both entries. It
+deletes the `/boot` file, then the root file, and login goes on as normal.
 
-**Stock side.** A drop-in on Fedora's `plasma-setup.service` runs the same helper
-as `ExecCondition`, so picking the stock entry by hand can't go around it.
+Running setup also needs a matching nonce and UUID, no account with uid
+1000-64999, no `/etc/plasma-setup-done`, no `user.conf`, and no `rd.live.image`.
+Anything else is a refusal, logged with its reason. While either file exists, the
+launcher's fallbacks (`user.conf`, first uid, the `user` default) are off. A root
+file alone, without success, stops with a message.
 
-**Success** needs all of: a regular root-owned done flag; exactly one new
-account, with a home, a valid shell, wheel membership and an unlocked non-empty
-password. After the setup session the launcher kills everything left under the
-setup user and confirms it is gone, then records completion and reboots once.
-Success first seen on a later boot just cleans up and logs in. Credentials are
-never logged.
+**Stock side.** `schema-first-account-gate.service` runs on every stock boot,
+before `plasma-setup.service` and `display-manager.service`, after `/boot` is
+mounted. An `ExecCondition` on Fedora's unit is not enough: that unit's own
+conditions skip it once the done flag exists, and its boot utility leaves an
+autologin file that would still log in the setup user after a refusal. So the gate:
 
-**Interrupted setup.** The launcher knows its own claim by boot ID, so a service
-restart is not mistaken for a power cut.
+1. deletes `99-plasma-setup.conf` from `/etc/plasmalogin.conf.d` and
+   `/etc/sddm.conf.d`
+2. applies the table
+3. creates `/run/schema-init/first-account-allow` only when setup may run
 
-- *No account was created and no done flag:* it records `stock-attempt`, then
-  sets `next_entry` to the stock entry, reads it back and reboots. Once only,
-  and not if a `next_entry` is already set.
+A drop-in gives `plasma-setup.service` a `ConditionPathExists=` on that file. If
+the gate fails, setup stays shut. If the deletion fails, the gate stops the
+display manager from starting. Only image installs get the gate.
+
+**If no ticket can be issued** (for instance `/boot` is not its own filesystem),
+the post-install script removes the gate and leaves the stock entry as default.
+That is plain Fedora, with Fedora's own setup, and schema-init one menu line away.
+
+**Success** needs all of: a regular root-owned done flag; exactly one account with
+uid 1000-64999, with a home, a valid shell, wheel membership and an unlocked
+non-empty password. After the setup session the launcher kills everything left
+under the setup user and confirms it is gone, then records completion and reboots
+once. If success is first seen on a later boot, it cleans up and logs in.
+Credentials are never logged.
+
+**Interrupted setup** on a schema-init boot. The launcher records its boot ID in
+`/run`, so a service restart is not mistaken for a power cut.
+
+- *No account and no done flag:* it sets `next_entry` to the stock entry, reads it
+  back, writes `stock-ready` and reboots. If a different `next_entry` is already
+  set, it stops instead.
 - *Anything else* (a partial account, a done flag without a valid account, a
-  failed write, a spent attempt): no reboot and no login. The console explains
-  what happened and how to recover. Nothing personal is on the disk yet, so
-  reinstalling is the documented way out.
+  failed write): no reboot and no login. The console explains what happened.
+  Nothing personal is on the disk yet, so reinstalling is the documented way out.
 
 **Default entry.** The same post-install script sets `saved_entry` to the schema
 entry that twins the installed kernel, not a lexical newest and never rescue.
@@ -392,7 +412,9 @@ icon. If it can't be made to work, the stock-entry note in section 4 applies.
 **Tests.** Each refusal condition on its own; a crash between every pair of
 writes; two launchers at once; a stale `user.conf`; a stock boot in every state; a
 wrong UUID or nonce; `/boot` missing; a restored root snapshot; a partial
-account; a second boot after success. Then the
+account; a second boot after success; a root snapshot taken in each state and
+restored in every later one, completion included; a leftover autologin file on a
+refused stock boot; a gate that fails. Then the
 full path on F44 and F45: icon install, reboot, setup, reboot, desktop.
 
 ### 6. Verification (the gate before upload)
