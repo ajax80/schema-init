@@ -1,12 +1,15 @@
 # systemd-tmpfiles-setup's job. Without /tmp/.X11-unix kwin makes no X socket, and
 # Anaconda's browser is an X11 client. No --remove: other services are already
 # starting. /run/nologin would refuse every non-root login; /dev is PID 1's.
+# /etc/resolv.conf would be linked to systemd-resolved's stub, which nothing here
+# writes: no DNS at all, whenever this runs after resolv-unstub.
 name=tmpfiles
 exec=/usr/bin/systemd-tmpfiles
 args=--create
 args=--boot
 args=--exclude-prefix=/dev
 args=--exclude-prefix=/run/nologin
+args=--exclude-prefix=/etc/resolv.conf
 oneshot=1
 needs_root=1
 critical=0

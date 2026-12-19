@@ -35,6 +35,8 @@ if not (services / "tmpfiles.svc").is_file() or "dep=tmpfiles" not in (services 
     sys.exit("the desktop does not wait for tmpfiles.svc: no /tmp/.X11-unix, no X11 apps, no installer window")
 if (root / "usr/lib/systemd/system/webui-cockpit-ws.service").exists() and not (services / "webui-cockpit-ws.svc").is_file():
     sys.exit("missing webui-cockpit-ws.svc: the installer would never open")
+if "args=--exclude-prefix=/etc/resolv.conf" not in (services / "tmpfiles.svc").read_text().splitlines():
+    sys.exit("tmpfiles.svc would link resolv.conf to systemd-resolved: no DNS")
 units = root / "etc/systemd/system"
 for name in ("schema-first-account-gate.service", "plasma-setup.service.d/50-schema-first-account.conf",
              "display-manager.service.d/50-schema-first-account.conf"):

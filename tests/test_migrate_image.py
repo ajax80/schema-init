@@ -172,6 +172,7 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
             check(unit, "dep=livesys" in (services / (unit + ".svc")).read_text().splitlines())
         tmpf = (services / "tmpfiles.svc").read_text().splitlines()
         check("boot-time tmpfiles", "args=--boot" in tmpf and "args=--exclude-prefix=/run/nologin" in tmpf
+              and "args=--exclude-prefix=/etc/resolv.conf" in tmpf
               and {"dep=mount-fstab", "dep=machine-id"} <= set(tmpf))
         check("desktop waits for /tmp/.X11-unix", "dep=tmpfiles" in (services / "plasma-autologin.svc").read_text().splitlines())
         check("flips", flips == ["arm", "confirm", "dbus-arm", "dbus-confirm"])
