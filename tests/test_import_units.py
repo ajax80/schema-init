@@ -1663,6 +1663,36 @@ check("... not for a ConfigurationDirectory= alone (root's anyway)", "dir_owner"
 _ls = lambda body: si.unit_to_svc("ls", si.parse_unit("[Unit]\nDescription=x\n" + body))
 check("RemainAfterExit=yes on a oneshot: kept as is, no warning",
       "RemainAfterExit" not in _ls("[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n"))
+# akmods-shutdown: the whole job is its ExecStop= (#702)
+_ak = ("[Unit]\nBefore=shutdown.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+       "ExecStart=/bin/true\nExecStop=-/bin/false\n%s[Install]\nWantedBy=multi-user.target\n")
+_aks = _ls(_ak % "TimeoutStopSec=5min\n")
+check("RemainAfterExit oneshot: remain_after_exit=1 + exec_stop in system mode, no warning",
+      "oneshot=1\nremain_after_exit=1\n" in _aks and "exec_stop=-/bin/false\n" in _aks
+      and "stop_timeout_sec=300\n" in _aks and "not run" not in _aks)
+check("RemainAfterExit oneshot: no TimeoutStopSec= -> systemd's 90 s", "stop_timeout_sec=90\n" in _ls(_ak % ""))
+check("RemainAfterExit oneshot without ExecStop: no stop timeout written",
+      "remain_after_exit=1\n" in _ls("[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n")
+      and "stop_timeout_sec" not in _ls("[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n"))
+check("oneshot without RemainAfterExit: ExecStop still only warned about",
+      "exec_stop" not in _ls(_ak.replace("RemainAfterExit=yes\n", "") % "")
+      and "not enforced: ExecStop" in _ls(_ak.replace("RemainAfterExit=yes\n", "") % ""))
+_akp = lambda pre, idl: _ls((_ak % "").replace("ExecStart=", idl + "ExecStart=" + pre))
+check("ExecStart=+ with User=: ExecStop would run as root, dropped with a warning",
+      "exec_stop=" not in _akp("+", "User=nobody\n") and "not enforced: ExecStop" in _akp("+", "User=nobody\n")
+      and "exec_stop=" not in _akp("!", "Group=nobody\n") and "exec_stop=" not in _akp("+", "DynamicUser=yes\n"))
+check("ExecStart=+ without another identity, or User= without +: ExecStop kept",
+      "exec_stop=" in _akp("+", "") and "exec_stop=" in _akp("+", "User=root\n")
+      and "exec_stop=" in _akp("", "User=nobody\n"))
+_akl = _ls(_ak.replace("ExecStop=-/bin/false", "ExecStop=/bin/false " + "x" * 520) % "")
+check("ExecStop= over the line limit: dropped with a warning, unit still imported",
+      "\nexec_stop=" not in _akl and "remain_after_exit=1\n" in _akl and "ExecStop" in _akl)
+_akv = _ls(_ak.replace("ExecStop=-/bin/false", "ExecStop=/bin/false --config ${FOO_CONF} down") % "")
+check("ExecStop= with an unresolved variable: dropped with a warning, not run short",
+      "\nexec_stop=" not in _akv and "not enforced: ExecStop" in _akv)
+_akt = si.timer_to_svc("t", si.parse_unit("[Timer]\nOnCalendar=daily\n"), si.parse_unit(_ak % ""))
+check("timer-started RemainAfterExit unit: not kept active, ExecStop only warned about",
+      "remain_after_exit" not in _akt and "exec_stop" not in _akt and "not enforced: ExecStop" in _akt)
 check("RemainAfterExit=yes on Type=forking: warned",
       "not enforced: RemainAfterExit" in _ls("[Service]\nType=forking\nPIDFile=/run/x.pid\n"
                                             "RemainAfterExit=yes\nExecStart=/bin/x\n"))

@@ -20,6 +20,7 @@ engine_paths_t engine_paths = {
 
 int engine_reload_integrity = 1;
 int engine_reload_allow_empty = 0;
+uint64_t engine_shut_hold_ms = UINT64_MAX;
 
 void engine_hook_noop(void) {}
 void engine_hook_outcome_none(int idx, int outcome) { (void)idx; (void)outcome; }

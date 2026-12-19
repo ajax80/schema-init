@@ -24,7 +24,7 @@ const char *const svc_keys[] = {
     "pids_max", "priority", "private_devices", "private_network", "private_tmp",
     "protect_control_groups", "protect_home", "protect_hostname", "protect_kernel_modules", "protect_kernel_tunables",
     "protect_system", "randomized_delay_sec", "ready_bus_name", "ready_path", "ready_poll_hz",
-    "reload_signal", "restart", "restart_prevent_exit_status", "restart_sec", "restrict_namespaces",
+    "reload_signal", "remain_after_exit", "restart", "restart_prevent_exit_status", "restart_sec", "restrict_namespaces",
     "restrict_realtime", "restrict_suid_sgid", "runtime_dir", "runtime_dir_mode", "rw_path",
     "sc.count", "sc.errnos", "sc.hash", "sc.mode", "sched_policy",
     "sched_priority", "socket_group", "socket_mode", "socket_user", "stable_secs", "stderr", "stdout",

@@ -435,6 +435,7 @@ int main(int argc, char **argv) {
     engine_paths.svc_fallback    = NULL;
     engine_paths.tag             = "schema-user";
     engine_reload_allow_empty    = 1;
+    engine_shut_hold_ms          = 15000;   /* schema-logind kills the session at 20 s */
     engine_reload_integrity      = 0;
     engine_paths.dynamic_users   = 0;
     service_dynamic_users        = 0;
@@ -464,6 +465,7 @@ int main(int argc, char **argv) {
     service_dynamic_users = 0;
     engine_reload_integrity      = 0;
     engine_reload_allow_empty    = 1;
+    engine_shut_hold_ms          = 15000;   /* schema-logind kills the session at 20 s */
     if (engine_mkdir_p(log_dir, 0700) == 0)
         service_log_dir = log_dir;
     else

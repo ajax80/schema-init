@@ -1059,6 +1059,9 @@ def _fold(name, what, tlines, tnotes, act_sections, svc_sections, known, unit):
     if len(tconds) + len(sconds) > 8:
         raise Skip("%d conditions across %s and service (limit 8)" % (len(tconds) + len(sconds), what))
     tlines = tlines + tconds
+    # waiting for its next start is its resting state, so it can't also stay active
+    svc_sections = dict(svc_sections, Service=[(k, v) for k, v in svc_sections.get("Service", [])
+                                               if k != "RemainAfterExit"])
     body = unit_to_svc(name, svc_sections, known=known, unit=unit)
     out = []
     for ln in body.splitlines():
@@ -2190,11 +2193,27 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
             lines.append("working_dir=%s%s" % (ign, d))
         else:
             wd_note = "dropped WorkingDirectory=%s" % wd
-    # user mode only: system units have always been stopped by SIGTERM alone,
-    # and a re-import must not change that. The runner drops to the service's
-    # user, so + and ! can't be honoured.
+    # user mode, and a oneshot that stays active: that one has no process, its
+    # ExecStop= is all its stop does (akmods-shutdown, #702). Other system units
+    # have always been stopped by SIGTERM alone, and a re-import must not change
+    # that. The runner drops to the service's user, so + and ! can't be honoured.
+    rae = _get_last(svc, "RemainAfterExit").lower() in _TRUE
+    remain = rae and stype == "oneshot" and sock is None
     stop_warns = []
-    if _USER:
+    # ExecStart=+/! runs as root and the .svc drops User= for the whole service,
+    # but systemd still gives ExecStop= that user: never run it as root instead
+    lead = execstart.strip()
+    pfx = lead[:len(lead) - len(lead.lstrip(_EXEC_PREFIX))]
+    privileged = "+" in pfx or ("!" in pfx and "!!" not in pfx)
+    if (remain and privileged and not _USER
+            and ((_get_last(svc, "User") or "root") != "root" or (_get_last(svc, "Group") or "root") != "root"
+                 or _get_last(svc, "DynamicUser").lower() in _TRUE)):
+        for key in ("ExecStop", "ExecStopPost"):
+            for v in _get_all(svc, key):
+                if v.strip():
+                    stop_warns.append("%s=%s not run: it would run as root, not as the unit's own user; "
+                                      "not enforced: %s" % (key, v.strip(), key))
+    elif _USER or remain:
         for key, out_key in (("ExecStop", "exec_stop"), ("ExecStopPost", "exec_stop_post")):
             try:
                 stops = _exec_pre(svc, unit or name, key, "-")
@@ -2207,12 +2226,21 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
                 if any("$MAINPID" in w or "${MAINPID}" in w for w in pa):
                     stop_warns.append("%s dropped: $MAINPID has no equivalent" % shown)
                     continue
-                pa, _ = _expand_argv(pa, env_map)
+                pa, lost = _expand_argv(pa, env_map)
+                # a variable from EnvironmentFile=: the runner has no such
+                # environment, and the command minus a word is another command
+                if lost and not _USER:
+                    stop_warns.append("%s not run: a variable is not set by Environment=; not enforced: %s" % (shown, key))
+                    continue
                 if not pa or len(pa) > 32:
                     stop_warns.append("%s dropped: %s" % (shown, "empty after $VAR expansion"
                                                           if not pa else "more than 32 words"))
                     continue
-                lines.append("%s=%s%s" % (out_key, pre, " ".join(_cmd_quote(w) for w in pa)))
+                line = "%s=%s%s" % (out_key, pre, " ".join(_cmd_quote(w) for w in pa))
+                if len(line.encode()) > 511:
+                    stop_warns.append("%s... not run: over the 511-byte line limit; not enforced: %s" % (shown[:60], key))
+                    continue
+                lines.append(line)
 
     else:
         # SIGTERM alone, as above: said out loud, unless the command is that
@@ -2272,14 +2300,14 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
         if clash:
             life_warns.append("Conflicts=%s%s: starting one doesn't stop the other; not enforced: Conflicts"
                               % (" ".join(clash), " (on its .socket)" if src else ""))
-    # a finished oneshot stays done here and its dependents go on: what
-    # RemainAfterExit=yes keeps. Any other type: its exit is supervised as usual
-    rae = _get_last(svc, "RemainAfterExit").lower() in _TRUE
+    # any other type than oneshot: its exit is supervised as usual
     if rae and stype != "oneshot":
         life_warns.append("RemainAfterExit=yes on Type=%s: the main process's exit is supervised (restart=, "
                      "recovery), not left active; not enforced: RemainAfterExit" % (stype or "simple"))
     if stype == "oneshot":
         lines.append("oneshot=1")
+        if remain:
+            lines.append("remain_after_exit=1")
     elif stype in ("notify", "notify-reload"):
         lines.append("notify=1")
         # main_pid_notify: user mode only, like exec_stop: a system re-import
@@ -2354,10 +2382,7 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
     named_user = user = _get_last(svc, "User")
     # ExecStart=! / + run the main process as root whatever User= says (F44 GA
     # chrony: User=chrony + ExecStart=!, the daemon drops privileges itself)
-    lead = execstart.strip()
-    pfx = lead[:len(lead) - len(lead.lstrip(_EXEC_PREFIX))]
     # (!! is only the fallback for kernels without ambient caps; F44 has them)
-    privileged = "+" in pfx or ("!" in pfx and "!!" not in pfx)
     if privileged:
         user = ""
     amb, amb_warns = _ambient_caps(svc)
@@ -2569,7 +2594,11 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
             if st is None:
                 warns.append("StopTimeout=%s unrecognised, podman's 10 s assumed" % raw)
                 st = 10
-        # only user mode runs exec_stop at all (see above)
+        # systemd's default TimeoutStopSec=: the stop command is the unit's real
+        # work. Less for a user's: schema-logind ends the session after 20 s
+        if remain and any(ln.startswith(("exec_stop=", "exec_stop_post=")) for ln in lines):
+            st = max(st or 0, 10 if _USER else 85)
+        # user mode runs exec_stop on every service (see above)
         for k in ("ExecStop", "ExecStopPost") if _USER else ():
             for v in _get_all(svc, k):
                 toks = v.split()

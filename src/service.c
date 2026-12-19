@@ -1777,7 +1777,9 @@ static void svc_supp_groups_or_die(const service_t *svc) {
     free(g);
 }
 
-static void svc_runner_child(const service_t *svc, const char *what) {
+static void svc_resolve_user_or_die(service_t *svc);
+
+static void svc_runner_child(service_t *svc, const char *what) {
     service_reset_child_sigmask();
     setsid();
     int null_fd = open("/dev/null", O_RDONLY);
@@ -1789,7 +1791,14 @@ static void svc_runner_child(const service_t *svc, const char *what) {
     /* after the log: PID 1's own files keep PID 1's modes */
     if (svc->umask_val >= 0) umask((mode_t)svc->umask_val);
     syscall(SYS_close_range, 3, ~0U, 0);
-    svc_runner_netns(svc, what);
+    /* PID 1's copy keeps uid 0 for a user= that appeared after the load: the
+     * main process looked it up in its own child. Before the netns, lookups
+     * may need the network */
+    svc_resolve_user_or_die(svc);
+    /* a remain_after_exit oneshot's stop commands are its own work, under its
+     * whole sandbox; a daemon's talk to it from outside */
+    int own = (svc->flags & SVC_REMAIN) != 0;
+    if (!own) svc_runner_netns(svc, what);
     svc_sched_or_die(svc);
     svc_make_exec_dirs(svc, 0);
     svc_apply_env(svc, NULL, 0);
@@ -1798,13 +1807,14 @@ static void svc_runner_child(const service_t *svc, const char *what) {
     gid_t sgid = svc->run_gid;
     svc_resolve_group_or_die(svc, &sgid, gwhat);
     /* the runner reaches $STATE_DIRECTORY through the same private binds */
-    if (svc->dynamic_user && geteuid() == 0 && service_private_binds(svc) != 0) {
+    if (own && service_apply_hardening(svc) != 0) _exit(126);
+    if (!own && svc->dynamic_user && geteuid() == 0 && service_private_binds(svc) != 0) {
         dprintf(2, "[schema-init] HARDENING FAILED for %s: %sdynamic_user private dirs: %d\n", svc->name, gwhat, errno);
         _exit(126);
     }
     /* exec_stop/exec_reload are confined like the main process, as in systemd */
     uint64_t bdrop = ns_kernel_cap_drop(svc->ns_kernel) | (svc->cap_bound_set ? svc->cap_bound_drop : 0);
-    if (bdrop && drop_bounding(bdrop) != 0) {
+    if (!own && bdrop && drop_bounding(bdrop) != 0) {
         dprintf(2, "[schema-init] HARDENING FAILED for %s: %s: bounding set: %d\n", svc->name, what, errno);
         _exit(126);
     }
@@ -1820,7 +1830,21 @@ static void svc_runner_child(const service_t *svc, const char *what) {
             _exit(126);
         }
         svc_supp_groups_or_die(svc);
-        if (setgid(sgid) != 0 || (svc->run_uid && setuid(svc->run_uid) != 0)) {
+        if (setgid(sgid) != 0) {
+            dprintf(2, "[schema-init] UID DROP FAILED for %s: %s: %d\n", svc->name, what, errno);
+            _exit(126);
+        }
+    }
+    const char *lstep = "";
+    if (own && service_landlock_on(svc) &&
+        apply_landlock(svc->landlock, svc->landlock_rw, svc->landlock_count,
+                       svc->landlock_tcp_n, svc->landlock_tcp, &lstep) != 0) {
+        dprintf(2, "[schema-init] HARDENING FAILED for %s: %s: landlock: %s: %d\n", svc->name, what, lstep, errno);
+        _exit(126);
+    }
+    if (svc->run_uid) {
+        const char *step = "";
+        if (setuid(svc->run_uid) != 0) {
             dprintf(2, "[schema-init] UID DROP FAILED for %s: %s: %d\n", svc->name, what, errno);
             _exit(126);
         }
@@ -1832,7 +1856,7 @@ static void svc_runner_child(const service_t *svc, const char *what) {
     svc_chdir(svc, WD_STOP);
 }
 
-pid_t service_stop_spawn(const service_t *svc, int phase) {
+pid_t service_stop_spawn(service_t *svc, int phase) {
     pid_t pid = fork();
     if (pid != 0) return pid;
     svc_runner_child(svc, "stop commands");
@@ -1863,7 +1887,7 @@ static char *svc_subst_mainpid(const char *c, const char *pid) {
     return o;
 }
 
-pid_t service_reload_spawn(const service_t *svc, pid_t mainpid) {
+pid_t service_reload_spawn(service_t *svc, pid_t mainpid) {
     pid_t pid = fork();
     if (pid != 0) return pid;
     svc_runner_child(svc, "exec_reload");
@@ -1929,6 +1953,7 @@ int service_spawn(service_t *svc) {
     svc->ready_path_verified = 0;
     svc->ready_watched = 0;
     svc->ctl_killed = 0;
+    svc->active_exited = 0;
     svc->excise_reason = EXC_NONE;   /* the reason belongs to the run that was excised */
     svc->bind_died_at.tv_sec = svc->bind_died_at.tv_nsec = 0;
     svc->ready_stale_ino = 0;
@@ -3240,6 +3265,7 @@ static int dropin_flag(service_t *svc, const char *key, const char *val) {
         { "critical", SVC_CRITICAL }, { "no_restart", SVC_NO_RESTART },
         { "persistent", SVC_TIMER_PERSIST }, { "stop_first", SVC_STOP_FIRST },
         { "main_pid_notify", SVC_MAIN_PID_NOTIFY },
+        { "remain_after_exit", SVC_REMAIN },
     };
     for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) {
         if (strcmp(key, f[i].key) != 0) continue;
@@ -3890,6 +3916,8 @@ static int svc_parse_line(service_t *svc, struct parse_ctx *pc, char *line, cons
         svc->flags |= SVC_STOP_FIRST;
     else if (strcmp(line, "main_pid_notify") == 0 && atoi(val))
         svc->flags |= SVC_MAIN_PID_NOTIFY;
+    else if (strcmp(line, "remain_after_exit") == 0 && atoi(val))
+        svc->flags |= SVC_REMAIN;
     else if (strcmp(line, "stable_secs") == 0 && (atoi(val) > 0 || strcmp(val, "0") == 0))
         svc->stable_secs = atoi(val);
     else if (strcmp(line, "oom_score_adj") == 0) {
@@ -4427,6 +4455,14 @@ static int svc_finalize(service_t *svc, struct parse_ctx *pc, const char *path) 
         fprintf(stderr, "[schema-init] WARN: '%s' persistent=1 needs on_calendar "
                 "— ignoring (catch-up only applies to calendar timers)\n", svc->name);
         svc->flags &= ~SVC_TIMER_PERSIST;
+    }
+
+    /* a timer, path or socket service waits in PERFECT to be started again */
+    if ((svc->flags & SVC_REMAIN) &&
+        (!(svc->flags & SVC_ONESHOT) || (svc->flags & (SVC_TIMER | SVC_PATH)) || svc->listen_count)) {
+        fprintf(stderr, "[schema-init] WARN: '%s' remain_after_exit=1 needs a plain oneshot=1 "
+                "(no timer, watch_path or listen) — ignoring\n", svc->name);
+        svc->flags &= ~SVC_REMAIN;
     }
 
     /* default start timeout: protect oneshots (but not timers, which may

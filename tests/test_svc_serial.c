@@ -251,6 +251,26 @@ static void test_bounding_caps_only_when_set(void) {
     printf("ok test_bounding_caps_only_when_set\n");
 }
 
+static void test_remain_only_when_set(void) {
+    static service_t a, b;
+    char l[512];
+    load("x.svc", "name=x\nexec=/usr/bin/true\noneshot=1\n", &a);
+    load("x.svc", "name=x\nexec=/usr/bin/true\noneshot=1\nremain_after_exit=1\n", &b);
+    char *ta = ser(&a), *tb = ser(&b);
+    assert(!strstr(ta, "x.remain_after_exit"));
+    assert(line_of(tb, "x.remain_after_exit=", l, sizeof l) && !strcmp(l, "x.remain_after_exit=1"));
+    free(ta); free(tb);
+    /* ignored where PERFECT means "waiting", and on a daemon */
+    const char *no[] = { "", "oneshot=1\non_boot_sec=5\n", "oneshot=1\nwatch_path=exists:/x\n" };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) {
+        char body[128];
+        snprintf(body, sizeof body, "name=x\nexec=/usr/bin/true\nremain_after_exit=1\n%s", no[i]);
+        load("x.svc", body, &b);
+        assert(!(b.flags & SVC_REMAIN));
+    }
+    printf("ok test_remain_only_when_set\n");
+}
+
 /* stdout=, stderr=, ignore_sigpipe=, keyring_mode=: written only off their default,
  * parsed back to the same; a bad value refuses the load */
 static void test_stdio_keyring(void) {
@@ -316,6 +336,7 @@ int main(void) {
     test_order_lines();
     test_dir_owner_only_when_set();
     test_bounding_caps_only_when_set();
+    test_remain_only_when_set();
     test_stdio_keyring();
     test_args_change();
     test_exec_pre_change();
