@@ -361,20 +361,26 @@ Anything else is a refusal, logged with its reason. While either file exists, th
 launcher's fallbacks (`user.conf`, first uid, the `user` default) are off. A root
 file alone, without success, stops with a message.
 
-**Stock side.** `schema-first-account-gate.service` runs on every stock boot,
-before `plasma-setup.service` and `display-manager.service`, after `/boot` is
-mounted. An `ExecCondition` on Fedora's unit is not enough: that unit's own
-conditions skip it once the done flag exists, and its boot utility leaves an
-autologin file that would still log in the setup user after a refusal. So the gate:
+**Stock side.** Two things could let the setup user in: Fedora's
+`plasma-setup.service`, and the autologin file its boot utility leaves in
+`/etc/plasmalogin.conf.d` or `/etc/sddm.conf.d` (`99-plasma-setup.conf`). Each
+needs its own single-use pass, and using a pass destroys it, so restarting either
+service in the same boot is refused.
 
-1. deletes `99-plasma-setup.conf` from `/etc/plasmalogin.conf.d` and
-   `/etc/sddm.conf.d`
-2. applies the table
-3. creates `/run/schema-init/first-account-allow` only when setup may run
+- `schema-first-account-gate.service` runs on every stock boot, after `/boot` is
+  mounted and before both. It applies the table. When setup may run, it writes the
+  new state first, then creates `setup` and `login` in `/run/schema-init/first-account/`
+  (root 0700).
+- `plasma-setup.service` gets a drop-in, `ExecCondition=/usr/bin/rm <setup pass>`.
+  Without `-f`, a missing pass fails, and the unit is skipped.
+- The display manager gets a drop-in, `ExecStartPre=schema-first-account stock-dm`.
+  It consumes the `login` pass and leaves the autologin files alone. With no pass,
+  it deletes them. If it can do neither, the display manager does not start.
 
-A drop-in gives `plasma-setup.service` a `ConditionPathExists=` on that file. If
-the gate fails, setup stays shut. If the deletion fails, the gate stops the
-display manager from starting. Only image installs get the gate.
+Nothing here depends on the gate succeeding: no gate means no passes. After a
+finished setup, a display manager restart shows the login screen. Root can undo
+any of this by hand; that is not a boundary we defend. Only image installs get
+these units.
 
 **If no ticket can be issued** (for instance `/boot` is not its own filesystem),
 the post-install script removes the gate and leaves the stock entry as default.
@@ -414,7 +420,8 @@ writes; two launchers at once; a stale `user.conf`; a stock boot in every state;
 wrong UUID or nonce; `/boot` missing; a restored root snapshot; a partial
 account; a second boot after success; a root snapshot taken in each state and
 restored in every later one, completion included; a leftover autologin file on a
-refused stock boot; a gate that fails. Then the
+refused stock boot; a gate that fails; in one stock boot, restarting the gate,
+`plasma-setup.service` and the display manager, each before and after setup ends. Then the
 full path on F44 and F45: icon install, reboot, setup, reboot, desktop.
 
 ### 6. Verification (the gate before upload)
