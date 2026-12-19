@@ -36,6 +36,9 @@ extern int engine_reload_integrity;
 /* 1 = a reload to zero services is adopted. PID 1 refuses it (an empty
  * config there is a broken box); a user with nothing enabled is normal. */
 extern int engine_reload_allow_empty;
+/* how long into a shutdown a remain_after_exit stop command may keep what it
+ * depends on up; each one's own stop_timeout_sec= still bounds it */
+extern uint64_t engine_shut_hold_ms;
 
 typedef struct {
     void (*loop_pressure)(int psi_fired);

@@ -47,10 +47,26 @@ one mid 'dep=base\n'
 daemon top 'dep=mid\n'
 # a long stop command keeps what it depends on up, past the 12 s after which
 # shutdown stops waiting for the order (akmods builds for minutes)
+# ...also through a daemon (lmid) and a oneshot still waiting its turn (wait)
 daemon lbase
-one long 'dep=lbase\nstop_timeout_sec=30\n'; sed -i "s|^exec_stop=.*|exec_stop=/bin/sh -c \"$T/sl 14; echo long.stop >> $T/log\"|" "$S/long.svc"
+daemon lmid 'dep=lbase\n'
+one wait 'dep=lbase\n'
+one long 'dep=lmid\ndep=wait\nstop_timeout_sec=30\n'; sed -i "s|^exec_stop=.*|exec_stop=/bin/sh -c \"$T/sl 13; echo long.stop >> $T/log\"|" "$S/long.svc"
 # a hung stop command is bounded, and its post still runs
 one hung 'stop_timeout_sec=2\n'; sed -i "s|^exec_stop=.*|exec_stop=$T/sl 100|" "$S/hung.svc"
+# bind=: follows its bound though it has no process
+daemon pod
+one bset 'bind=pod\n'
+# killed half way is not finished
+one half; sed -i "s|^args=echo.*|args=echo half.start >> $T/log; exec $T/sl 50|" "$S/half.svc"
+# its stop command is still running when it is evicted
+one ev 'stop_timeout_sec=2\n'; sed -i "s|^exec_stop=.*|exec_stop=$T/sl 60|" "$S/ev.svc"
+# the key goes away, or arrives, with a reload
+one was
+one gain; sed -i '/^remain_after_exit/d' "$S/gain.svc"
+# finishes during shutdown: the second run waits for its dependent's stop
+one fin; sed -i "s|^args=echo.*|args=echo fin.start >> $T/log; [ -e $T/fin.hold ] \|\| exit 0; while [ ! -e $T/fin.go ]; do sleep 0.1; done|" "$S/fin.svc"
+daemon finh "dep=fin\nexec_stop=/bin/sh -c \"touch $T/fin.go; sleep 1\"\n"
 chmod 600 "$S"/*.svc
 
 ./schema-user > "$T/out" 2>&1 &
@@ -77,19 +93,45 @@ ctl status r | grep -q 'active (exited)' && fail "r still active after stop"
 ctl stop r > /dev/null; sleep 0.5
 [ "$(n r.stop)" = 2 ] || fail "a second stop ran exec_stop again"
 
+# bind=
+until_ok '[ "$(state pod)" = FUNDAMENTAL ] && [ "$(state bset)" = PERFECT ]' || fail "pod/bset not up"
+ctl stop pod > /dev/null
+until_ok '[ "$(n bset.post)" = 1 ]' || fail "bset's stop commands did not follow its bound"
+[ "$(state bset)" = EXCISED ] || fail "bset after pod stopped: $(state bset)"
+ctl start pod > /dev/null
+until_ok '[ "$(n bset.start)" = 2 ] && [ "$(state bset)" = PERFECT ]' || fail "bset did not come back with pod"
+
+# a signal is not a finished run
+kill -TERM "$(ctl status half | sed -n '1s/.*pid=\([0-9]*\).*/\1/p')"
+until_ok '[ "$(ctl status half | sed -n "1s/.*pid=\([0-9]*\).*/\1/p")" = 0 ]' || fail "half still running"
+ctl status half | grep -q 'active (exited)' && fail "a SIGTERMed oneshot reads as finished"
+ctl start half | grep -q queued || fail "a SIGTERMed oneshot can't be started again"
+
 # a reload keeps what is active, and evicts what is gone
-rm "$S/gone.svc"
+ctl stop ev > /dev/null; until_ok 'pgrep -f "$T/sl 60" > /dev/null' || fail "ev: exec_stop not running"
+rm "$S/gone.svc" "$S/ev.svc"
+sed -i '/^remain_after_exit/d' "$S/was.svc"; echo remain_after_exit=1 >> "$S/gain.svc"
 ctl reload --evict > /dev/null || fail "reload"
 until_ok '[ "$(n gone.post)" = 1 ]' || fail "eviction ran no stop commands"
 [ "$(at gone.stop)" -lt "$(at gone.post)" ] || fail "eviction order"
 [ "$(n keep.stop)" = 0 ] || fail "reload stopped keep"
 ctl status keep | grep -q 'active (exited)' || fail "reload lost keep's active state"
+until_ok '[ "$(n ev.post)" = 1 ]' || fail "evicted while stopping: exec_stop_post did not run"
+until_ok '! pgrep -f "$T/sl 60" > /dev/null' || fail "evicted while stopping: a hung exec_stop was never killed"
+ctl status gain | grep -q 'active (exited)' || fail "gaining remain_after_exit on a reload: not active"
+ctl status was | grep -q 'active (exited)' && fail "dropping remain_after_exit on a reload: still active"
+ctl start was | grep -q queued || fail "was can't be started again"
+until_ok '[ "$(n was.start)" = 2 ]' || fail "was did not run again"
 
 # so does a re-exec
 cp ./schema-user "$T/su-new"
 ctl reexec "$T/su-new" | grep -q '^ok: re-executed' || fail "reexec"
 [ "$(n keep.start)" = 1 ] && [ "$(n keep.stop)" = 0 ] || fail "re-exec ran keep again or stopped it"
 ctl status keep | grep -q 'active (exited)' || fail "re-exec lost keep's active state"
+
+touch "$T/fin.hold"; ctl restart fin > /dev/null
+until_ok '[ "$(n fin.start)" = 2 ]' || fail "fin restart"
+fs=$(n fin.stop)
 
 t0=$(date +%s)
 kill -TERM "$PID"
@@ -102,11 +144,15 @@ for s in keep mid; do [ "$(n $s.stop)" = 1 ] || fail "shutdown: $s.stop ran $(n 
     fail "shutdown order"
 [ "$(at long.stop)" -lt "$(at long.post)" ] && [ "$(at long.post)" -lt "$(at lbase.term)" ] || fail "lbase stopped under long's exec_stop"
 [ "$(at hung.post)" -lt "$(at long.stop)" ] || fail "a hung exec_stop was not cut off at its 2 s"
-[ $took -ge 14 ] && [ $took -le 20 ] || fail "shutdown took $took s"
+[ $took -ge 13 ] && [ $took -le 18 ] || fail "shutdown took $took s"
 pgrep -f "$T/sl" > /dev/null && fail "hung exec_stop survived"
 # each note once, and none of them in place of a round's "stop N:" line
 for s in keep long; do [ "$(grep -c "$s: running its stop commands" "$T/out")" = 1 ] || fail "$s: stop note not logged once"; done
 grep -q 'stop 1 (+.*: aaa' "$T/out" || fail "the first stop round was not logged"
+[ "$(at long.post)" -lt "$(at lmid.term)" ] && [ "$(at wait.post)" -lt "$(at lbase.term)" ] || fail "late shutdown order"
+[ "$(n fin.stop)" = $((fs + 1)) ] || fail "fin finished during shutdown: exec_stop ran $(($(n fin.stop) - fs)) times"
+[ "$(n gain.stop)" = 1 ] || fail "shutdown: gain.stop ran $(n gain.stop) times"
+[ "$(n was.stop)" = 0 ] || fail "shutdown: was.stop ran without the key"
 # stopped, skipped by a condition, failed or without the key: nothing to stop
 [ "$(n r.stop)" = 2 ] || fail "shutdown ran a stopped service's exec_stop"
 for s in skip bad plain; do [ "$(n $s.stop)" = 0 ] || fail "shutdown ran $s.stop"; done

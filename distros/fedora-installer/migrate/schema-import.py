@@ -2226,12 +2226,21 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
                 if any("$MAINPID" in w or "${MAINPID}" in w for w in pa):
                     stop_warns.append("%s dropped: $MAINPID has no equivalent" % shown)
                     continue
-                pa, _ = _expand_argv(pa, env_map)
+                pa, lost = _expand_argv(pa, env_map)
+                # a variable from EnvironmentFile=: the runner has no such
+                # environment, and the command minus a word is another command
+                if lost and not _USER:
+                    stop_warns.append("%s not run: a variable is not set by Environment=; not enforced: %s" % (shown, key))
+                    continue
                 if not pa or len(pa) > 32:
                     stop_warns.append("%s dropped: %s" % (shown, "empty after $VAR expansion"
                                                           if not pa else "more than 32 words"))
                     continue
-                lines.append("%s=%s%s" % (out_key, pre, " ".join(_cmd_quote(w) for w in pa)))
+                line = "%s=%s%s" % (out_key, pre, " ".join(_cmd_quote(w) for w in pa))
+                if len(line.encode()) > 511:
+                    stop_warns.append("%s... not run: over the 511-byte line limit; not enforced: %s" % (shown[:60], key))
+                    continue
+                lines.append(line)
 
     else:
         # SIGTERM alone, as above: said out loud, unless the command is that
@@ -2585,9 +2594,10 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
             if st is None:
                 warns.append("StopTimeout=%s unrecognised, podman's 10 s assumed" % raw)
                 st = 10
-        # systemd's default TimeoutStopSec=: the stop command is the unit's real work
+        # systemd's default TimeoutStopSec=: the stop command is the unit's real
+        # work. Less for a user's: schema-logind ends the session after 20 s
         if remain and any(ln.startswith(("exec_stop=", "exec_stop_post=")) for ln in lines):
-            st = max(st or 0, 85)
+            st = max(st or 0, 10 if _USER else 85)
         # user mode runs exec_stop on every service (see above)
         for k in ("ExecStop", "ExecStopPost") if _USER else ():
             for v in _get_all(svc, k):

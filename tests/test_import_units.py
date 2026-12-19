@@ -1684,6 +1684,12 @@ check("ExecStart=+ with User=: ExecStop would run as root, dropped with a warnin
 check("ExecStart=+ without another identity, or User= without +: ExecStop kept",
       "exec_stop=" in _akp("+", "") and "exec_stop=" in _akp("+", "User=root\n")
       and "exec_stop=" in _akp("", "User=nobody\n"))
+_akl = _ls(_ak.replace("ExecStop=-/bin/false", "ExecStop=/bin/false " + "x" * 520) % "")
+check("ExecStop= over the line limit: dropped with a warning, unit still imported",
+      "\nexec_stop=" not in _akl and "remain_after_exit=1\n" in _akl and "ExecStop" in _akl)
+_akv = _ls(_ak.replace("ExecStop=-/bin/false", "ExecStop=/bin/false --config ${FOO_CONF} down") % "")
+check("ExecStop= with an unresolved variable: dropped with a warning, not run short",
+      "\nexec_stop=" not in _akv and "not enforced: ExecStop" in _akv)
 _akt = si.timer_to_svc("t", si.parse_unit("[Timer]\nOnCalendar=daily\n"), si.parse_unit(_ak % ""))
 check("timer-started RemainAfterExit unit: not kept active, ExecStop only warned about",
       "remain_after_exit" not in _akt and "exec_stop" not in _akt and "not enforced: ExecStop" in _akt)
