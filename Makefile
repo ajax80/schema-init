@@ -116,7 +116,7 @@ schema-journal-sink: src/schema-journal-sink.c
 schema-board: src/schema-board.c src/board_top.c include/board_top.h include/schema.h include/schema_shm.h include/state_colors.h include/recorder.h include/recorder_logic.h include/rail_glyphs.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/schema-board.c src/board_top.c -lrt
 
-schema-udev: src/schema-udev.c include/schema-udev.h include/udev_db.h include/udev_rules.h include/udev_builtins.h include/hwdb.h include/uaccess.h include/disk_links.h include/fido_id.h include/udev_ruleset.h include/path_id.h include/udev_exec.h include/udev_sched.h
+schema-udev: src/schema-udev.c include/schema-udev.h include/udev_db.h include/udev_rules.h include/udev_builtins.h include/hwdb.h include/uaccess.h include/disk_links.h include/fido_id.h include/udev_ruleset.h include/path_id.h include/udev_exec.h include/udev_sched.h include/udev_watch.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lacl
 
 parity: tools/udev-parity.c include/udev-parity.h include/udev_db.h include/udev_rules.h include/udev_builtins.h include/hwdb.h include/ata_id.h include/v4l_id.h include/cdrom_id.h include/optical_fs.h include/schema-udev.h include/fido_id.h
@@ -399,6 +399,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) tests/test_udev_db.c -o $(TESTDIR)/udevdb && $(TESTDIR)/udevdb
 	$(CC) $(CFLAGS) tests/test_udev_ruleset.c -o $(TESTDIR)/ruleset && $(TESTDIR)/ruleset
 	$(CC) $(CFLAGS) tests/test_udev_sched.c -o $(TESTDIR)/udev-sched && $(TESTDIR)/udev-sched
+	$(CC) $(CFLAGS) tests/test_udev_watch.c -o $(TESTDIR)/udev-watch && $(TESTDIR)/udev-watch
 	$(CC) $(CFLAGS) tests/test_udev_matcher.c -o $(TESTDIR)/matcher && $(TESTDIR)/matcher
 	$(CC) $(CFLAGS) tests/test_udev_executor.c -o $(TESTDIR)/executor && $(TESTDIR)/executor
 	$(CC) $(CFLAGS) -DUDEV_EXEC_TIMEOUT=1 tests/test_udev_executor.c -o $(TESTDIR)/executor-t1 && $(TESTDIR)/executor-t1

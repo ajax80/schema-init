@@ -281,6 +281,7 @@ struct dev_ctx {
     int  dry_run;                 /* skip ATTR{}= sysfs writes (verify tools) */
     int  warm;                    /* restart replay of a device already handled this boot */
     int  link_priority;
+    int  watch;
     int  escape;                  /* 0=none, 1=replace */
     char final_keys[DEVCTX_FINAL_MAX][RK_KEY_MAX + RK_SUB_MAX + 2];
     int  nfinal;
@@ -659,7 +660,8 @@ static inline void apply_options(struct dev_ctx *ctx, const char *val) {
         if      (!strncmp(tok, "link_priority=", 14)) ctx->link_priority = atoi(tok + 14);
         else if (!strcmp(tok, "string_escape=replace")) ctx->escape = 1;
         else if (!strcmp(tok, "string_escape=none"))    ctx->escape = 0;
-        /* static_node=, watch, nowatch, db_persist, ... : tracked no-ops */
+        else if (!strcmp(tok, "watch")) ctx->watch = 1;
+        else if (!strcmp(tok, "nowatch")) ctx->watch = 0;
     }
 }
 

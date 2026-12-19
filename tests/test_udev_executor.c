@@ -114,6 +114,11 @@ int main(void) {
     apply_options(&oc, "static_node=foo");           /* no-op, no crash */
     apply_options(&oc, "db_persist, link_priority=-5"); /* mixed list */
     assert(oc.link_priority == -5);
+    assert(!oc.watch);
+    apply_options(&oc, "watch, nowatch watch");
+    assert(oc.watch);
+    apply_options(&oc, "nowatch");
+    assert(!oc.watch);
 
     struct rule_clause c1; memset(&c1, 0, sizeof c1);
     c1.key = "NAME"; c1.subkey = ""; c1.val = "";
