@@ -406,8 +406,9 @@ Credentials are never logged.
 - *SELinux relabels first.* Every schema-init boot marks the disk, so the stock boot
   relabels and reboots before the gate runs, and `next_entry` is already used up. A
   drop-in on `selinux-autorelabel.service` runs `stock-relabel`, which sets
-  `next_entry` again while the state is `stock-ready`. It spends nothing and cannot
-  loop: the relabel clears its own mark.
+  `next_entry` again while the state is `stock-ready`. It spends nothing.
+  `/boot` counts these trips before each one and stops at three, so a mark that cannot
+  be removed does not loop, and a power cut during the relabel still recovers.
 - *Anything else* (a partial account, a done flag without a valid account, a
   failed write): no reboot and no login. The console explains what happened.
   Nothing personal is on the disk yet, so reinstalling is the documented way out.

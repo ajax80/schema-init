@@ -111,8 +111,25 @@ class Account(unittest.TestCase):
             with patch.dict(self.g, select_stock=unittest.mock.Mock()) as g:
                 self.assertEqual(self.call("stock-relabel"), "")
                 self.assertEqual(g["select_stock"].called, state == "stock-ready")
-            self.assertEqual(self.boot.read_bytes(), before)
+            if state != "stock-ready":
+                self.assertEqual(self.boot.read_bytes(), before)
+            self.assertEqual(self.call("status"), state)
             self.assertFalse((self.run / "setup").exists() or (self.run / "login").exists())
+
+    def test_relabel_is_bounded(self):
+        # /.autorelabel that will not go away must not reboot the machine forever.
+        # More than one, because the power can fail during the relabel too.
+        self.ready()
+        order = []
+        grub = unittest.mock.Mock(side_effect=lambda: order.append(self.g["json"].loads(self.boot.read_text())["relabels"]))
+        with patch.dict(self.g, select_stock=grub):
+            for _ in range(3):
+                self.call("stock-relabel")
+            for _ in range(3):
+                self.call("stock-relabel", False)
+        self.assertEqual(order, [1, 2, 3])
+        self.call("stock-gate")
+        self.assertTrue((self.run / "setup").exists())
 
     def test_grub(self):
         self.call("issue")

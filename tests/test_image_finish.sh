@@ -42,14 +42,17 @@ setup() {
         touch "$R/boot/vmlinuz-$k" "$R/boot/initramfs-$k.img"
         for p in $MID schema; do
             x=; [ $p = schema ] && x=" init=/usr/sbin/schema-init"
-            printf 'title x\nversion %s\nlinux /vmlinuz-%s\ninitrd /initramfs-%s.img\noptions root=UUID=a ro%s\n' $k $k $k "$x" > "$R/boot/loader/entries/$p-$k.conf"
+            printf 'title x selinux=0 y\nversion %s\nlinux /vmlinuz-%s\ninitrd /initramfs-%s.img\noptions root=UUID=a ro%s\n' $k $k $k "$x" > "$R/boot/loader/entries/$p-$k.conf"
         done
     done
     printf '# GRUB Environment Block\nsaved_entry=%s-%s\nboot_success=1\n' $MID $K > "$ENVF"
     mkdir -p "$R/etc/selinux" "$R/etc/default" "$R/etc/kernel" "$R/proc"
     printf '# SELINUX=disabled is explained here\nSELINUX=disabled\nSELINUXTYPE=targeted\n' > "$R/etc/selinux/config"
-    echo 'GRUB_CMDLINE_LINUX="rhgb quiet selinux=0"' > "$R/etc/default/grub"
-    echo 'root=UUID=a ro selinux=0 quiet' > "$R/etc/kernel/cmdline"
+    echo '# selinux=0 stays in comments
+GRUB_CMDLINE_LINUX="selinux=0 rhgb selinux=0 quiet selinux=0"
+GRUB_CMDLINE_LINUX_DEFAULT="selinux=0"
+GRUB_DISTRIBUTOR="a selinux=0 b"' > "$R/etc/default/grub"
+    echo 'selinux=0 root=UUID=a ro x.selinux=0 selinux=0-extra selinux=0' > "$R/etc/kernel/cmdline"
     echo 'root=live:CDLABEL=x quiet' > "$R/proc/cmdline"
     sed -i 's/ ro\b/ ro selinux=0/' "$R"/boot/loader/entries/*.conf
     for g in $GATE; do mkdir -p "$R/${g%/*}"; touch "$R/$g"; done
@@ -58,9 +61,13 @@ run() { PATH="$T/bin:$PATH" SCHEMA_ROOT="$R" SCHEMA_FIRST_ACCOUNT="$T/bin/first-
 default() { sed -n s/^saved_entry=//p "$ENVF"; }
 selinux_on() {
     grep -qx SELINUX=enforcing "$R/etc/selinux/config" && grep -q '^# SELINUX=disabled' "$R/etc/selinux/config" &&
-        [ -e "$R/.autorelabel" ] && [ "$(cat "$R/etc/kernel/cmdline")" = 'root=UUID=a ro quiet' ] &&
-        [ "$(cat "$R/etc/default/grub")" = 'GRUB_CMDLINE_LINUX="rhgb quiet"' ] &&
-        ! grep -q selinux=0 "$R"/boot/loader/entries/*.conf
+        [ -e "$R/.autorelabel" ] && [ "$(cat "$R/etc/kernel/cmdline")" = 'root=UUID=a ro x.selinux=0 selinux=0-extra' ] &&
+        [ "$(cat "$R/etc/default/grub")" = '# selinux=0 stays in comments
+GRUB_CMDLINE_LINUX="rhgb quiet"
+GRUB_CMDLINE_LINUX_DEFAULT=""
+GRUB_DISTRIBUTOR="a selinux=0 b"' ] &&
+        ! grep -q "^options.*selinux=0" "$R"/boot/loader/entries/*.conf &&
+        [ "$(grep -l "^title x selinux=0 y$" "$R"/boot/loader/entries/*.conf | wc -l)" = 4 ]
 }
 gate() { n=0; for g in $GATE; do [ ! -e "$R/$g" ] || n=$((n+1)); done; echo $n; }
 

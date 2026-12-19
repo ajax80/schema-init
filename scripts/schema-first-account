@@ -226,7 +226,12 @@ def transition(action, run):
         return
     if action == "stock-relabel":
         # Spends nothing: the gate has not run, and it decides on the next boot.
+        # Counted first and capped, or a mark that cannot be removed loops forever.
+        # Not just one: the power can fail during the relabel too.
         if state == "stock-ready":
+            count = ticket.get("relabels", 0)
+            require(type(count) is int and 0 <= count < 3, "too many relabels")
+            write(boot, nonce=nonce, state=state, relabels=count + 1)
             select_stock()
         return
     users = accounts()

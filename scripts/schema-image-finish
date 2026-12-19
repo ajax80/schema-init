@@ -14,9 +14,13 @@ saved() { grub2-editenv - list | sed -n 's/^saved_entry=//p'; }
 # the stick itself was booted with selinux=0.
 if [ -f "$R/etc/selinux/config" ] && ! tr ' ' '\n' < "$R/proc/cmdline" | grep -qx selinux=0; then
     sed -i 's/^SELINUX=disabled$/SELINUX=enforcing/' "$R/etc/selinux/config"
-    for f in "$R/etc/default/grub" "$R/etc/kernel/cmdline" "$R"/boot/loader/entries/*.conf; do
-        [ ! -f "$f" ] || sed -i 's/ selinux=0\b//g' "$f"
+    # The exact argument only, and only on command lines.
+    q="[[:space:]\"']"
+    drop=":a; s/(^|$q)selinux=0[[:space:]]+/\\1/; ta; s/[[:space:]]+selinux=0($q|\$)/\\1/; ta; s/(^|$q)selinux=0($q|\$)/\\1\\2/; ta"
+    for f in "$R/etc/default/grub" "$R"/boot/loader/entries/*.conf; do
+        [ ! -f "$f" ] || sed -E -i "/^(options[[:space:]]|GRUB_CMDLINE_LINUX)/ { $drop }" "$f"
     done
+    [ ! -f "$R/etc/kernel/cmdline" ] || sed -E -i "$drop" "$R/etc/kernel/cmdline"
     touch "$R/.autorelabel"
     say "SELinux is back to enforcing for the stock entry"
 fi
