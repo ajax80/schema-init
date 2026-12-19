@@ -1604,6 +1604,7 @@ int main(int argc, char **argv) {
     /* after engine_load: a service's watchdog_timeout_ms is one of the opt-ins.
      * A re-exec keeps whatever the old binary held, armed or not. */
     if (reexec_fd < 0) {
+        engine_update_profile("/system-update");
         /* here, not in engine_load: --reexec-check loads too, and a dry run
          * must not touch live cgroups */
         service_cgroup_root_low(services, svc_count);

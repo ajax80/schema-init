@@ -15,10 +15,17 @@ for s in pk dnf5 reboot poweroff; do
 done
 for s in reboot poweroff; do sed -i 's/exit ${STUB_RC:-0}/exit 0/' "$T/$s"; done
 { cat "$T/pk.pre"; tail -n +2 "$T/pk"; } > "$T/pk.new" && mv "$T/pk.new" "$T/pk" && chmod +x "$T/pk"
-mkdir -p "$T/PackageKit/prepared-update" "$T/libdnf5/offline"
+# plymouthd/plymouth/pgrep stubs; STUB_PLY=1 has a daemon up already
+mkdir -p "$T/PackageKit/prepared-update" "$T/libdnf5/offline" "$T/bin" "$T/nobin"
+printf '#!/bin/sh\necho "plymouthd $*" >> "%s/calls"\n: > "%s/ply.up"\n' "$T" "$T" > "$T/bin/plymouthd"
+printf '#!/bin/sh\n[ "$1" = --ping ] && { [ -e "%s/ply.up" ]; exit; }\necho "plymouth $*" >> "%s/calls"\n' "$T" "$T" > "$T/bin/plymouth"
+chmod +x "$T/bin"/*
+echo "root=/dev/x quiet" > "$T/cmdline"
+PLY=$T/nobin
 run() {
     : > "$T/calls"
     SCHEMA_SYSUPD_LINK="$T/system-update" SCHEMA_SYSUPD_CONSOLE="$T/console" \
+    SCHEMA_SYSUPD_TTY="$T/tty" SCHEMA_SYSUPD_PLYMOUTH="$PLY" SCHEMA_SYSUPD_CMDLINE="$T/cmdline" \
     SCHEMA_PK_OFFLINE="$T/pk" SCHEMA_PK_ACTION="$T/action" SCHEMA_PK_RESULTS="$T/results" SCHEMA_DNF5="$T/dnf5" \
     SCHEMA_DNF5_STATE="$T/libdnf5/offline/offline-transaction-state.toml" \
     SCHEMA_REBOOT="$T/reboot" SCHEMA_POWEROFF="$T/poweroff" SCHEMA_SYSUPD_HOLD="echo held >> $T/calls" \
@@ -85,4 +92,41 @@ printf '#!/bin/sh\necho "reboot $*" >> "%s/calls"\n' "$T" > "$T/reboot"
 ln -sfn "$T/elsewhere" "$T/system-update"
 run
 ok "unknown target: nothing runs, link removed, boot continues" '[ $rc = 0 ] && [ ! -s "$T/calls" ] && [ ! -L "$T/system-update" ]'
+
+# progress on the screen (#699): the updaters report to plymouth, so one must
+# be up in update mode before they start
+printf '#!/bin/sh\necho "dnf5 $*" >> "%s/calls"\necho "[ 42/100] Installing glibc"\nexit ${STUB_RC:-0}\n' "$T" > "$T/dnf5"
+dnf_link() { ln -sfn "$T/libdnf5/offline" "$T/system-update"; : > "$T/tty"; rm -f "$T/ply.up"; }
+dnf_link; PLY=$T/bin run
+ok "plymouth: daemon, update mode, splash, then the updater" \
+   '[ "$(sed "s/^plymouthd .*/plymouthd/" "$T/calls" | head -4 | tr "\n" ";")" = "plymouthd;plymouth change-mode --updates;plymouth show-splash;dnf5 offline _execute;" ]'
+ok "plymouth: a splash even when the kernel command line has no rhgb" 'grep -q "^plymouthd.*--kernel-command-line=.* rhgb" "$T/calls"'
+ok "rebooting: the splash stays" '! grep -q "^plymouth quit" "$T/calls"'
+ok "plymouth up: nothing on the tty under it" '[ ! -s "$T/tty" ]'
+dnf_link; : > "$T/ply.up"; PLY=$T/bin run
+ok "plymouth already up (initramfs): switched to update mode, no second daemon" \
+   'grep -qx "plymouth change-mode --updates" "$T/calls" && ! grep -q ^plymouthd "$T/calls"'
+dnf_link; echo "quiet plymouth.enable=0" > "$T/cmdline"; PLY=$T/bin run
+ok "plymouth.enable=0: no splash, progress on the tty" '! grep -q ^plymouth "$T/calls" && grep -q "42/100" "$T/tty"'
+echo "rhgb quiet" > "$T/cmdline"
+dnf_link; PLY=$T/nobin run
+ok "no plymouth: the updater's own output on the tty, and still in the log" 'grep -q "42/100" "$T/tty" && grep -q "42/100" "$T/out"'
+dnf_link; STUB_RC=3 PLY=$T/nobin run
+ok "the tty copy keeps the updater's exit status" '[ $rc = 3 ]'
+
+printf '#!/bin/sh\nexit 1\n' > "$T/reboot"; cp "$T/reboot" "$T/poweroff"; dnf_link; PLY=$T/bin run
+ok "reboot refused: the splash is taken down for the boot that follows" 'grep -qx "plymouth quit" "$T/calls"'
+printf '#!/bin/sh\necho "reboot $*" >> "%s/calls"\n' "$T" > "$T/reboot"
+ln -sfn "$T/elsewhere" "$T/system-update"; rm -f "$T/ply.up"; PLY=$T/bin run
+ok "unknown target: no splash" '! grep -q ^plymouth "$T/calls"'
+
+# a link that can't be removed would run the update at every boot
+mkdir "$T/ro"; ln -s "$T/PackageKit/prepared-update" "$T/ro/link"; chmod 555 "$T/ro"
+: > "$T/calls"
+SCHEMA_SYSUPD_LINK="$T/ro/link" SCHEMA_SYSUPD_CONSOLE="$T/console" SCHEMA_SYSUPD_TTY="$T/tty" SCHEMA_SYSUPD_PLYMOUTH="$T/nobin" \
+SCHEMA_SYSUPD_CMDLINE="$T/cmdline" SCHEMA_PK_OFFLINE="$T/pk" SCHEMA_PK_ACTION="$T/action" SCHEMA_PK_RESULTS="$T/results" \
+SCHEMA_REBOOT="$T/reboot" SCHEMA_POWEROFF="$T/poweroff" SCHEMA_SYSUPD_HOLD="echo held >> $T/calls" \
+    sh scripts/schema-system-update > "$T/out" 2>&1 && rc=0 || rc=$?
+chmod 755 "$T/ro"
+[ "$(id -u)" = 0 ] || ok "link can't be removed: no reboot loop, boots on" '[ $rc != 0 ] && ! grep -q "^reboot" "$T/calls"'
 exit $fail
