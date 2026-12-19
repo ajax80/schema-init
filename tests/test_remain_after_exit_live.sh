@@ -9,8 +9,9 @@ T=$(mktemp -d)
 export XDG_RUNTIME_DIR=$T/run XDG_STATE_HOME=$T/state XDG_CACHE_HOME=$T/cache XDG_CONFIG_HOME=$T/cfg SCHEMA_USER_IMPORT=
 unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 PID=
-# pids whose command line starts with $1; CI's container has no pgrep
-running() { for p in /proc/[0-9]*; do case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in "$1"*) echo "${p#/proc/}" ;; esac; done; }
+# pids whose command line starts with $1; CI's container has no pgrep, and under
+# qemu-user (armhf CI) the emulator's own path comes first
+running() { for p in /proc/[0-9]*; do case "$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")" in "$1"*|*/qemu-*" $1"*) echo "${p#/proc/}" ;; esac; done 2>/dev/null; }
 cleanup() { [ -n "$PID" ] && kill -KILL "$PID" 2>/dev/null; for p in $(running "$T/sl"); do kill -KILL "$p" 2>/dev/null; done; rm -rf "$T"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*"; ./schema-ctl --user status 2>&1 | tail -20; cat "$T/log"; tail -25 "$T/out"; exit 1; }
@@ -125,11 +126,16 @@ ctl status was | grep -q 'active (exited)' && fail "dropping remain_after_exit o
 ctl start was | grep -q queued || fail "was can't be started again"
 until_ok '[ "$(n was.start)" = 2 ]' || fail "was did not run again"
 
-# so does a re-exec
-cp ./schema-user "$T/su-new"
-ctl reexec "$T/su-new" | grep -q '^ok: re-executed' || fail "reexec"
-[ "$(n keep.start)" = 1 ] && [ "$(n keep.stop)" = 0 ] || fail "re-exec ran keep again or stopped it"
-ctl status keep | grep -q 'active (exited)' || fail "re-exec lost keep's active state"
+# so does a re-exec; qemu-user can't fexecve() a foreign-arch ELF, arm64 runs this natively
+case "$(tr '\0' ' ' < "/proc/$PID/cmdline")" in
+*/qemu-*) echo "re-exec step skipped under qemu-user" ;;
+*)
+    cp ./schema-user "$T/su-new"
+    ctl reexec "$T/su-new" | grep -q '^ok: re-executed' || fail "reexec"
+    [ "$(n keep.start)" = 1 ] && [ "$(n keep.stop)" = 0 ] || fail "re-exec ran keep again or stopped it"
+    ctl status keep | grep -q 'active (exited)' || fail "re-exec lost keep's active state"
+    ;;
+esac
 
 touch "$T/fin.hold"; ctl restart fin > /dev/null
 until_ok '[ "$(n fin.start)" = 2 ]' || fail "fin restart"
