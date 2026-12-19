@@ -895,9 +895,8 @@ chmod g-w /etc/schema-init/services/test-readypath.svc
 echo "mem_limit=32" > /etc/schema-init/services/test-dropin.svc.d/30-late.conf
 echo "DROPIN-RELOAD: $(/bin/schema-ctl reload 2>&1 | head -1)"
 MPA_PRE=$(/bin/schema-ctl status mp-after 2>&1 | head -1 | grep -o ' pid=[0-9]*' | head -1 | cut -d= -f2)
-# the gate prints verify's report, then its refusal
-/bin/schema-ctl reexec > /run/dropin-reexec 2>&1
-echo "DROPIN-REEXEC: $(grep -m1 test-dropin /run/dropin-reexec) / $(grep -m1 refused /run/dropin-reexec)"
+# --force skips schema-ctl's verify gate (no /etc/fstab here): PID 1 itself must refuse
+echo "DROPIN-REEXEC: $(/bin/schema-ctl reexec --force 2>&1 | head -1)"
 sleep 2
 echo "MP-reexec: $( [ -n "$MPA_PRE" ] && [ "$MPA_PRE" = "$(/bin/schema-ctl status mp-after 2>&1 | head -1 | grep -o ' pid=[0-9]*' | head -1 | cut -d= -f2)" ] && [ "$MPA_PRE" = "$(cat /run/mp-after.pid)" ] && echo kept || echo "lost ($MPA_PRE)")"
 echo "DROPIN-CAT-BEGIN"; /bin/schema-ctl cat test-dropin; echo "DROPIN-CAT-END"
@@ -1125,7 +1124,7 @@ grep -Eq "ENVFILE-UNSAFE: .*No such file.*REFUSED env_file /etc/test-env" "$SERI
 grep -Eq "UNSAFE-RELOAD: err: .* 1 .svc file\(s\) or service dir\(s\) refused" "$SERIAL" || { echo "  MISS: reload not refused with a group-writable .svc"; pass=0; }
 grep -Eq "UNSAFE-AFTER: .*FUNDAMENTAL" "$SERIAL" || { echo "  MISS: refused reload evicted a running service"; pass=0; }
 grep -Eq "DROPIN-RELOAD: err: .*'test-dropin' modified since boot" "$SERIAL" || { echo "  MISS: reload not refused after a drop-in was added"; pass=0; }
-grep -Eq "DROPIN-REEXEC: .*test-dropin.* / .*refused" "$SERIAL" || { echo "  MISS: reexec not refused after a drop-in was added"; pass=0; }
+grep -Eq "DROPIN-REEXEC: err: .*test-dropin" "$SERIAL" || { echo "  MISS: reexec not refused after a drop-in was added"; pass=0; }
 grep -Eq "^# /etc/schema-init/services/test-dropin.svc.d/30-late.conf" "$SERIAL" || { echo "  MISS: schema-ctl cat did not list the late drop-in"; pass=0; }
 # restart_count: first spawn, timer fires and ctl restart are not restarts.
 for c in "MP-before: adopted" "MP-after: adopted" "MP-fail: [1-9][0-9]* adopted=0 child=gone" "MP-never: [1-9]" \
