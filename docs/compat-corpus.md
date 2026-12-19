@@ -216,9 +216,9 @@ already behaves the same way, or warned with `not enforced:`:
 
 | directive | kept | warned |
 |---|---|---|
-| `RemainAfterExit=` | on a oneshot: a finished oneshot stays done and its dependents go on | on any other type (one Arch unit): the exit is supervised |
+| `RemainAfterExit=` | on a oneshot: `remain_after_exit=1`, it stays active and its stop commands run at stop and shutdown; one started by a timer, path or socket is just done | on any other type (one Arch unit): the exit is supervised |
 | `Conflicts=` | a `.target`: schema-init starts none, and its shutdown stops every service | a service or socket (libvirtd, tlp, getty), on the unit or its activating `.socket`: starting one doesn't stop the other |
-| `ExecStop=` / `ExecStopPost=` | `kill [-SIG] $MAINPID` with the unit's own kill signal (compared by number) | anything else: a system service is still stopped by its `kill_signal` alone (user imports map them) |
+| `ExecStop=` / `ExecStopPost=` | on a `RemainAfterExit=yes` oneshot; elsewhere `kill [-SIG] $MAINPID` with the unit's own kill signal (compared by number) | anything else: a system service is still stopped by its `kill_signal` alone (user imports map them) |
 | `NotifyAccess=` | `notify_access=`: unset/`main` → `main` (only the supervised main pid may notify, enforced by PID 1), `all` → `all` (any process in the service's cgroup), `none` on a notify unit → `main` as systemd forces | `exec` imports as `main`: a control process's messages are refused; `all` on a system import has no `MAINPID=` hand-off; any value on a non-notify type (no notify socket) |
 
 Silent directives after the change: Fedora 105, Debian 57, Ubuntu 56, Arch 66.

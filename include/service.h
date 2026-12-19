@@ -227,6 +227,7 @@ enum { SVC_KEYRING_INHERIT, SVC_KEYRING_PRIVATE, SVC_KEYRING_SHARED };
 /* notify_access=: who may send notify messages. MAIN is 0 so a zeroed service_t is main. */
 enum { NOTIFY_ACCESS_MAIN = 0, NOTIFY_ACCESS_ALL, NOTIFY_ACCESS_NONE, NOTIFY_ACCESS_BAD };
 #define SVC_PATH        (1 << 10) /* watch_path=: armed in PERFECT, started by a filesystem event */
+#define SVC_REMAIN      (1 << 11) /* remain_after_exit=1: a oneshot stays active after a clean exit */
 
 /* Why a service was excised; the systemd1 shim maps it to a unit Result. */
 enum {
@@ -338,6 +339,7 @@ typedef struct {
     int              exec_stop_count;
     char            *exec_stop_post[MAX_EXEC_PRE];  /* run once the service is gone, crash included */
     int              exec_stop_post_count;
+    uint8_t          active_exited;       /* SVC_REMAIN: ran cleanly, exec_stop still owed */
     pid_t            stop_pid;            /* runner for exec_stop(_post), 0 if none; a respawn waits for it */
     int              stop_phase;          /* 1 exec_stop, 2 exec_stop_post, 3 both (eviction) */
     struct timespec  stop_start;

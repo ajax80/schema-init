@@ -1929,6 +1929,7 @@ int service_spawn(service_t *svc) {
     svc->ready_path_verified = 0;
     svc->ready_watched = 0;
     svc->ctl_killed = 0;
+    svc->active_exited = 0;
     svc->excise_reason = EXC_NONE;   /* the reason belongs to the run that was excised */
     svc->bind_died_at.tv_sec = svc->bind_died_at.tv_nsec = 0;
     svc->ready_stale_ino = 0;
@@ -3240,6 +3241,7 @@ static int dropin_flag(service_t *svc, const char *key, const char *val) {
         { "critical", SVC_CRITICAL }, { "no_restart", SVC_NO_RESTART },
         { "persistent", SVC_TIMER_PERSIST }, { "stop_first", SVC_STOP_FIRST },
         { "main_pid_notify", SVC_MAIN_PID_NOTIFY },
+        { "remain_after_exit", SVC_REMAIN },
     };
     for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) {
         if (strcmp(key, f[i].key) != 0) continue;
@@ -3890,6 +3892,8 @@ static int svc_parse_line(service_t *svc, struct parse_ctx *pc, char *line, cons
         svc->flags |= SVC_STOP_FIRST;
     else if (strcmp(line, "main_pid_notify") == 0 && atoi(val))
         svc->flags |= SVC_MAIN_PID_NOTIFY;
+    else if (strcmp(line, "remain_after_exit") == 0 && atoi(val))
+        svc->flags |= SVC_REMAIN;
     else if (strcmp(line, "stable_secs") == 0 && (atoi(val) > 0 || strcmp(val, "0") == 0))
         svc->stable_secs = atoi(val);
     else if (strcmp(line, "oom_score_adj") == 0) {
@@ -4427,6 +4431,14 @@ static int svc_finalize(service_t *svc, struct parse_ctx *pc, const char *path) 
         fprintf(stderr, "[schema-init] WARN: '%s' persistent=1 needs on_calendar "
                 "— ignoring (catch-up only applies to calendar timers)\n", svc->name);
         svc->flags &= ~SVC_TIMER_PERSIST;
+    }
+
+    /* a timer, path or socket service waits in PERFECT to be started again */
+    if ((svc->flags & SVC_REMAIN) &&
+        (!(svc->flags & SVC_ONESHOT) || (svc->flags & (SVC_TIMER | SVC_PATH)) || svc->listen_count)) {
+        fprintf(stderr, "[schema-init] WARN: '%s' remain_after_exit=1 needs a plain oneshot=1 "
+                "(no timer, watch_path or listen) — ignoring\n", svc->name);
+        svc->flags &= ~SVC_REMAIN;
     }
 
     /* default start timeout: protect oneshots (but not timers, which may

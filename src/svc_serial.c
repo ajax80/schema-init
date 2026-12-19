@@ -282,6 +282,8 @@ static void em_flags(lines_t *L, const service_t *s) {
         { "persistent", SVC_TIMER_PERSIST },
     };
     for (size_t i = 0; i < sizeof fl / sizeof *fl; i++) add_int(L, s, fl[i].k, (s->flags & fl[i].f) != 0);
+    /* only when set: a baseline from before the key must not read a change on every service */
+    if (s->flags & SVC_REMAIN) add_int(L, s, "remain_after_exit", 1);
 }
 
 static void em_ready(lines_t *L, const service_t *s) {
@@ -438,7 +440,8 @@ static const struct {
     { em_sc, { "syscall_filter", "syscall_error_number", "syscall_architectures", "restrict_suid_sgid",
                "lock_personality", "restrict_realtime", "restrict_namespaces" } },
     { em_deps, { "dep", "bind", "after", "before" } },
-    { em_flags, { "oneshot", "needs_root", "critical", "stop_first", "main_pid_notify", "persistent" } },
+    { em_flags, { "oneshot", "needs_root", "critical", "stop_first", "main_pid_notify", "persistent",
+                  "remain_after_exit" } },
     { em_ready, { "notify", "notify_access", "ready_bus_name", "ready_path", "pid_file", "wait_socket", "ready_poll_hz",
                   "stable_secs", "start_timeout_sec", "fdstore", "verify_memory_max", "verify_cpu_max",
                   "verify_pids_max" } },
@@ -495,6 +498,7 @@ int svc_serial_keys(const char *const **out) {
         /* written only when set */
         s->after_name[0][0] = s->before_name[0][0] = s->dir_owner[0] = 'x';
         s->cap_bound_set = 1;
+        s->flags = SVC_REMAIN;
         s->keyring_mode = s->out_mode[0] = s->out_mode[1] = s->sigpipe_dfl = 1;
         for (size_t p = 0; p < sizeof props / sizeof *props; p++) props[p].emit(&L, s);
         free(s);

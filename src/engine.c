@@ -925,6 +925,14 @@ static void stop_main(service_t *svc) {
     if (!stop_cmds_begin(svc, 1)) stop_signal(svc);
 }
 
+/* A oneshot that stayed active has no process to signal: only its stop
+ * commands are left. stop_cmds_done() goes on to exec_stop_post. */
+static int remain_stop(service_t *svc) {
+    if (!svc->active_exited) return 0;
+    svc->active_exited = 0;
+    return stop_cmds_begin(svc, 1) || stop_cmds_begin(svc, 2);
+}
+
 static void stop_cmds_done(service_t *svc, int status) {
     int phase = svc->stop_phase;
     svc->stop_pid = 0;
@@ -1251,6 +1259,9 @@ static void reap(void) {
                 clock_gettime(CLOCK_MONOTONIC, &services[i].stable_time);
                 mark_boot_ready(&services[i], READY_EXIT);
                 service_log(&services[i], "oneshot-done");
+                /* a stop that caught it still running has run exec_stop already */
+                if ((services[i].flags & SVC_REMAIN) && !services[i].ctl_killed)
+                    services[i].active_exited = 1;
                 if (strcmp(services[i].name, "slot-detect") == 0) {
                     load_env_file();
                 }
@@ -1298,7 +1309,7 @@ static void reap(void) {
                 services[i].inst.state = STATE_RECOVERY;
                 service_log(&services[i], "died");
             }
-            stop_cmds_begin(&services[i], 2);
+            if (!services[i].active_exited) stop_cmds_begin(&services[i], 2);
             break;
         }
         /* only a pid no live service claims: an entry adopted from an older
@@ -2619,6 +2630,7 @@ static void ctl_cmd(int fd, char *line) {
                 ctl_writef(fd, "%s  pid=%d  state=%s  restarts=%d\n", s->name,
                     (int)s->child_pid, state_name(s->inst.state), s->restart_count);
                 ctl_writef(fd, "last exit: %s\n", last_exit_str(s));
+                if (s->active_exited) ctl_writef(fd, "active (exited): exec_stop runs when it is stopped\n");
                 if (s->cgroup_path[0] && s->child_pid > 0) {
                     char v[128], a[32], b[32], c[32], d[32], e[32];
                     cg_mib(cg_peek(s, "memory.current", NULL, v, sizeof v), a, sizeof a);
@@ -2751,7 +2763,9 @@ static void ctl_cmd(int fd, char *line) {
         const char *name = (strncmp(line, "start ", 6) == 0) ? line + 6 : line + 3;
         for (i = 0; i < svc_count; i++) {
             if (strcmp(services[i].name, name) != 0) continue;
-            if (services[i].inst.state == STATE_EXCISED ||
+            if (services[i].active_exited) {
+                ctl_writef(fd, "ok: %s already active (exited)\n", name);
+            } else if (services[i].inst.state == STATE_EXCISED ||
                 services[i].inst.state == STATE_PERFECT) {
                 restart_policy_restore(&services[i]);
                 services[i].listen_hold  = 0;
@@ -2794,7 +2808,10 @@ static void ctl_cmd(int fd, char *line) {
                 ctl_wait_abort(&services[i]);
                 services[i].inst.state = STATE_EXCISED;
                 services[i].excise_reason = EXC_NONE;
-                ctl_writef(fd, "ok: %s stopped (was not running)\n", name);
+                if (remain_stop(&services[i]))
+                    ctl_writef(fd, "ok: exec_stop → %s\n", name);
+                else
+                    ctl_writef(fd, "ok: %s stopped (was not running)\n", name);
             }
             ctl_end(fd);
             return;
@@ -2815,6 +2832,7 @@ static void ctl_cmd(int fd, char *line) {
                 ctl_writef(fd, "ok: %s → %s — recovery arc will respawn\n", sn, name);
             } else {
                 ctl_wait_abort(&services[i]);
+                remain_stop(&services[i]);   /* the respawn waits for stop_pid */
                 services[i].inst.state    = STATE_NEW_PROCESS;
                 services[i].restart_count = 0;
                 ctl_rearm(&services[i], 1);
@@ -3655,6 +3673,7 @@ static int handle_reload(int evict_mode, char *err, size_t errsz) {
                 /* clear live service state so we don't accidentally treat it as running/managed */
                 services[j].child_pid = 0;
                 services[j].failsafe_pid = 0;
+                services[j].active_exited = 0;
                 services[j].listen_open = 0;
                 break;
             }
@@ -3663,7 +3682,7 @@ static int handle_reload(int evict_mode, char *err, size_t errsz) {
 
     /* Identify and clean up orphaned running services */
     for (j = 0; j < svc_count; j++) {
-        if (services[j].child_pid > 0 || services[j].failsafe_pid > 0) {
+        if (services[j].child_pid > 0 || services[j].failsafe_pid > 0 || services[j].active_exited) {
             elog(stdout, "service '%s' is orphaned in new configuration\n", services[j].name);
             if (evict_mode) {
                 elog(stdout, "evicting orphaned service '%s' (pid=%d)\n", services[j].name, (int)services[j].child_pid);
@@ -3681,7 +3700,7 @@ static int handle_reload(int evict_mode, char *err, size_t errsz) {
                 if (services[j].reload_pid > 0) eviction_add(services[j].reload_pid, "");
                 if (services[j].stop_pid > 0) {
                     eviction_add(services[j].stop_pid, "");
-                } else if (services[j].child_pid > 0 &&
+                } else if ((services[j].child_pid > 0 || services[j].active_exited) &&
                            (services[j].exec_stop_count || services[j].exec_stop_post_count)) {
                     pid_t sp = service_stop_spawn(&services[j], 3);
                     /* the service's own stop budget: podman rm -f waits 10 s */
@@ -3810,15 +3829,40 @@ static void shut_reap(void) {
     }
 }
 
+/* An active (exited) oneshot at shutdown: no process to signal, so it counts
+ * as up until its stop commands are done. They start in its turn, like a
+ * SIGTERM, and each gets the service's stop grace. */
+enum { REM_NONE, REM_WAIT, REM_STOP, REM_POST, REM_DONE };
+
+static int remain_shut_step(service_t *svc, int *rem, int *timed_out, uint64_t now) {
+    if (*rem == REM_WAIT) return 1;
+    if (*rem == REM_DONE) return 0;
+    if (svc->stop_pid > 0) {
+        uint64_t ran = now - ((uint64_t)svc->stop_start.tv_sec * 1000 + (uint64_t)svc->stop_start.tv_nsec / 1000000);
+        uint64_t grace = stop_grace_ms(svc);
+        if (ran >= grace) {
+            kill_group(svc->stop_pid);
+            *timed_out = 1;
+        }
+        /* past the kill, a second for the reap; one in D state is given up on */
+        if (ran < grace + 1000) return 1;
+    } else if (*rem == REM_STOP && stop_cmds_begin(svc, 2)) {
+        *rem = REM_POST;
+        return 1;
+    }
+    *rem = REM_DONE;
+    return 0;
+}
+
 /* Stop in reverse dependency order: a service gets SIGTERM once nothing still
  * running depends on it, then has SHUT_GRACE_MS (or its stop_timeout_sec) to
  * exit before its cgroup is killed. A straggler holds back only what it depends on. Past SHUT_TOTAL_MS
- * everything left gets SIGTERM at once. stop_first services go before all of it. */
+ * everything left gets SIGTERM at once, bar what a running remain stop needs. stop_first services go before all of it. */
 static void shutdown_ordered(void) {
     uint64_t start = monotonic_ms(), term_at[MAX_SERVICES] = {0}, stop_at[MAX_SERVICES] = {0},
              post_at[MAX_SERVICES] = {0};
     int alive[MAX_SERVICES], killed[MAX_SERVICES] = {0}, gone[MAX_SERVICES] = {0}, was_up[MAX_SERVICES];
-    int told[MAX_SERVICES] = {0};
+    int told[MAX_SERVICES] = {0}, rem[MAX_SERVICES] = {0};
     int i, j, round = 0, held = 0, first = 1;
     char msg[320];
 
@@ -3829,6 +3873,20 @@ static void shutdown_ordered(void) {
 
         shut_reap();
         for (i = 0; i < svc_count; i++) {
+            if (first && services[i].active_exited)
+                rem[i] = REM_WAIT;
+            else if (first && (services[i].flags & SVC_REMAIN) && services[i].stop_pid > 0 && services[i].child_pid <= 0)
+                rem[i] = (services[i].stop_phase & 2) ? REM_POST : REM_STOP;   /* a schema-ctl stop under way */
+            if (rem[i]) {
+                was_up[i] = 0;
+                alive[i] = remain_shut_step(&services[i], &rem[i], &killed[i], now);
+                left += alive[i];
+                if (!alive[i] && !told[i]) {
+                    told[i] = 1;
+                    engine_hooks.shut_outcome(i, killed[i] ? SHUT_KILLED : SHUT_STOPPED);
+                }
+                continue;
+            }
             if (services[i].kill_mode == KILL_MODE_PROCESS) {
                 /* only the main process is waited for; the rest go with the final sweep */
                 alive[i] = !killed[i] && services[i].child_pid > 0 && kill(services[i].child_pid, 0) == 0;
@@ -3893,7 +3951,7 @@ static void shutdown_ordered(void) {
         held = hold;
         for (i = 0; i < svc_count; i++) {
             int blocked = 0;
-            if (!alive[i]) continue;
+            if (!alive[i] || rem[i] > REM_WAIT) continue;
             if (term_at[i]) {
                 uint64_t grace = stop_grace_ms(&services[i]);
                 if (now - term_at[i] < grace) continue;
@@ -3905,10 +3963,22 @@ static void shutdown_ordered(void) {
                 continue;
             }
             if (hold && !(services[i].flags & SVC_STOP_FIRST)) continue;
-            if (now - start < SHUT_TOTAL_MS)
-                for (j = 0; j < svc_count && !blocked; j++)
-                    blocked = j != i && alive[j] && shut_depends_on(&services[j], i);
+            /* a running remain_after_exit stop command is the unit's real work
+             * (akmods: minutes): it keeps its dependencies for its own grace */
+            for (j = 0; j < svc_count && !blocked; j++)
+                blocked = j != i && alive[j] && (now - start < SHUT_TOTAL_MS || rem[j] > REM_WAIT) &&
+                          shut_depends_on(&services[j], i);
             if (blocked) continue;
+            if (rem[i] == REM_WAIT) {
+                rem[i] = !remain_stop(&services[i]) ? REM_DONE
+                         : services[i].stop_phase == 1 ? REM_STOP : REM_POST;
+                if (rem[i] != REM_DONE) {
+                    snprintf(msg, sizeof msg, "%s: running its stop commands (up to %llu s each)", services[i].name,
+                             (unsigned long long)(stop_grace_ms(&services[i]) / 1000));
+                    engine_hooks.shut_log(msg);
+                }
+                continue;
+            }
             /* exec_stop first (or one already running from schema-ctl stop);
              * SIGTERM once it is done or out of time */
             if (!stop_at[i] && (services[i].stop_pid > 0 ||

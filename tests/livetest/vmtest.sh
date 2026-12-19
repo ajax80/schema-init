@@ -354,6 +354,19 @@ exec_stop=/bin/sh -c "echo stop >> /run/stopprobe.order"
 exec_stop_post=/bin/sh -c "echo post >> /run/stopprobe.order"
 EOF
 
+# remain_after_exit probe (#702): the stop command runs at shutdown, and PID 1
+# waits for it before it goes on to the filesystems
+cat > "$ROOT/etc/schema-init/services/test-remain.svc" <<'EOF'
+name=test-remain
+exec=/bin/sh
+args=-c
+args=exit 0
+oneshot=1
+remain_after_exit=1
+exec_stop=/bin/sh -c "sleep 1; echo REMAIN-STOP ran > /dev/console"
+stop_timeout_sec=10
+EOF
+
 # main_pid_notify probes: a launcher hands over to a child via MAINPID=. The
 # child that holds the notify sender keeps it alive, so PID 1 can attribute it.
 mpsvc() {  # name script [extra .svc lines]
@@ -1128,6 +1141,13 @@ grep -Eq "CGNEST-UP: nested" "$SERIAL" || { echo "  MISS: test-cgnest never nest
 grep -Eq "CGNEST-RESTART: state=[A-Z_]* runtime=present procs=[1-9]" "$SERIAL" || { echo "  MISS: nested service lost its cgroup on restart ($(grep -o 'CGNEST-RESTART:.*' "$SERIAL"))"; pass=0; }
 grep -Eq "CGNEST-STOP: removed" "$SERIAL" || { echo "  MISS: stop left the nested cgroup tree ($(grep -o 'CGNEST-STOP:.*' "$SERIAL"))"; pass=0; }
 grep -Eq "STOPCMD-ORDER: stop term post" "$SERIAL" || { echo "  MISS: exec_stop / SIGTERM / exec_stop_post out of order"; pass=0; }
+remain_at=$(grep -n "REMAIN-STOP ran" "$SERIAL" | cut -d: -f1 | tr '\n' ' ' || true)
+down_at=$(grep -n "shutdown: services down in" "$SERIAL" | head -1 | cut -d: -f1 || true)
+case $remain_at in
+  *" "*" ") echo "  MISS: remain_after_exit exec_stop ran more than once"; pass=0 ;;
+  "") echo "  MISS: remain_after_exit exec_stop did not run at shutdown"; pass=0 ;;
+  *) [ "${remain_at% }" -lt "${down_at:-0}" ] || { echo "  MISS: shutdown did not wait for a remain_after_exit exec_stop"; pass=0; } ;;
+esac
 grep -Eq "crash-retries: 3"  "$SERIAL" || { echo "  MISS: test-crash did not retry exactly max_restarts=3 times"; pass=0; }
 grep -Eq "crash-dormant: [1-9]" "$SERIAL" || { echo "  MISS: test-crash never went dormant"; pass=0; }
 grep -Eq "crashdep-spawn: [1-9]" "$SERIAL" || { echo "  MISS: dependent of a dormant non-critical dep never started"; pass=0; }

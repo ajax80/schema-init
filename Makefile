@@ -348,6 +348,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_kill_signal_live.sh
 	sh tests/test_exec_dirs_live.sh
 	sh tests/test_watch_path_live.sh
+	sh tests/test_remain_after_exit_live.sh
 	sh tests/test_timer_jitter_live.sh
 	sh tests/test_seccomp_live.sh
 	sh tests/test_bus_activate.sh
