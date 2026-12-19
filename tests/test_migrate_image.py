@@ -105,6 +105,8 @@ def run(cmd, **kwargs):
     calls.append(cmd)
     if "--enabled" in cmd and (root / "etc/systemd/system/multi-user.target.wants/livesys.service").exists():
         (root / "etc/schema-init/services/livesys.svc").touch()
+    if cmd[-1] == "webui-cockpit-ws":
+        (root / "etc/schema-init/services/webui-cockpit-ws.svc").write_text("name=webui-cockpit-ws\n")
     return subprocess.CompletedProcess(cmd, 0, "", "")
 
 
@@ -135,6 +137,8 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
         calls, flips = [], []
         (root / "etc/systemd/system/multi-user.target.wants/livesys.service").touch()
         (root / "etc/machine-id").write_text("uninitialized\n")
+        (root / "usr/lib/systemd/system").mkdir(parents=True, exist_ok=True)
+        (root / "usr/lib/systemd/system/webui-cockpit-ws.service").touch()
         before = snapshot(root)
         with patch.dict(os.environ, {"SCHEMA_IMAGE_BUILD": ""}):
             try:
@@ -166,9 +170,15 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
         check("desktop ordering", "dep=desktop-groups" in (services / "plasma-autologin.svc").read_text().splitlines())
         for unit in ("desktop-groups", "plasma-autologin"):
             check(unit, "dep=livesys" in (services / (unit + ".svc")).read_text().splitlines())
+        tmpf = (services / "tmpfiles.svc").read_text().splitlines()
+        check("boot-time tmpfiles", "args=--boot" in tmpf and "args=--exclude-prefix=/run/nologin" in tmpf
+              and {"dep=mount-fstab", "dep=machine-id"} <= set(tmpf))
+        check("desktop waits for /tmp/.X11-unix", "dep=tmpfiles" in (services / "plasma-autologin.svc").read_text().splitlines())
         check("flips", flips == ["arm", "confirm", "dbus-arm", "dbus-confirm"])
         check("machine-id left uninitialized", (root / "etc/machine-id").read_text() == "uninitialized\n")
-        check("only import", len(calls) == 1 and calls[0][1:] == [m._import_script(), "--enabled"])
+        check("only import", [c[1:] for c in calls] == [[m._import_script(), "--enabled"], [m._import_script(), "webui-cockpit-ws"]])
+        check("web UI only on a live boot, only once asked for", (services / "webui-cockpit-ws.svc").read_text().splitlines()[1:]
+              == ["condition=kernel_cmdline:rd.live.image", "condition=path_exists:/tmp/webui-cockpit-ws.env"])
         check("stage", m.stage.read_stage(tmp) == m.stage.R3_DONE
               and m.stage.read_extra(tmp)["image"] is True)
         manifest = m.Manifest.load()

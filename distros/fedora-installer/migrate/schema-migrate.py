@@ -331,6 +331,20 @@ def install_first_account_gate(manifest):
     manifest.add_file("/" + want)
 
 
+def install_webui(run=subprocess.run):
+    # Anaconda's web UI starts this by hand, so --enabled never carries it. Both
+    # conditions are read again at each start: idle at boot, dead once installed.
+    if not os.path.exists(P("usr/lib/systemd/system/webui-cockpit-ws.service")):
+        return
+    r = run([sys.executable, _import_script(), "webui-cockpit-ws"], capture_output=True, text=True,
+            env=dict(os.environ, MIGRATE_ROOT=ROOT))
+    svc = P("etc/schema-init/services/webui-cockpit-ws.svc")
+    if r.returncode or not os.path.exists(svc):
+        raise RuntimeError("webui-cockpit-ws did not import: " + r.stdout + r.stderr)
+    with open(svc, "a") as f:
+        f.write("condition=kernel_cmdline:rd.live.image\ncondition=path_exists:/tmp/webui-cockpit-ws.env\n")
+
+
 def install_anaconda_post():
     # Not post-scripts/*.ks: Anaconda 44 and 45 parse those in the main process,
     # but the module that runs scripts only has the kickstart it was handed.
@@ -1601,10 +1615,14 @@ def _deploy_image_profile(profile, run, flip):
     install_image_service(m, "mount-fstab")
     install_image_service(m, "machine-id")
     _add_unit_dep("dbus", "machine-id")
+    install_image_service(m, "tmpfiles")
+    _add_unit_dep("plasma-autologin", "tmpfiles")
     install_kernel_hook(m)
     _install_boot_default(m)
     install_first_account_gate(m)
     install_anaconda_post()
+    install_webui(run)
+    m.add_file("/etc/schema-init/services/webui-cockpit-ws.svc")
     m.save()
     finalize_image_flips(flip)
     return m

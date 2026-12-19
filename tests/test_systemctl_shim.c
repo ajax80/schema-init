@@ -338,6 +338,52 @@ static int urun(const char *a, const char *b, const char *c) {
     return shim_dispatch(n, argv);
 }
 
+static void fake_proc(const char *pid, const char *start, const char *env, size_t n) {
+    char p[256], d[256];
+    snprintf(d, sizeof d, "proc/%s", pid);
+    mkdir(sb("proc"), 0755); mkdir(sb(d), 0755);
+    snprintf(p, sizeof p, "%s/stat", d);
+    char st[256];
+    /* a comm with a space and ')' in it must not shift the fields */
+    snprintf(st, sizeof st, "%s (a b) c) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %s 0 0\n", pid, start);
+    put(p, st);
+    snprintf(p, sizeof p, "%s/environ", d);
+    FILE *f = fopen(sb(p), "w");
+    assert(f && fwrite(env, 1, n, f) == n);
+    fclose(f);
+}
+
+static void test_show_environment(void) {
+    char buf[2048], out[300];
+    setup_sandbox();
+    setenv("XDG_RUNTIME_DIR", "/run/user/7", 1);
+    setenv("SCHEMA_SHIM_PROC", sb("proc"), 1);
+    mkdir(sb("proc"), 0755);
+    snprintf(out, sizeof out, "%s", sb("out"));
+    fflush(stdout);
+    int keep = dup(1), fd = open(out, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    dup2(fd, 1);
+    int none = urun("show-environment", NULL, NULL);
+#define E(s) s, sizeof(s) - 1
+    /* not the desktop: no display; another runtime dir; a later ssh -X shell */
+    fake_proc("10", "5", E("XDG_RUNTIME_DIR=/run/user/7\0DBUS_SESSION_BUS_ADDRESS=unix:path=/b\0"));
+    fake_proc("11", "6", E("XDG_RUNTIME_DIR=/run/user/8\0WAYLAND_DISPLAY=wrong\0DBUS_SESSION_BUS_ADDRESS=x\0"));
+    fake_proc("9", "900", E("XDG_RUNTIME_DIR=/run/user/7\0DISPLAY=:10\0DBUS_SESSION_BUS_ADDRESS=x\0"));
+    fake_proc("300", "70", E("XDG_RUNTIME_DIR=/run/user/7\0WAYLAND_DISPLAY=wayland-0\0LD_PRELOAD=/evil\0"
+                             "PATH=/evil\0XAUTHORITY=\0DISPLAY=:0\nLD_PRELOAD=/evil\0NOTWAYLAND_DISPLAY=1\0"
+                             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/7/bus\0"));
+    int found = urun("show-environment", NULL, NULL);
+    fflush(stdout);
+    dup2(keep, 1); close(keep); close(fd);
+    FILE *f = fopen(out, "r");
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    buf[n] = 0; fclose(f);
+    assert(none == 1 && found == 0);
+    assert(strcmp(buf, "WAYLAND_DISPLAY=wayland-0\nXDG_RUNTIME_DIR=/run/user/7\n"
+                       "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/7/bus\n") == 0);
+    unsetenv("SCHEMA_SHIM_PROC");
+}
+
 static void test_user(void) {
     char link[512], tgt[512];
     ssize_t n;
@@ -1142,6 +1188,7 @@ int main(void) {
     test_is_active_from_shm();
     printf("passthrough systemctl-shim tests passed\n");
     test_user();
+    test_show_environment();
     printf("user systemctl-shim tests passed\n");
     test_instance_parse();
     test_instance_run();

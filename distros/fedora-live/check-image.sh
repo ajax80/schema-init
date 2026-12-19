@@ -31,6 +31,10 @@ if not svc.is_file() or "dep=machine-id" not in (services / "dbus.svc").read_tex
 for name in ("boot/schema-init/first-account", "var/lib/schema-init/first-account"):
     if (root / name).exists():
         sys.exit(name + ": the image carries a first-account ticket")
+if not (services / "tmpfiles.svc").is_file() or "dep=tmpfiles" not in (services / "plasma-autologin.svc").read_text().splitlines():
+    sys.exit("the desktop does not wait for tmpfiles.svc: no /tmp/.X11-unix, no X11 apps, no installer window")
+if (root / "usr/lib/systemd/system/webui-cockpit-ws.service").exists() and not (services / "webui-cockpit-ws.svc").is_file():
+    sys.exit("missing webui-cockpit-ws.svc: the installer would never open")
 units = root / "etc/systemd/system"
 for name in ("schema-first-account-gate.service", "plasma-setup.service.d/50-schema-first-account.conf",
              "display-manager.service.d/50-schema-first-account.conf"):

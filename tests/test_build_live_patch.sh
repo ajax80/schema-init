@@ -41,7 +41,7 @@ touch "$svc"/{1..20}.svc "$svc/../boot-default" "$tmp/usr/lib/kernel/install.d/9
 echo condition=kernel_cmdline:rd.live.image > "$svc/livesys.svc"
 echo done | tee "$state/firstboot.state" > "$state/dbus-flip.state"
 echo '{"stage":"R3_DONE","image":true}' > "$state/wizard-stage.json"
-touch "$svc/machine-id.svc"; echo dep=machine-id > "$svc/dbus.svc"
+touch "$svc/machine-id.svc"; echo dep=machine-id > "$svc/dbus.svc"; touch "$svc/tmpfiles.svc"; echo dep=tmpfiles > "$svc/plasma-autologin.svc"
 echo uninitialized > "$tmp/etc/machine-id"
 sd=$tmp/etc/systemd/system
 mkdir -p "$sd"/{multi-user.target.wants,plasma-setup.service.d,display-manager.service.d} "$tmp/usr/libexec/schema-init" "$tmp/usr/share/anaconda" "$tmp/boot"
@@ -62,6 +62,12 @@ refuse plasma-setup.service.d
 mv "$tmp/held" "$sd/plasma-setup.service.d/50-schema-first-account.conf"
 mv "$tmp/usr/share/anaconda/interactive-defaults.ks" "$tmp/held"
 refuse interactive-defaults
+mv "$svc/tmpfiles.svc" "$tmp/held2"
+refuse tmpfiles
+mv "$tmp/held2" "$svc/tmpfiles.svc"
+mkdir -p "$tmp/usr/lib/systemd/system"; touch "$tmp/usr/lib/systemd/system/webui-cockpit-ws.service"
+refuse webui-cockpit-ws.svc
+rm "$tmp/usr/lib/systemd/system/webui-cockpit-ws.service"
 mv "$tmp/held" "$tmp/usr/share/anaconda/interactive-defaults.ks"
 echo 0123456789abcdef0123456789abcdef > "$tmp/etc/machine-id"
 if "$live/check-image.sh" "$tmp" 2>"$tmp/error"; then exit 1; fi

@@ -1,0 +1,19 @@
+# systemd-tmpfiles-setup's job. Without /tmp/.X11-unix kwin makes no X socket, and
+# Anaconda's browser is an X11 client. No --remove: other services are already
+# starting. /run/nologin would refuse every non-root login; /dev is PID 1's.
+name=tmpfiles
+exec=/usr/bin/systemd-tmpfiles
+args=--create
+args=--boot
+args=--exclude-prefix=/dev
+args=--exclude-prefix=/run/nologin
+oneshot=1
+needs_root=1
+critical=0
+no_new_privs=0
+private_tmp=0
+protect_system=0
+protect_home=0
+syscall_deny=0
+dep=mount-fstab
+dep=machine-id
