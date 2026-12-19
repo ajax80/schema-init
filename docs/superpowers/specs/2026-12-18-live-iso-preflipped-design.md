@@ -312,6 +312,61 @@ ahead of that.
 Install from either boot entry gives the same schema-first target, since both
 boot the same image (this is our call).
 
+### 5a. First account, default entry, graphical installer
+
+Added 2026-12-18 after the F45 VM run. Jonathan chose running Fedora's account
+setup under schema-init over a first boot on systemd. Feasibility was reviewed
+by Troy (thread 52e838ab0cc94e2d), then spiked by hand in a VM: Plasma Setup
+created an account under schema-init and the next cold boot logged into it.
+
+**Why.** On F45 KDE the installer creates no account. `plasma-setup` does, on
+first boot: its boot utility tells the display manager to log in the
+`plasma-setup` system user, and the wizard runs from that user's autostart. The
+user has no password, and a shipped polkit rule lets it create administrators.
+Its login is therefore a privileged operation.
+
+**The ticket.** "No accounts found" never opens setup. A one-time ticket does:
+
+- `/var/lib/schema-init/first-account`, root-owned, mode 0600, holding the
+  target root filesystem's UUID. Only the installer's post-install script
+  writes it, on the target. `check-image.sh` refuses an image that carries one.
+- `schema-plasma-autologin.sh` opens setup only if all of these hold: the
+  ticket is a regular root-owned 0600 file, its UUID matches `/`, there is no
+  account with uid 1000-64999, no `/etc/plasma-setup-done`, no `user.conf`, and
+  no `rd.live.image`. Anything else is a refusal, with the reason logged.
+- It claims the ticket first, by an atomic rename to `first-account.claimed`
+  and a sync. If the rename fails, setup does not open.
+- It runs `systemd-tmpfiles --create` on the package's tmpfiles file to build
+  `/run/plasma-setup`, then one session as `plasma-setup`. It never loops back
+  into that session, whatever the exit code.
+
+**Success** is the done flag plus a real account with a password, never the
+session's exit alone. The script then deletes the claimed ticket and reboots,
+which ends every setup process and privilege.
+
+**Interrupted setup** is a claimed ticket without success, even if a partial
+account exists. schema-init never reopens setup. It sets GRUB's one-shot
+`next_entry` to the stock entry and reboots. Fedora's own service finishes setup
+there, guarded by its done flag. The next schema-init boot sees success and
+deletes the claimed ticket. Without a stock entry, it stops with a message on
+the console instead of rebooting.
+
+**Default entry.** The same post-install script sets `saved_entry` to the schema
+entry that twins the installed kernel, not a lexical newest and never rescue.
+Whether Anaconda writes grubenv after it is unproven: check on the detached disk.
+
+**Our wizard** stays quiet at `R3_DONE`: image mode removes its autostart.
+
+**Graphical installer.** Image mode carries `webui-cockpit-ws` as a live-only,
+on-demand service, and the shim gains `systemctl --user show-environment`. Values
+imported into root's environment are limited to a named allowlist. The TLS proxy
+is added only if a local install proves to need it. Test by clicking the desktop
+icon. If it can't be made to work, the stock-entry note in section 4 applies.
+
+**Tests.** Each refusal condition on its own, a failed claim, a reboot between
+claim and success, a partial account, and a second boot after success. Then the
+full path on F44 and F45: icon install, reboot, setup, reboot, desktop.
+
 ### 6. Verification (the gate before upload)
 
 In a UEFI VM and a BIOS VM, for both F44 and F45:
