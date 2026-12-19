@@ -53,11 +53,14 @@ def check_system(n):
     if (read("/proc/1/comm") or "").strip() != "schema-init":
         say("FAIL", "PID 1 is not schema-init; use plain `dnf system-upgrade` on this boot")
     rc, out, err = run("schema-ctl", "verify", "--quiet")
-    if rc in (0, 3):
+    lines = [ln for ln in (out + err).splitlines() if ln.strip()][:12]
+    if rc == 0:
         say("PASS", "schema-ctl verify: nothing failing")
+    elif rc == 3:
+        say("WARN", "schema-ctl verify could not resolve everything; `schema-snapshot arm` will refuse until it can", *lines)
     else:
         say("FAIL", "schema-ctl verify is not clean (exit %d); fix it or accept the changes first" % rc,
-            *[ln for ln in (out + err).splitlines() if ln.strip()][:12])
+            *lines)
 
 
 def check_staged():
@@ -125,13 +128,26 @@ def check_transaction(n, extra, yes):
         say("FAIL", "dnf found no way to Fedora %d" % n, *lines[-15:])
         return None
     # dnf leaves out a repo it can't load and carries on
-    dead = sorted(set(re.findall(r"^>>> .* - (https?://\S+?)(?:/repodata/repomd\.xml)?$", err, re.M)))
+    dead, name = {}, "?"
+    for ln in err.splitlines():
+        if ln.startswith(">>> "):
+            dead.setdefault(name, ln[4:])
+        elif re.search(r"\d+% \|", ln):
+            name = re.sub(r"\s+\d+% \|.*", "", ln).strip()
     if dead:
-        say("WARN", "repos with nothing for Fedora %d yet; their packages stay as they are:" % n, *dead)
+        say("WARN", "repos dnf could not load for Fedora %d; their packages stay as they are:" % n,
+            *["%s: %s" % (r, re.sub(r" for https?://.*", "", w)) for r, w in sorted(dead.items())])
     skipped = [k for k in t if k.startswith("Skipping")]
     for k in skipped:
         say("WARN", "dnf skips packages (%s)" % k[9:], ", ".join(p[0] for p in t[k]))
     gone = [p for k in t if k.startswith("Removing") for p in t[k]]
+    # dnf drops the oldest kernel when it installs a new one (installonly_limit)
+    if any(p[0] == "kernel-core" for k in t if k.startswith("Installing") for p in t[k]):
+        old = {p[2] for p in gone if p[0] == "kernel-core"}
+        kern = [p for p in gone if p[2] in old and re.match(r"kernel(-|$)", p[0])]
+        gone = [p for p in gone if p not in kern]
+        if old:
+            print("       the oldest kernel goes, as with any kernel update: " + ", ".join(sorted(old)))
     down = [p for p in t.get("Downgrading", [])]
     if gone:
         say("WARN" if yes else "FAIL", "%d packages would be removed%s" % (len(gone), "" if yes else "; --yes accepts that"),
@@ -140,7 +156,8 @@ def check_transaction(n, extra, yes):
         say("PASS", "the transaction resolves and removes nothing")
     if down:
         say("WARN", "%d packages would go to an older version" % len(down), *short(down))
-    m = re.search(r"Need to download ([\d.]+) (\w+)", err + out)
+    # not "Need to download": that leaves out what the cache already has
+    m = re.search(r"Total size of inbound packages is ([\d.]+) (\w+)", err + out)
     if not m or m.group(2) not in UNITS:
         say("FAIL", "cannot read the download size from dnf's output")
         return t, None
@@ -158,6 +175,12 @@ def fstype(path):
     return run("findmnt", "-nro", "FSTYPE", "-T", path)[1].strip().split("\n")[-1]
 
 
+def is_mount(mnt):
+    if ROOT:
+        return mnt in (read("/mounts") or "").split()
+    return os.path.ismount(mnt)
+
+
 def check_space(download):
     root = ROOT or "/"
     free, unalloc = shutil.disk_usage(root).free, None
@@ -165,11 +188,13 @@ def check_space(download):
         rc, out, err = run("btrfs", "filesystem", "usage", "-b", root)
         u = re.search(r"Device unallocated:\s+(\d+)", out)
         d = re.search(r"^Data,\w+: Size:(\d+), Used:(\d+)", out, re.M)
-        if rc or not u or not d:
+        ratio = re.search(r"Data ratio:\s+([\d.]+)", out)
+        if rc or not u or not d or not ratio:
             say("FAIL", "cannot read btrfs usage of /: " + (err.strip() or "unexpected output"))
             return
         unalloc = int(u.group(1))
-        free = unalloc + int(d.group(1)) - int(d.group(2))
+        # unallocated is raw: RAID1 and DUP write everything twice
+        free = int(unalloc / float(ratio.group(1))) + int(d.group(1)) - int(d.group(2))
     if download is not None:
         need = SPACE_FACTOR * download + SPACE_EXTRA
         say("PASS" if free >= need else "FAIL", "space on /: %s free, %s needed (up to %s to download)"
@@ -182,16 +207,25 @@ def check_space(download):
         if unalloc < UNALLOC_MIN:
             say("FAIL", "btrfs has only %s unallocated, %s needed for metadata" % (gib(unalloc), gib(UNALLOC_MIN)),
                 "free some first: btrfs balance start -dusage=50 /")
-        snaps = re.findall(r"path (\S*schema-snap-\S+)", run("btrfs", "subvolume", "list", "/")[1])
+        # NAME-home goes with NAME; deleting it alone breaks NAME's boot entry
+        snaps = [s for s in re.findall(r"path (schema-snap-[^/\s]+)$", run("btrfs", "subvolume", "list", "/")[1], re.M)
+                 if not s.endswith("-home")]
         if snaps:
             say("WARN", "snapshots hold on to old files: " + ", ".join(snaps),
-                "deleting files frees nothing while one shares them (schema-snapshot delete NAME)")
+                "deleting files frees nothing while one shares them; `schema-snapshot list` shows which you may delete")
     for mnt, floor in (("/boot", 0), ("/boot/efi", 20 << 20)):
-        if not os.path.ismount(ROOT + mnt) and not (ROOT and os.path.isdir(ROOT + mnt)):
+        if not is_mount(mnt):
+            if re.search(r"^[^#\s]\S*\s+%s/?\s" % mnt, read("/etc/fstab") or "", re.M):
+                kver = (read("/proc/sys/kernel/osrelease") or "?").strip()
+                if mnt == "/boot" and os.path.exists(ROOT + "/boot/vmlinuz-" + kver):
+                    say("WARN", "/boot is in fstab but not mounted, and the running kernel is in the plain directory",
+                        "if GRUB reads it there, the fstab line is stale: mounting it would hide the real /boot")
+                else:
+                    say("FAIL", "%s is in fstab but not mounted; the new kernel would land under it" % mnt)
             continue
         # the new kernel's image and initramfs land beside the old ones
         if mnt == "/boot":
-            big = [max([os.path.getsize(f) for f in glob.glob(ROOT + g)] or [0])
+            big = [max([os.path.getsize(f) for f in glob.glob(ROOT + g) if "-0-rescue-" not in f] or [0])
                    for g in ("/boot/vmlinuz-*", "/boot/initramfs-*")]
             floor = 2 * sum(big) + (50 << 20)
         f = shutil.disk_usage(ROOT + mnt).free
@@ -206,12 +240,13 @@ def check_services():
         except OSError:
             continue
         # importers before #594 left these on PID 1's 90 s start limit
-        if s.startswith("# generated by schema-import") and re.search(r"^oneshot=1$", s, re.M) \
+        # akmods counts whoever wrote it: PID 1's limit does not ask
+        if (s.startswith("# generated by schema-import") or f.endswith("/akmods.svc")) and re.search(r"^oneshot=1$", s, re.M) \
                 and not re.search(r"^start_timeout_sec=", s, re.M):
             stale.append(os.path.basename(f)[:-4])
     if "akmods" in stale:
-        say("FAIL", "akmods.svc is an old import: its module build is killed after 90 s on the first boot",
-            "re-import it, then `schema-ctl verify --accept`")
+        say("FAIL", "akmods.svc has no start_timeout_sec=0: its module build is killed after 90 s on the first boot",
+            "re-import it or add the line, then `schema-ctl verify --accept`")
         stale.remove("akmods")
     if stale:
         say("WARN", "old imports with a 90 s start limit: " + ", ".join(stale))

@@ -53,10 +53,10 @@ class Box:
             f.write(err)
         self.stub("dnf5", 'echo "$*" >> %s/dnf.args; cat %s/tx; cat %s/err >&2; exit 1' % (self.d, self.d, self.d))
 
-    def btrfs(self, free, unalloc, snaps=""):
+    def btrfs(self, free, unalloc, snaps="", ratio="1.00"):
         self.stub("btrfs", """case "$1" in
-filesystem) printf 'Overall:\\n    Device unallocated:\\t\\t%d\\n\\nData,single: Size:%d, Used:0 (0%%%%)\\n' ;;
-subvolume) printf '%s' ;; esac""" % (unalloc, free - unalloc, snaps))
+filesystem) printf 'Overall:\\n    Device unallocated:\\t\\t%d\\n    Data ratio:\\t%s\\n\\nData,single: Size:%d, Used:0 (0%%%%)\\n' ;;
+subvolume) printf '%s' ;; esac""" % (unalloc, ratio, free - unalloc, snaps))
 
     def tree(self):
         return sorted((os.path.join(a, f), os.lstat(os.path.join(a, f)).st_mtime_ns)
@@ -91,7 +91,7 @@ check("same python: no warning", lambda b: None, 0, "0 fail, 0 warn")
 check("skipping a release", lambda b: None, 1, "one release at a time", n="47")
 check("PID 1 is systemd", lambda b: b.put("/proc/1/comm", "systemd\n"), 1, "PID 1 is not schema-init")
 check("verify fails", lambda b: b.stub("schema-ctl", "echo '[FAIL] fstab'; exit 1"), 1, "[FAIL] fstab")
-check("verify only unresolved", lambda b: b.stub("schema-ctl", "exit 3"), 0, "nothing failing")
+check("verify only unresolved: arm would refuse", lambda b: b.stub("schema-ctl", "echo '[UNRESOLVED] fstab'; exit 3"), 0, "[UNRESOLVED] fstab")
 check("another update staged", lambda b: os.symlink("/x", b.root + "/system-update"), 1, "another offline update is staged")
 check("stored dnf transaction", lambda b: b.put("/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml",
       'status = "download-complete"\n'), 1, "download-complete")
@@ -105,14 +105,35 @@ check("removals stop it", rm, 1, "VirtualBox 7.2-1.el10")
 check("--yes accepts removals", rm, 0, "VirtualBox 7.2-1.el10", "--yes")
 check("removed dependents count too", lambda b: b.dnf("Removing dependent packages:\n foo  x86_64 0:1-1  @System  1 MiB\n"), 1, "foo 1-1")
 check("downgrades are listed", lambda b: b.dnf("Downgrading:\n tar  x86_64 0:1.35-9.fc45  fedora  1 MiB\n"), 0, "tar 1.35-9.fc45")
-check("repo without the new release", lambda b: b.dnf(err=">>> Status code: 404 for https://x.test/46/repodata/repomd.xml (IP: 1.2.3.4)"
-      " - https://x.test/46/repodata/repomd.xml\n" + SIZE), 0, "       https://x.test/46\n")
+check("repo without the new release", lambda b: b.dnf(err=" Docker CE          100% |   2.1 KiB/s |   1.5 KiB |  00m01s\n>>> Status code: 404 for https://x.test/46/repodata/repomd.xml (IP: 1.2.3.4)"
+      " - https://x.test/46/repodata/repomd.xml\n" + SIZE), 0, "       Docker CE: Status code: 404\n")
+check("repo with a bad signature", lambda b: b.dnf(err=" Tailscale          100% |   2.1 KiB/s |   1.5 KiB |  00m01s\n"
+      ">>> repomd.xml GPG signature verification error: Signing key not found\n" + SIZE), 0, "Tailscale: repomd.xml GPG signature")
+check("cached packages still need room", lambda b: (b.dnf(err="Total size of inbound packages is 8 GiB. Need to download 0 B.\n"),
+      b.btrfs(free=31 * G, unalloc=14 * G)), 1, "52.0G needed")
+KERN = ("Installing:\n kernel-core  x86_64 0:7.4-1.fc46  fedora  90 MiB\nRemoving:\n kernel-core  x86_64 0:7.1-1.fc45  @System  90 MiB\n"
+        "Removing dependent packages:\n kernel-modules  x86_64 0:7.1-1.fc45  @System  90 MiB\n%s")
+check("the oldest kernel going is no removal", lambda b: b.dnf(KERN % ""), 0, "the oldest kernel goes", absent="would be removed")
+check("a real removal beside it still counts", lambda b: b.dnf(KERN % " foo  x86_64 0:1-1  @System  1 MiB\n"), 1, "1 packages would be removed")
+check("RAID1 writes twice", lambda b: b.btrfs(free=60 * G, unalloc=60 * G, ratio="2.00"), 1, "30.0G free")
 check("unreadable download size", lambda b: b.dnf(err="aborted\n"), 1, "cannot read the download size")
 # blakbox 2026-12-16: 8G to download, 31G free, 14G unallocated; it ran out
 check("the box that ran out of space", lambda b: b.btrfs(free=31 * G, unalloc=14 * G), 1, "31.0G free, 52.0G needed")
 check("no room for metadata", lambda b: b.btrfs(free=90 * G, unalloc=G), 1, "btrfs balance start -dusage=50 /")
-check("snapshots named", lambda b: b.btrfs(60 * G, 20 * G, "ID 300 gen 1 top level 5 path schema-snap-2026-x\\n"), 0, "schema-snap-2026-x")
+check("snapshots named", lambda b: b.btrfs(60 * G, 20 * G, "ID 300 gen 1 top level 5 path schema-snap-2026-x\\nID 301 gen 1 top level 5 path schema-snap-2026-x-home\\n"), 0,
+      "schema-snap-2026-x", absent="x-home")
+fstab = lambda b: b.put("/etc/fstab", "UUID=1 / btrfs defaults 0 0\nUUID=2 /boot ext4 defaults 1 2\n")
+check("/boot in fstab, not mounted", fstab, 1, "/boot is in fstab but not mounted")
+check("stale fstab line for /boot", lambda b: (fstab(b), b.put("/proc/sys/kernel/osrelease", "7.3\n"), b.put("/boot/vmlinuz-7.3", "")), 0,
+      "the fstab line is stale")
+def boot(b):
+    fstab(b); b.put("/mounts", "/boot\n")
+    for f, n in (("vmlinuz-7", 19), ("initramfs-7.img", 57), ("initramfs-0-rescue-x.img", 187)):
+        b.put("/boot/" + f, ""); os.truncate(b.root + "/boot/" + f, n << 20)
+check("/boot: the rescue image is not counted", boot, 0, "202 needed")
 check("old akmods import", lambda b: b.put("/etc/schema-init/services/akmods.svc", SVC % "akmods"), 1, "killed after 90 s")
+check("hand-written akmods.svc", lambda b: b.put("/etc/schema-init/services/akmods.svc", "name=akmods\nexec=/bin/true\noneshot=1\n"), 1,
+      "killed after 90 s")
 check("current akmods import", lambda b: b.put("/etc/schema-init/services/akmods.svc", SVC % "akmods" + "start_timeout_sec=0\n"), 0,
       "0 fail, 0 warn")
 check("other old import only warns", lambda b: b.put("/etc/schema-init/services/foo.svc", SVC % "foo"), 0, "90 s start limit: foo")
