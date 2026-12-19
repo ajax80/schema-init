@@ -30,22 +30,32 @@ splash() {
         mkdir -p /run/plymouth 2>/dev/null
         # without rhgb/splash it would only show the text log
         timeout 10 "$D" --mode=boot --pid-file=/run/plymouth/pid \
-            --kernel-command-line="$(cat "$CMDLINE" 2>/dev/null) rhgb splash" || return 1
+            --kernel-command-line="$(cat "$CMDLINE" 2>/dev/null) rhgb splash" || { timeout 10 "$P" quit; return 1; }
     fi
     timeout 5 "$P" change-mode --updates
     timeout 10 "$P" show-splash
-    timeout 5 "$P" --ping 2>/dev/null
+    timeout 5 "$P" --ping 2>/dev/null && return
+    # up but not answering: it must not cover the text
+    timeout 10 "$P" quit
+    return 1
 }
 # no plymouth: the updater's own lines on tty1 as well as in the log
 run_updater() {
     splash && shown=1
     if [ -n "$shown" ] || [ ! -w "$TTY" ]; then "$@"; return; fi
-    RCF=$(mktemp) || { "$@"; return; }
+    d=$(mktemp -d) && mkfifo "$d/p" || { "$@"; return; }
     # a stray Ctrl-S must not stop a transaction half way
     stty -ixon < "$TTY" 2>/dev/null
-    { { "$@" 2>&1; echo $? >&3; } | tee -a --output-error=warn "$TTY" >&4; } 3>"$RCF" 4>&1
-    read -r r < "$RCF"; rm -f "$RCF"
-    return "${r:-1}"
+    tee -a "$TTY" < "$d/p" & t=$!
+    r=0
+    "$@" > "$d/p" 2>&1 || r=$?
+    # a daemon a package script left behind keeps the pipe open: give tee a
+    # moment for the last lines, but never wait for the end of file
+    i=0
+    while kill -0 "$t" 2>/dev/null && [ $i -lt 2 ]; do sleep 1; i=$((i+1)); done
+    kill "$t" 2>/dev/null
+    rm -rf "$d"
+    return "$r"
 }
 shown=
 # booting on after all: nothing else would take the splash down

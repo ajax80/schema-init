@@ -13,16 +13,18 @@ mkdir -p "$R"/{sbin,bin,usr/bin,usr/libexec/schema-init,etc/schema-init/services
 cp "$REPO/schema-init" "$R/sbin/"; ln -s /sbin/schema-init "$R/init"
 make -s -C "$REPO" vm-schema-ctl SCTL="$R/bin/schema-ctl"
 cp "$BB" "$R/bin/busybox"
-for a in sh cat sleep echo grep readlink rm mkdir mktemp tee stty env head timeout; do ln -s /bin/busybox "$R/bin/$a"; done
+for a in mkfifo kill ls sh cat sleep echo grep readlink rm mkdir mktemp tee stty env head timeout; do ln -s /bin/busybox "$R/bin/$a"; done
 cp "$REPO/scripts/schema-system-update" "$R/usr/libexec/schema-init/"
 cp "$REPO/services/system-update.svc" "$R/etc/schema-init/services/"
-printf '#!/bin/sh\necho REBOOT-ASKED > /dev/console\nexec /bin/schema-ctl reboot\n' > "$R/usr/bin/reboot"
+printf '#!/bin/sh\necho REBOOT-ASKED > /dev/console\ngrep -rh "progress line" /run /var/log > /dev/console 2>/dev/null\nexec /bin/schema-ctl reboot\n' > "$R/usr/bin/reboot"
 cat > "$R/usr/bin/dnf5" <<'EOF'
 #!/bin/sh
 echo "UPDATER-START $*" > /dev/console
 sleep 3
 echo "HELD: $(schema-ctl status desktop | grep held)" > /dev/console
 schema-ctl reload > /dev/console 2>&1
+schema-ctl add /etc/late.svc > /dev/console 2>&1
+(sleep 50) &
 sleep 2
 echo "AFTER-RELOAD: $(schema-ctl status desktop | grep held)" > /dev/console
 echo "[1/1] progress line"
@@ -34,6 +36,8 @@ svc desktop 'echo DESKTOP-UP > /dev/console; exec sleep 1000' ''
 svc unrelated 'echo UNRELATED-UP > /dev/console; exec sleep 1000' ''
 svc stopper 'sleep 4; echo BOOTED-ON > /dev/console; exec schema-ctl poweroff' $'oneshot=1\ndep=desktop\n'
 chmod 644 "$R"/etc/schema-init/services/*
+
+printf 'name=late\nexec=/bin/sh\nargs=-c\nargs=echo LATE-UP > /dev/console; exec sleep 1000\nneeds_root=1\n' > "$R/etc/late.svc"; chmod 644 "$R/etc/late.svc"
 
 boot() { # name link-target
     ln -sfn "$2" "$R/system-update"
@@ -52,8 +56,10 @@ has staged "UPDATER-START offline _execute" "staged: the updater runs"
 has staged DBUS-UP "staged: what it needs starts"
 has staged "HELD: held" "staged: status says held"
 has staged "AFTER-RELOAD: held" "staged: a reload mid-update holds too"
-hasnt staged "DESKTOP-UP\|UNRELATED-UP\|BOOTED-ON" "staged: nothing else starts, up to the reboot"
-has staged REBOOT-ASKED "staged: reboots when done"
+hasnt staged "DESKTOP-UP\|UNRELATED-UP\|BOOTED-ON\|LATE-UP" "staged: nothing else starts, up to the reboot"
+has staged "late held until" "staged: a service added mid-update is held"
+has staged "progress line" "staged: progress reaches the log"
+has staged REBOOT-ASKED "staged: reboots when done, though a child of the updater lives on"
 has unknown "DESKTOP-UP" "unknown link: the desktop starts"
 has unknown "UNRELATED-UP" "unknown link: so does the rest"
 has unknown BOOTED-ON "unknown link: the boot completes"

@@ -129,7 +129,9 @@ The box reboots or powers off when the updater is done, failed or not, and the
 link is gone, so an update never runs twice. If it can't reboot, or the link
 points at no known updater, the held services start and the boot goes on.
 A service your updates need goes into a drop-in: `after=NAME` in
-`/etc/schema-init/services/system-update.svc.d/10-local.conf`.
+`/etc/schema-init/services/system-update.svc.d/10-local.conf` (ten at most: a
+service takes 24 `after=` lines and `system-update` uses 14; `after=` a group
+covers more).
 
 ## Environment and pre-start commands
 

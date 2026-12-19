@@ -120,6 +120,14 @@ printf '#!/bin/sh\necho "reboot $*" >> "%s/calls"\n' "$T" > "$T/reboot"
 ln -sfn "$T/elsewhere" "$T/system-update"; rm -f "$T/ply.up"; PLY=$T/bin run
 ok "unknown target: no splash" '! grep -q ^plymouth "$T/calls"'
 
+cp "$T/reboot" "$T/poweroff"
+# no plymouth: a daemon left by a package script keeps the output pipe open
+printf '#!/bin/sh\n(sleep 20) &\necho "[ 42/100] Installing glibc"\n' > "$T/dnf5"; dnf_link
+t0=$(date +%s); PLY=$T/nobin run; t1=$(date +%s)
+ok "a child the updater leaves behind does not hold up the reboot" '[ $((t1 - t0)) -lt 10 ] && grep -q "42/100" "$T/tty" && grep -q "42/100" "$T/out" && grep -q "^\(reboot\|poweroff\)" "$T/calls"'
+printf '#!/bin/sh\n[ "$1" = --ping ] && exit 1\necho "plymouth $*" >> "%s/calls"\n' "$T" > "$T/bin/plymouth"; dnf_link; PLY=$T/bin run
+ok "a splash that does not answer is taken down, progress on the tty" 'grep -qx "plymouth quit" "$T/calls" && grep -q "42/100" "$T/tty"'
+
 # a link that can't be removed would run the update at every boot
 mkdir "$T/ro"; ln -s "$T/PackageKit/prepared-update" "$T/ro/link"; chmod 555 "$T/ro"
 : > "$T/calls"

@@ -536,6 +536,7 @@ static void breaker_clear(service_t *svc) {
 }
 
 static void fallback_up(service_t *fb) {
+    fb->update_held = 0;   /* the updater needs it */
     fb->standby_up = 1;
     fb->flags &= ~SVC_NO_RESTART;
     if (fb->child_pid <= 0 && (fb->inst.state == STATE_EXCISED || fb->inst.state == STATE_PERFECT)) {
@@ -2959,10 +2960,17 @@ static void ctl_cmd(int fd, char *line) {
         /* Arm timers added at runtime, mirroring the boot/reload arm sites.
          * Without this the timer keeps timer_next=0 (a past CLOCK_REALTIME
          * instant) and fires once immediately on the next tick. */
-        if (services[svc_count].flags & SVC_TIMER) timer_arm(&services[svc_count]);
-        if (services[svc_count].flags & SVC_PATH) path_arm(&services[svc_count]);
-        ctl_writef(fd, "ok: %s queued\n", services[svc_count].name);
-        svc_count++;
+        j = svc_count++;
+        /* a scriptlet's add during an offline update waits like the rest */
+        if (update_on) update_hold(update_idx());
+        if (services[j].update_held) {
+            ctl_writef(fd, "ok: %s held until the offline update is done\n", services[j].name);
+            ctl_end(fd);
+            return;
+        }
+        if (services[j].flags & SVC_TIMER) timer_arm(&services[j]);
+        if (services[j].flags & SVC_PATH) path_arm(&services[j]);
+        ctl_writef(fd, "ok: %s queued\n", services[j].name);
         ctl_end(fd);
         return;
 
@@ -3779,7 +3787,7 @@ static int handle_reload(int evict_mode, char *err, size_t errsz) {
     service_cgroup_root_low(services, svc_count);
     eviction_readded();
 
-    if (update_on && update_idx() >= 0) update_hold(update_idx());
+    if (update_on) update_hold(update_idx());
     dynuser_apply_all();
     for (i = 0; i < svc_count; i++) {
         service_t *s = &services[i];
@@ -4094,6 +4102,14 @@ static void shutdown_ordered(void) {
 }
 
 
+static void svc_states_fill(uint8_t *out) {
+    for (int i = 0; i < svc_count; i++) {
+        uint8_t s = services[i].inst.state;
+        int armed = (services[i].flags & (SVC_TIMER | SVC_PATH)) && (s == STATE_NEW_PROCESS || s == STATE_FULL_TRUST);
+        out[i] = armed ? STATE_PERFECT : s;
+    }
+}
+
 /* ── offline update profile (#699) ────────────────────────────────────────
  * systemd isolates system-update.target: rpm must not swap glibc, python and
  * dbus under a running desktop. Here the rest is held like a stopped service
@@ -4115,11 +4131,12 @@ static void update_need(int i, uint8_t *need) {
 }
 
 /* Also after a reload or re-exec mid-update (a package brings a .svc, or
- * schema-init itself): what is new and not needed is held too. */
+ * schema-init itself): what is new and not needed is held too. u < 0: the
+ * updater's own .svc is gone while it still runs. */
 static int update_hold(int u) {
     uint8_t need[MAX_SERVICES] = {0};
     int n = 0;
-    update_need(u, need);
+    if (u >= 0) update_need(u, need);
     for (int i = 0; i < svc_count; i++) {
         service_t *s = &services[i];
         if (need[i] || s->update_held || s->child_pid > 0 || s->inst.state != STATE_NEW_PROCESS) continue;
@@ -4145,6 +4162,8 @@ void engine_update_profile(const char *link) {
 
 static void update_release(service_t *s) {
     restart_policy_restore(s);
+    if (s->child_pid > 0) return;
+    s->bind_held = 0;   /* judged afresh by the next bind_tick */
     s->inst.state = STATE_NEW_PROCESS;
     if (s->flags & SVC_PATH) path_arm(s);
     else if (s->flags & SVC_TIMER) timer_arm(s);
@@ -4152,15 +4171,26 @@ static void update_release(service_t *s) {
 
 void engine_update_tick(void) {
     if (!update_on) return;
+    static pid_t pid;
     int u = update_idx();
     if (u >= 0) {
         uint8_t st = services[u].inst.state;
-        if (services[u].child_pid > 0 || st == STATE_NEW_PROCESS || st == STATE_FULL_TRUST) return;
+        if (services[u].child_pid > 0) pid = services[u].child_pid;
+        /* a failed spawn (RECOVERY) is tried again */
+        if (services[u].child_pid > 0 || (st != STATE_PERFECT && st != STATE_EXCISED && st != STATE_DORMANT)) return;
+    } else if (pid > 0 && kill(pid, 0) == 0) {
+        return;   /* a reload lost its .svc; it runs on unmanaged */
     }
+    pid = 0;
     update_on = 0;
     elog(stdout, "offline update ended without a reboot: starting the held services\n");
     for (int i = 0; i < svc_count; i++)
         if (services[i].update_held) update_release(&services[i]);
+    /* a group of held members must not read as failed in the next pass: what
+     * is ordered after its dependents would stop waiting for them */
+    uint8_t st[MAX_SERVICES];
+    svc_states_fill(st);
+    groups_update(groups, grp_count, st, svc_count);
 }
 
 void engine_open(int adopting) {
@@ -4341,14 +4371,7 @@ void engine_run(void) {
         }
 
         for (i = 0; i < grp_count; i++)  grp_states[i] = groups[i].state;
-        for (i = 0; i < svc_count; i++) {
-            uint8_t s = services[i].inst.state;
-            if ((services[i].flags & (SVC_TIMER | SVC_PATH)) && (s == STATE_NEW_PROCESS || s == STATE_FULL_TRUST)) {
-                svc_states[i] = STATE_PERFECT;
-            } else {
-                svc_states[i] = s;
-            }
-        }
+        svc_states_fill(svc_states);
         uint8_t before[MAX_SERVICES];
         for (i = 0; i < svc_count; i++)
             before[i] = services[i].inst.state;
@@ -4700,7 +4723,7 @@ void engine_reexec_adopt(int blob_fd, int oldexe_fd) {
         adopted++;
     }
     for (int i = 0; i < svc_count; i++) update_on |= services[i].update_held;
-    if (update_on && update_idx() >= 0) update_hold(update_idx());
+    if (update_on) update_hold(update_idx());
     /* a service gone from the config: its sockets go with it */
     for (int j = 0; j < nrs; j++) {
         int i;

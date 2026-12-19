@@ -19,6 +19,9 @@ after=journal-sink
 after=dev-fd
 after=sysctl
 after=zram-swap
+after=zram
+# unlabelled new files are for the next systemd boot to relabel
+after=selinux-autorelabel-mark
 after=loop-module
 before=plasma-autologin
 before=sddm

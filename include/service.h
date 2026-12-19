@@ -35,7 +35,7 @@
 #define MAX_LISTEN      4
 #define MAX_COND        8
 #define MAX_DEPS        8
-#define MAX_ORDER       16  /* after= / before= lines each */
+#define MAX_ORDER       24  /* after= / before= lines each */
 #define MAX_RESTARTS    5
 #define COOLDOWN_SECS   5
 #define RESTART_RESET_SECS 300 /* a run this long before dying earns a fresh restart budget */

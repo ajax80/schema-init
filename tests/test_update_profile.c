@@ -90,13 +90,32 @@ int main(void) {
 
     /* it ended without a reboot: the rest of the boot goes on as configured */
     get("system-update")->child_pid = 0;
+    get("system-update")->inst.state = STATE_RECOVERY;   /* a failed spawn is tried again */
+    engine_update_tick();
+    assert(held("net"));
+    get("docker")->child_pid = 4242;   /* came up meanwhile, as a fallback card */
+    get("docker")->inst.state = STATE_FUNDAMENTAL;
+    get("net")->bind_held = 1;
     get("system-update")->inst.state = STATE_EXCISED;
     engine_update_tick();
+    assert(get("docker")->inst.state == STATE_FUNDAMENTAL && get("net")->bind_held == 0);
+    get("docker")->child_pid = 0;
     assert(!held("net") && !held("desktop") && !held("docker") && !held("job") && !held("watch"));
     assert(get("desktop")->inst.state == STATE_NEW_PROCESS && !(get("desktop")->flags & SVC_NO_RESTART));
     assert(get("net")->inst.state == STATE_NEW_PROCESS && (get("net")->flags & SVC_NO_RESTART));
     assert(get("job")->inst.state == STATE_PERFECT && get("job")->timer_next.tv_sec > 0);
     assert(get("watch")->inst.state == STATE_PERFECT);
+
+    /* a reload lost the updater's .svc while it runs: hold on until it is gone */
+    load();
+    engine_update_profile(link_path);
+    get("system-update")->child_pid = getpid();
+    engine_update_tick();
+    strcpy(get("system-update")->name, "renamed");
+    engine_update_tick();
+    assert(held("net"));
+    strcpy(get("renamed")->name, "system-update");
+    get("system-update")->child_pid = 0;
 
     /* no updater service to run it: never hold a box back */
     snprintf(p, sizeof p, "%s/s/system-update.svc", dir);
