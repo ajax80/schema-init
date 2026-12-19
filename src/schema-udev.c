@@ -11,6 +11,7 @@
 #include "uaccess.h"
 #include "udev_exec.h"
 #include "udev_sched.h"
+#include "udev_watch.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -140,8 +141,6 @@ static void export_scrubbed_env(const struct uevent *ev) {
  * argv exec, not a shell; output discarded; children reaped by the SIGCHLD
  * drain). RUN{builtin} kmod load invokes modprobe for MODALIAS or explicit modules;
  * other builtins (uaccess) are handled natively elsewhere. */
-/* Coldplug runs events inline with fire-and-forget RUN, as before; a live
- * worker waits for each RUN (udevd parity), bounded per helper. */
 enum dispatch_mode { DISPATCH_INLINE, DISPATCH_WORKER };
 
 /* SCHEMA_UDEV_RUN_OUTPUT=1 keeps RUN helpers' stdout/stderr in udevd.log;
@@ -331,9 +330,13 @@ static void net_rename(struct uevent *ev, struct uevent *orig, const char *newna
 }
 
 static int g_feed;   /* SCHEMA_UDEV_TEST_FEED in use */
-static void dispatch(struct uevent *ev, enum dispatch_mode mode) {
+static struct watch_set watches = { .fd = -1 };
+enum { WORKER_WATCH = 42 };
+
+static int dispatch(struct uevent *ev, enum dispatch_mode mode) {
     const char *action = uevent_get(ev, "ACTION");
-    if (!action) return;
+    if (!action) return 0;
+    int watch = 0;
     struct uevent shadow_ev;
     int bcast = 0;
     const char *devpath = uevent_get(ev, "DEVPATH");
@@ -407,7 +410,8 @@ static void dispatch(struct uevent *ev, enum dispatch_mode mode) {
                 }
                 if (strcmp(action, "remove") != 0) {
                     if (dn) node_apply_perms(dn, rc.owner, rc.group, rc.mode);
-                    run_ctx_runs(&rc, mode);
+                    watch = rc.watch && dn;
+                    run_ctx_runs(&rc, watch ? DISPATCH_WORKER : mode);
                 }
                 /* announced last, once ACLs and links are in place (udevd order) */
                 bcast = 1;
@@ -490,6 +494,13 @@ static void dispatch(struct uevent *ev, enum dispatch_mode mode) {
         }
     }
     if (bcast) monitor_broadcast(&shadow_ev);
+    return watch;
+}
+
+static void dispatch_inline(struct uevent *ev) {
+    struct watch_target target;
+    watch_begin(&watches, ev, &target);
+    if (dispatch(ev, DISPATCH_INLINE)) watch_arm(&watches, &target);
 }
 
 static double mono_ms(void) {
@@ -538,7 +549,7 @@ static void subsystems_coldplug(int nlfd) {
             if (uevent_parse(buf, (size_t)r, &ev) != 0) continue;
             const char *sq = uevent_get(&ev, "SEQNUM");
             if (sq) { unsigned long long v = strtoull(sq, NULL, 10); if (v > seen) seen = v; }
-            dispatch(&ev, DISPATCH_INLINE);
+            dispatch_inline(&ev);
             handled++;
         }
     }
@@ -551,7 +562,7 @@ static void subsystems_coldplug(int nlfd) {
 
 static void coldplug_dispatch(struct uevent *ev) {
     double t0 = mono_ms();
-    dispatch(ev, DISPATCH_INLINE);
+    dispatch_inline(ev);
     double dt = mono_ms() - t0;
     if (dt >= 50.0)
         fprintf(stderr, "[schema-udev] coldplug slow %.0fms %s\n", dt, uevent_get(ev, "DEVPATH"));
@@ -571,7 +582,7 @@ static size_t g_qlen[WQ_MAX];
 static int g_qhead, g_qtail;
 
 static struct sched_meta g_rm[WORKERS_MAX];
-static struct { pid_t pid; double start_ms, deadline_ms; } g_run[WORKERS_MAX];
+static struct { pid_t pid; double start_ms, deadline_ms; struct watch_target target; } g_run[WORKERS_MAX];
 static int g_nrun, g_cap = 4;
 
 static long long g_event_timeout_ms = 180000;
@@ -617,7 +628,7 @@ static void wq_take(int i) {
     if (g_qhead == g_qtail) g_qhead = g_qtail = 0;
 }
 
-static void worker_child(const char *raw, size_t len) {
+static void worker_child(struct uevent *ev) {
     sigset_t empty;
     sigemptyset(&empty);
     signal(SIGHUP, SIG_DFL); signal(SIGTERM, SIG_DFL);
@@ -626,9 +637,8 @@ static void worker_child(const char *raw, size_t len) {
     /* its own group, so a timeout or shutdown kill takes its helpers too */
     setpgid(0, 0);
     close(g_nlfd); close(g_sfd);
-    struct uevent ev;
-    if (uevent_parse(raw, len, &ev) == 0) dispatch(&ev, DISPATCH_WORKER);
-    _exit(0);
+    if (watches.fd >= 0) close(watches.fd);
+    _exit(dispatch(ev, DISPATCH_WORKER) ? WORKER_WATCH : 0);
 }
 
 static void run_remove(int k) {
@@ -644,13 +654,18 @@ static int workers_start(void) {
         int i = sched_pick(g_qm + g_qhead, nq, g_rm, g_nrun);
         if (i < 0) return 0;
         int at = g_qhead + i;
+        struct uevent ev;
+        uevent_parse(g_qraw[at], g_qlen[at], &ev);
+        struct watch_target *target = &g_run[g_nrun].target;
+        watch_begin(&watches, &ev, target);
         fflush(stderr);
         pid_t pid = fork();
         if (pid < 0) {
             fprintf(stderr, "[schema-udev] worker fork: %s\n", strerror(errno));
+            if (target->previous) watch_arm(&watches, target);
             return 1;
         }
-        if (pid == 0) worker_child(g_qraw[at], g_qlen[at]);
+        if (pid == 0) worker_child(&ev);
         setpgid(pid, pid);   /* both sides: no window where a kill(-pid) misses */
         g_rm[g_nrun] = g_qm[at];
         g_run[g_nrun].pid = pid;
@@ -672,12 +687,15 @@ static void workers_reap(void) {
         for (int k = 0; k < g_nrun; k++) {
             if (g_run[k].pid != pid) continue;
             double dt = mono_ms() - g_run[k].start_ms;
+            int result = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            if (result == WORKER_WATCH || (result != 0 && g_run[k].target.previous))
+                watch_arm(&watches, &g_run[k].target);
             if (WIFSIGNALED(st))
                 fprintf(stderr, "[schema-udev] worker for %s %s died on signal %d\n",
                         g_rm[k].action, g_rm[k].devpath, WTERMSIG(st));
-            else if (WEXITSTATUS(st) != 0)
+            else if (result != 0 && result != WORKER_WATCH)
                 fprintf(stderr, "[schema-udev] worker for %s %s exited %d\n",
-                        g_rm[k].action, g_rm[k].devpath, WEXITSTATUS(st));
+                        g_rm[k].action, g_rm[k].devpath, result);
             if (dt >= (double)g_slow_ms)
                 fprintf(stderr, "[schema-udev] slow %.0fms %s %s\n", dt, g_rm[k].action, g_rm[k].devpath);
             run_remove(k);
@@ -696,6 +714,7 @@ static void workers_expire(void) {
         kill(-g_run[k].pid, SIGKILL);
         fprintf(stderr, "[schema-udev] event TIMED OUT after %llds %s %s\n",
                 g_event_timeout_ms / 1000, g_rm[k].action, g_rm[k].devpath);
+        if (g_run[k].target.previous) watch_arm(&watches, &g_run[k].target);
         run_remove(k);
         k--;
     }
@@ -824,7 +843,10 @@ int main(void) {
         fprintf(stderr, "[schema-udev] test feed on %s (no coldplug)\n", feed);
     } else {
         int warm = g_live && access(SUBSYS_TRIGGERED, F_OK) == 0;
-        if (g_live) subsystems_coldplug(nlfd);
+        if (g_live) {
+            watch_init(&watches, "/dev", "/sys");
+            subsystems_coldplug(nlfd);
+        }
         fprintf(stderr, "[schema-udev] running coldplug sysfs walk%s...\n",
                 warm ? " (restart: alsactl skipped for devices already handled)" : "");
         double cp_t0 = mono_ms();
@@ -839,10 +861,12 @@ int main(void) {
 
     fprintf(stderr, "[schema-udev] hotplug workers: up to %d, event deadline %llds\n",
             g_cap, g_event_timeout_ms / 1000);
-    struct pollfd pfd[2] = { { nlfd, POLLIN, 0 }, { sfd, POLLIN, 0 } };
+    struct pollfd pfd[3] = { { nlfd, POLLIN, 0 }, { sfd, POLLIN, 0 }, { -1, POLLIN, 0 } };
     int retry = 0, quit = 0;
     while (!quit) {
-        if (poll(pfd, 2, poll_timeout(retry)) < 0) {
+        pfd[2].fd = watches.fd;
+        int timeout = watch_flush(&watches, mono_ms(), poll_timeout(retry));
+        if (poll(pfd, 3, timeout) < 0) {
             if (errno == EINTR) continue;
             break;
         }
@@ -852,6 +876,7 @@ int main(void) {
             break;
         }
 
+        if (pfd[2].revents & POLLIN) watch_drain(&watches, mono_ms());
         if (pfd[1].revents & POLLIN) {
             struct signalfd_siginfo si;
             while (read(sfd, &si, sizeof si) == (ssize_t)sizeof si) {
@@ -891,6 +916,7 @@ int main(void) {
         retry = workers_start();
     }
     workers_shutdown();
+    watch_close(&watches);
     fprintf(stderr, "[schema-udev] shutting down\n");
     close(nlfd); close(sfd);
     return 0;
