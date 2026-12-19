@@ -130,6 +130,10 @@ void listen_adopt(service_t *svc);
 #define SHUT_GRACE_MS   3000
 void engine_open(int adopting);
 void engine_arm_timers(int adopting);
+/* LINK (/system-update) staged: hold all but system-update and what it needs.
+ * After engine_load, before anything starts. */
+void engine_update_profile(const char *link);
+void engine_update_tick(void);   /* the updater ended: let the rest go */
 void engine_run(void);
 void engine_friction_verdict(service_t *svc);
 const char *excise_reason_name(uint8_t r);

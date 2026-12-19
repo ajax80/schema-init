@@ -10,11 +10,56 @@ PK_ACTION=${SCHEMA_PK_ACTION:-/var/lib/PackageKit/offline-update-action}
 PK_RESULTS=${SCHEMA_PK_RESULTS:-/var/lib/PackageKit/offline-update-competed}
 DNF5_STATE=${SCHEMA_DNF5_STATE:-/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml}
 
+TTY=${SCHEMA_SYSUPD_TTY:-/dev/tty1}
+CMDLINE=${SCHEMA_SYSUPD_CMDLINE:-/proc/cmdline}
+
 target=$(readlink "$LINK") || exit 0
 say() {
     echo "schema-system-update: $*"
     echo "schema-system-update: $*" >> "$CON" 2>/dev/null || :
 }
+
+# PackageKit and dnf5 report "Installing updates... NN%" to plymouth, and
+# nothing starts one here (#699). 0 = it is up and shows them. Every call is
+# bounded: no login is running, so a stuck splash would strand the update.
+ply() { PATH=${SCHEMA_SYSUPD_PLYMOUTH:-/usr/bin:/usr/sbin} command -v "$1"; }
+splash() {
+    P=$(ply plymouth) && D=$(ply plymouthd) || return 1
+    case " $(cat "$CMDLINE" 2>/dev/null) " in *" plymouth.enable=0 "*|*" rd.plymouth=0 "*) return 1 ;; esac
+    if ! timeout 5 "$P" --ping 2>/dev/null; then
+        mkdir -p /run/plymouth 2>/dev/null
+        # without rhgb/splash it would only show the text log
+        timeout 10 "$D" --mode=boot --pid-file=/run/plymouth/pid \
+            --kernel-command-line="$(cat "$CMDLINE" 2>/dev/null) rhgb splash" || { timeout 10 "$P" quit; return 1; }
+    fi
+    timeout 5 "$P" change-mode --updates
+    timeout 10 "$P" show-splash
+    timeout 5 "$P" --ping 2>/dev/null && return
+    # up but not answering: it must not cover the text
+    timeout 10 "$P" quit
+    return 1
+}
+# no plymouth: the updater's own lines on tty1 as well as in the log
+run_updater() {
+    splash && shown=1
+    if [ -n "$shown" ] || [ ! -w "$TTY" ]; then "$@"; return; fi
+    d=$(mktemp -d) && mkfifo "$d/p" || { "$@"; return; }
+    # a stray Ctrl-S must not stop a transaction half way
+    stty -ixon < "$TTY" 2>/dev/null
+    tee -a "$TTY" < "$d/p" & t=$!
+    r=0
+    "$@" > "$d/p" 2>&1 || r=$?
+    # a daemon a package script left behind keeps the pipe open: give tee a
+    # moment for the last lines, but never wait for the end of file
+    i=0
+    while kill -0 "$t" 2>/dev/null && [ $i -lt 2 ]; do sleep 1; i=$((i+1)); done
+    kill "$t" 2>/dev/null
+    rm -rf "$d"
+    return "$r"
+}
+shown=
+# booting on after all: nothing else would take the splash down
+unsplash() { [ -z "$shown" ] || timeout 10 "$P" quit; }
 
 # read before running: both updaters may delete their state when done
 after=reboot
@@ -24,7 +69,7 @@ case "${target%/}" in
     [ "$(cat "$PK_ACTION" 2>/dev/null)" = power-off ] && after=poweroff
     say "installing updates (PackageKit); do not power off"
     rm -f "$PK_RESULTS"
-    ${SCHEMA_PK_OFFLINE:-/usr/libexec/pk-offline-update} || rc=$?
+    run_updater ${SCHEMA_PK_OFFLINE:-/usr/libexec/pk-offline-update} || rc=$?
     # it exits 1 when its D-Bus reboot request fails after a good install;
     # the results file (what Discover shows) is the verdict
     grep -qx 'Success=true' "$PK_RESULTS" 2>/dev/null && rc=0 ;;
@@ -33,7 +78,7 @@ case "${target%/}" in
     say "installing updates (dnf5 offline); do not power off"
     # its own D-Bus reboot request fails here and would make it exit nonzero
     # after a good transaction; we reboot below
-    DNF_SYSTEM_UPGRADE_NO_REBOOT=1 ${SCHEMA_DNF5:-dnf5} offline _execute || rc=$? ;;
+    run_updater env DNF_SYSTEM_UPGRADE_NO_REBOOT=1 ${SCHEMA_DNF5:-dnf5} offline _execute || rc=$? ;;
 *)
     say "/system-update -> $target is no updater we know; removed, booting on"
     rm -f "$LINK"
@@ -44,9 +89,14 @@ esac
 # The link goes either way, as systemd's system-update-cleanup does: a failed
 # update must not run again at every boot.
 rm -f "$LINK"
+if [ -L "$LINK" ]; then
+    say "could not remove $LINK; not rebooting into the same update again, booting on"
+    unsplash
+    exit 1
+fi
 [ "$rc" = 0 ] && say "updates installed; ${after}ing" || say "update failed (exit $rc); ${after}ing"
 if [ "$after" = poweroff ]; then ${SCHEMA_POWEROFF:-poweroff}; else ${SCHEMA_REBOOT:-reboot}; fi ||
-    { say "could not $after; booting on"; exit 1; }
+    { say "could not $after; booting on"; unsplash; exit 1; }
 # that only asks PID 1 and returns: exiting now would finish this oneshot and
 # start the desktop ordered after it while the box shuts down
 eval "${SCHEMA_SYSUPD_HOLD:-exec sleep infinity}"

@@ -115,6 +115,24 @@ stable_secs=2
 ready_path=/run/dbus/system_bus_socket
 ```
 
+## Offline updates
+
+Discover, PackageKit and `dnf5 offline` stage a transaction, point `/system-update`
+at it and reboot. When PID 1 finds that link at boot and `system-update.svc` is
+installed, it starts only `system-update` and what that needs (its `dep=` and
+`after=`, what those need, and any service with `before=` one of them). Every
+other service is held, timers and path watches included; `schema-ctl status NAME`
+says `held`. Progress shows on the Plymouth splash, or as text on tty1 without
+one (no Plymouth, or `plymouth.enable=0`).
+
+The box reboots or powers off when the updater is done, failed or not, and the
+link is gone, so an update never runs twice. If it can't reboot, or the link
+points at no known updater, the held services start and the boot goes on.
+A service your updates need goes into a drop-in: `after=NAME` in
+`/etc/schema-init/services/system-update.svc.d/10-local.conf` (ten at most: a
+service takes 24 `after=` lines and `system-update` uses 14; `after=` a group
+covers more).
+
 ## Environment and pre-start commands
 
 | Key | Default | Description |

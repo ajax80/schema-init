@@ -497,6 +497,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) tests/test_cgroup_kill.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/cgkill && $(TESTDIR)/cgkill
 	$(CC) $(CFLAGS) tests/test_landlock_tcp.c src/landlock.c -o $(TESTDIR)/landlock-tcp && $(TESTDIR)/landlock-tcp
 	$(CC) $(CFLAGS) tests/test_engine_conf.c src/engine.c src/engine_conf.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c src/svc_serial.c src/sha256.c -lrt -o $(TESTDIR)/engine-conf && $(TESTDIR)/engine-conf
+	$(CC) $(CFLAGS) tests/test_update_profile.c src/engine.c src/engine_conf.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c src/svc_serial.c src/sha256.c -lrt -o $(TESTDIR)/update-profile && $(TESTDIR)/update-profile
 
 # libFuzzer + ASan/UBSan over schema-dbus's untrusted-input parsers (wire header
 # + reforward round trip, SASL auth, match rules). Needs clang + compiler-rt.

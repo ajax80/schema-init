@@ -84,6 +84,7 @@ typedef struct {
     X(U8,   card_killed)         \
     X(TS,   card_start)          \
     X(U8,   active_exited)       \
+    X(U8,   update_held)         \
     X(PID,  stop_pid)            \
     X(INT,  stop_phase)          \
     X(TS,   stop_start)          \

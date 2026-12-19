@@ -35,7 +35,7 @@
 #define MAX_LISTEN      4
 #define MAX_COND        8
 #define MAX_DEPS        8
-#define MAX_ORDER       16  /* after= / before= lines each */
+#define MAX_ORDER       24  /* after= / before= lines each */
 #define MAX_RESTARTS    5
 #define COOLDOWN_SECS   5
 #define RESTART_RESET_SECS 300 /* a run this long before dying earns a fresh restart budget */
@@ -339,6 +339,7 @@ typedef struct {
     int              exec_stop_count;
     char            *exec_stop_post[MAX_EXEC_PRE];  /* run once the service is gone, crash included */
     int              exec_stop_post_count;
+    uint8_t          update_held;         /* kept back while an offline update runs */
     uint8_t          active_exited;       /* SVC_REMAIN: ran cleanly, exec_stop still owed */
     pid_t            stop_pid;            /* runner for exec_stop(_post), 0 if none; a respawn waits for it */
     int              stop_phase;          /* 1 exec_stop, 2 exec_stop_post, 3 both (eviction) */

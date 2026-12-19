@@ -2,12 +2,27 @@ name=system-update
 # systemd's system-update.target: Discover/PackageKit offline updates and dnf
 # system-upgrade stage a transaction, point /system-update at it and reboot.
 # This runs it, removes the link and reboots; a normal boot skips it on the
-# condition. The desktop waits, so packages are not swapped under a session (#694).
+# condition. PID 1 starts only this and what it names below (with what those
+# need) and holds every other service until it ends (#699).
 exec=/usr/libexec/schema-init/schema-system-update
 # mounted /boot and /boot/efi for kernel updates; D-Bus for the updaters
 after=mount-fstab
 after=mount-efi
 after=dbus
+# devices and the splash's display, the journal, swap for a big transaction;
+# names a box doesn't have are skipped
+after=schema-udev
+after=udevd
+after=udev
+after=udev-trigger
+after=journal-sink
+after=dev-fd
+after=sysctl
+after=zram-swap
+after=zram
+# unlabelled new files are for the next systemd boot to relabel
+after=selinux-autorelabel-mark
+after=loop-module
 before=plasma-autologin
 before=sddm
 before=display-manager
