@@ -617,7 +617,7 @@ int service_spawn(service_t *svc);
 pid_t service_card_spawn(const service_t *svc, int idx);
 /* one child running PHASE's commands in order (1 exec_stop, 2 exec_stop_post,
  * 3 both); exits non-zero when a command without '-' fails */
-pid_t service_stop_spawn(const service_t *svc, int phase);
+pid_t service_stop_spawn(service_t *svc, int phase);
 
 /* kill_mode= (systemd KillMode=). DEFAULT: a stop signals the main process
  * and sweeps the rest once it is gone; shutdown signals them all */
@@ -662,7 +662,7 @@ int service_death_class(const service_t *svc);
 /* restart= and restart_prevent_exit_status= say this death restarts */
 int service_restart_wanted(const service_t *svc, int death);
 /* one child running exec_reload in order, $MAINPID replaced by MAINPID */
-pid_t service_reload_spawn(const service_t *svc, pid_t mainpid);
+pid_t service_reload_spawn(service_t *svc, pid_t mainpid);
 service_t *service_fallback(const service_t *svc, service_t *table, int count);
 int  service_is_standby(const service_t *svc, const service_t *table, int count);
 

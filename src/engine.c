@@ -3864,7 +3864,7 @@ static void shutdown_ordered(void) {
     int alive[MAX_SERVICES], killed[MAX_SERVICES] = {0}, gone[MAX_SERVICES] = {0}, was_up[MAX_SERVICES];
     int told[MAX_SERVICES] = {0}, rem[MAX_SERVICES] = {0};
     int i, j, round = 0, held = 0, first = 1;
-    char msg[320];
+    char msg[320], note[320];   /* msg gathers a round's "stop N:" line */
 
     for (;;) {
         uint64_t now = monotonic_ms();
@@ -3955,9 +3955,9 @@ static void shutdown_ordered(void) {
             if (term_at[i]) {
                 uint64_t grace = stop_grace_ms(&services[i]);
                 if (now - term_at[i] < grace) continue;
-                snprintf(msg, sizeof msg, "%s ignored SIGTERM for %llu ms, killing",
+                snprintf(note, sizeof note, "%s ignored SIGTERM for %llu ms, killing",
                          services[i].name, (unsigned long long)grace);
-                engine_hooks.shut_log(msg);
+                engine_hooks.shut_log(note);
                 final_signal(&services[i]);
                 killed[i] = 1;   /* its verdict waits for the kill to take, below */
                 continue;
@@ -3973,9 +3973,9 @@ static void shutdown_ordered(void) {
                 rem[i] = !remain_stop(&services[i]) ? REM_DONE
                          : services[i].stop_phase == 1 ? REM_STOP : REM_POST;
                 if (rem[i] != REM_DONE) {
-                    snprintf(msg, sizeof msg, "%s: running its stop commands (up to %llu s each)", services[i].name,
+                    snprintf(note, sizeof note, "%s: running its stop commands (up to %llu s each)", services[i].name,
                              (unsigned long long)(stop_grace_ms(&services[i]) / 1000));
-                    engine_hooks.shut_log(msg);
+                    engine_hooks.shut_log(note);
                 }
                 continue;
             }

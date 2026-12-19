@@ -1677,6 +1677,13 @@ check("RemainAfterExit oneshot without ExecStop: no stop timeout written",
 check("oneshot without RemainAfterExit: ExecStop still only warned about",
       "exec_stop" not in _ls(_ak.replace("RemainAfterExit=yes\n", "") % "")
       and "not enforced: ExecStop" in _ls(_ak.replace("RemainAfterExit=yes\n", "") % ""))
+_akp = lambda pre, idl: _ls((_ak % "").replace("ExecStart=", idl + "ExecStart=" + pre))
+check("ExecStart=+ with User=: ExecStop would run as root, dropped with a warning",
+      "exec_stop=" not in _akp("+", "User=nobody\n") and "not enforced: ExecStop" in _akp("+", "User=nobody\n")
+      and "exec_stop=" not in _akp("!", "Group=nobody\n") and "exec_stop=" not in _akp("+", "DynamicUser=yes\n"))
+check("ExecStart=+ without another identity, or User= without +: ExecStop kept",
+      "exec_stop=" in _akp("+", "") and "exec_stop=" in _akp("+", "User=root\n")
+      and "exec_stop=" in _akp("", "User=nobody\n"))
 _akt = si.timer_to_svc("t", si.parse_unit("[Timer]\nOnCalendar=daily\n"), si.parse_unit(_ak % ""))
 check("timer-started RemainAfterExit unit: not kept active, ExecStop only warned about",
       "remain_after_exit" not in _akt and "exec_stop" not in _akt and "not enforced: ExecStop" in _akt)

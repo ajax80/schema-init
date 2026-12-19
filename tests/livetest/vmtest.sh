@@ -895,7 +895,8 @@ chmod g-w /etc/schema-init/services/test-readypath.svc
 echo "mem_limit=32" > /etc/schema-init/services/test-dropin.svc.d/30-late.conf
 echo "DROPIN-RELOAD: $(/bin/schema-ctl reload 2>&1 | head -1)"
 MPA_PRE=$(/bin/schema-ctl status mp-after 2>&1 | head -1 | grep -o ' pid=[0-9]*' | head -1 | cut -d= -f2)
-echo "DROPIN-REEXEC: $(/bin/schema-ctl reexec 2>&1 | head -1)"
+# verify may print notes first (no /etc/fstab here)
+echo "DROPIN-REEXEC: $(/bin/schema-ctl reexec 2>&1 | grep -m1 '^err:')"
 sleep 2
 echo "MP-reexec: $( [ -n "$MPA_PRE" ] && [ "$MPA_PRE" = "$(/bin/schema-ctl status mp-after 2>&1 | head -1 | grep -o ' pid=[0-9]*' | head -1 | cut -d= -f2)" ] && [ "$MPA_PRE" = "$(cat /run/mp-after.pid)" ] && echo kept || echo "lost ($MPA_PRE)")"
 echo "DROPIN-CAT-BEGIN"; /bin/schema-ctl cat test-dropin; echo "DROPIN-CAT-END"

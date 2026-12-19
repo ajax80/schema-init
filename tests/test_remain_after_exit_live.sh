@@ -39,6 +39,8 @@ one skip "condition=path_exists:/nonexistent\n"
 one bad "no_restart=1\n"; sed -i 's/^args=echo .*/args=exit 1/' "$S/bad.svc"
 # without the key nothing changes: exec_stop has no running process to stop
 one plain; sed -i '/^remain_after_exit/d' "$S/plain.svc"
+# listed before the oneshots, so its "stop 1:" line is being built when their notes go out
+daemon aaa
 # shutdown order: top (a daemon) needs mid, mid needs base (a daemon)
 daemon base
 one mid 'dep=base\n'
@@ -102,6 +104,9 @@ for s in keep mid; do [ "$(n $s.stop)" = 1 ] || fail "shutdown: $s.stop ran $(n 
 [ "$(at hung.post)" -lt "$(at long.stop)" ] || fail "a hung exec_stop was not cut off at its 2 s"
 [ $took -ge 14 ] && [ $took -le 20 ] || fail "shutdown took $took s"
 pgrep -f "$T/sl" > /dev/null && fail "hung exec_stop survived"
+# each note once, and none of them in place of a round's "stop N:" line
+for s in keep long; do [ "$(grep -c "$s: running its stop commands" "$T/out")" = 1 ] || fail "$s: stop note not logged once"; done
+grep -q 'stop 1 (+.*: aaa' "$T/out" || fail "the first stop round was not logged"
 # stopped, skipped by a condition, failed or without the key: nothing to stop
 [ "$(n r.stop)" = 2 ] || fail "shutdown ran a stopped service's exec_stop"
 for s in skip bad plain; do [ "$(n $s.stop)" = 0 ] || fail "shutdown ran $s.stop"; done

@@ -2200,7 +2200,20 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
     rae = _get_last(svc, "RemainAfterExit").lower() in _TRUE
     remain = rae and stype == "oneshot" and sock is None
     stop_warns = []
-    if _USER or remain:
+    # ExecStart=+/! runs as root and the .svc drops User= for the whole service,
+    # but systemd still gives ExecStop= that user: never run it as root instead
+    lead = execstart.strip()
+    pfx = lead[:len(lead) - len(lead.lstrip(_EXEC_PREFIX))]
+    privileged = "+" in pfx or ("!" in pfx and "!!" not in pfx)
+    if (remain and privileged and not _USER
+            and ((_get_last(svc, "User") or "root") != "root" or (_get_last(svc, "Group") or "root") != "root"
+                 or _get_last(svc, "DynamicUser").lower() in _TRUE)):
+        for key in ("ExecStop", "ExecStopPost"):
+            for v in _get_all(svc, key):
+                if v.strip():
+                    stop_warns.append("%s=%s not run: it would run as root, not as the unit's own user; "
+                                      "not enforced: %s" % (key, v.strip(), key))
+    elif _USER or remain:
         for key, out_key in (("ExecStop", "exec_stop"), ("ExecStopPost", "exec_stop_post")):
             try:
                 stops = _exec_pre(svc, unit or name, key, "-")
@@ -2360,10 +2373,7 @@ def unit_to_svc(name, sections, sock=None, lazy=False, known=None, unit=None):
     named_user = user = _get_last(svc, "User")
     # ExecStart=! / + run the main process as root whatever User= says (F44 GA
     # chrony: User=chrony + ExecStart=!, the daemon drops privileges itself)
-    lead = execstart.strip()
-    pfx = lead[:len(lead) - len(lead.lstrip(_EXEC_PREFIX))]
     # (!! is only the fallback for kernels without ambient caps; F44 has them)
-    privileged = "+" in pfx or ("!" in pfx and "!!" not in pfx)
     if privileged:
         user = ""
     amb, amb_warns = _ambient_caps(svc)

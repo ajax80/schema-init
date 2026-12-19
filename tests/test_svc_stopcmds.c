@@ -135,6 +135,34 @@ int main(void) {
     slurp(out, buf, sizeof buf);
     assert(strcmp(buf, "post\n") == 0);
 
+    /* a user= still unknown refuses the runner, as it does the main process:
+     * never its commands as root */
+    unlink(out);
+    snprintf(body, sizeof body,
+             "name=s\nexec=/bin/true\nuser=no-such-user-702\nexec_stop=/bin/sh -c \"echo ran >> %s\"\n", out);
+    write_svc(p, body);
+    memset(&svc, 0, sizeof svc);
+    assert(service_load_one(p, &svc) == 0 && svc.run_uid == 0);
+    assert(runner(&svc, 1) == 126);
+    slurp(out, buf, sizeof buf);
+    assert(buf[0] == '\0');
+
+    /* remain_after_exit: the stop commands are the unit's own work, under its
+     * hardening; another service's stay as they were */
+    for (int remain = 1; remain >= 0; remain--) {
+        unlink(out);
+        snprintf(body, sizeof body,
+                 "name=s\nexec=/bin/true\noneshot=1\nno_new_privs=1\n%s"
+                 "exec_stop=/bin/sh -c \"grep NoNewPrivs /proc/self/status | tr -dc 01 > %s\"\n",
+                 remain ? "remain_after_exit=1\n" : "", out);
+        write_svc(p, body);
+        memset(&svc, 0, sizeof svc);
+        assert(service_load_one(p, &svc) == 0);
+        assert(runner(&svc, 1) == 0);
+        slurp(out, buf, sizeof buf);
+        assert(strcmp(buf, remain ? "1" : "0") == 0);
+    }
+
     /* an empty value in a drop-in clears the list */
     char dd[320], dp[340];
     write_svc(p, "name=s\nexec=/bin/true\nexec_stop=/bin/true\n");
