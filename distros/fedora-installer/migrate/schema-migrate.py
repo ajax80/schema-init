@@ -316,7 +316,8 @@ def install_image_service(manifest, name):
 GATE_DIR = "etc/systemd/system/"
 GATE_UNITS = {"schema-first-account-gate.service": "schema-first-account-gate.service",
               "plasma-setup.conf": "plasma-setup.service.d/50-schema-first-account.conf",
-              "display-manager.conf": "display-manager.service.d/50-schema-first-account.conf"}
+              "display-manager.conf": "display-manager.service.d/50-schema-first-account.conf",
+              "selinux-autorelabel.conf": "selinux-autorelabel.service.d/50-schema-first-account.conf"}
 ANACONDA_DEFAULTS = "usr/share/anaconda/interactive-defaults.ks"
 
 

@@ -9,6 +9,18 @@ exec >> "$R/var/log/schema-init/image-finish.log" 2>&1
 say() { echo "schema-image-finish: $*"; }
 saved() { grub2-editenv - list | sed -n 's/^saved_entry=//p'; }
 
+# The live session loads no SELinux policy, so liveinst passes --noselinux and
+# Anaconda turns SELinux off in the target, stock entry included. Undo that, unless
+# the stick itself was booted with selinux=0.
+if [ -f "$R/etc/selinux/config" ] && ! tr ' ' '\n' < "$R/proc/cmdline" | grep -qx selinux=0; then
+    sed -i 's/^SELINUX=disabled$/SELINUX=enforcing/' "$R/etc/selinux/config"
+    for f in "$R/etc/default/grub" "$R/etc/kernel/cmdline" "$R"/boot/loader/entries/*.conf; do
+        [ ! -f "$f" ] || sed -i 's/ selinux=0\b//g' "$f"
+    done
+    touch "$R/.autorelabel"
+    say "SELinux is back to enforcing for the stock entry"
+fi
+
 if [ -n "$(awk -F: '$3 >= 1000 && $3 < 65000' "$R/etc/passwd")" ]; then
     say "the installer made an account: no ticket needed"
 elif ! "$FA" issue; then
@@ -19,6 +31,7 @@ elif ! "$FA" issue; then
     rm -f "$d/multi-user.target.wants/schema-first-account-gate.service" \
           "$d/schema-first-account-gate.service" \
           "$d/plasma-setup.service.d/50-schema-first-account.conf" \
+          "$d/selinux-autorelabel.service.d/50-schema-first-account.conf" \
           "$d/display-manager.service.d/50-schema-first-account.conf"
     exit 1
 fi

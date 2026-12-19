@@ -77,6 +77,8 @@ ticket() {
 }
 
 blocked() {
+    # The boot splash covers the console.
+    timeout 5 plymouth quit 2>/dev/null
     printf 'schema-init: %s. Details: /var/log/schema-autologin.log\n' "$1" | tee /dev/console
     ticket && printf 'Account setup is not finished. Restart the computer to continue.\nIf this message comes back, reinstall Fedora.\n' | tee /dev/console
     exit 1

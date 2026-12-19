@@ -12,6 +12,7 @@ K=7.3.9-300.fc45.x86_64
 GATE="etc/systemd/system/schema-first-account-gate.service
 etc/systemd/system/multi-user.target.wants/schema-first-account-gate.service
 etc/systemd/system/plasma-setup.service.d/50-schema-first-account.conf
+etc/systemd/system/selinux-autorelabel.service.d/50-schema-first-account.conf
 etc/systemd/system/display-manager.service.d/50-schema-first-account.conf"
 
 mkdir -p "$T/bin"
@@ -45,26 +46,44 @@ setup() {
         done
     done
     printf '# GRUB Environment Block\nsaved_entry=%s-%s\nboot_success=1\n' $MID $K > "$ENVF"
+    mkdir -p "$R/etc/selinux" "$R/etc/default" "$R/etc/kernel" "$R/proc"
+    printf '# SELINUX=disabled is explained here\nSELINUX=disabled\nSELINUXTYPE=targeted\n' > "$R/etc/selinux/config"
+    echo 'GRUB_CMDLINE_LINUX="rhgb quiet selinux=0"' > "$R/etc/default/grub"
+    echo 'root=UUID=a ro selinux=0 quiet' > "$R/etc/kernel/cmdline"
+    echo 'root=live:CDLABEL=x quiet' > "$R/proc/cmdline"
+    sed -i 's/ ro\b/ ro selinux=0/' "$R"/boot/loader/entries/*.conf
     for g in $GATE; do mkdir -p "$R/${g%/*}"; touch "$R/$g"; done
 }
 run() { PATH="$T/bin:$PATH" SCHEMA_ROOT="$R" SCHEMA_FIRST_ACCOUNT="$T/bin/first-account" sh "$F"; }
 default() { sed -n s/^saved_entry=//p "$ENVF"; }
+selinux_on() {
+    grep -qx SELINUX=enforcing "$R/etc/selinux/config" && grep -q '^# SELINUX=disabled' "$R/etc/selinux/config" &&
+        [ -e "$R/.autorelabel" ] && [ "$(cat "$R/etc/kernel/cmdline")" = 'root=UUID=a ro quiet' ] &&
+        [ "$(cat "$R/etc/default/grub")" = 'GRUB_CMDLINE_LINUX="rhgb quiet"' ] &&
+        ! grep -q selinux=0 "$R"/boot/loader/entries/*.conf
+}
 gate() { n=0; for g in $GATE; do [ ! -e "$R/$g" ] || n=$((n+1)); done; echo $n; }
 
 setup; run || fail "normal run"
 [ "$(default)" = schema-$K ] || fail "default is $(default), not the twin of the installed kernel"
 [ "$(cat "$CALLS")" = "issue $MID-$K" ] || fail "ticket must be issued before the default moves: $(cat "$CALLS")"
-[ "$(gate)" = 4 ] || fail "gate removed on success"
+[ "$(gate)" = 5 ] || fail "gate removed on success"
+selinux_on || fail "the installer's SELinux-off was left in place"
 
 setup; export ISSUE_RC=1; run && fail "issue failure reported as success"; unset ISSUE_RC
 [ "$(default)" = $MID-$K ] || fail "no ticket must leave the stock default"
 [ "$(gate)" = 0 ] || fail "no ticket must remove the gate, or nobody can make an account"
+selinux_on || fail "SELinux must come back without a ticket too"
+
+setup; echo 'root=live:CDLABEL=x selinux=0' > "$R/proc/cmdline"; run || fail "selinux=0 run"
+grep -qx SELINUX=disabled "$R/etc/selinux/config" && grep -q selinux=0 "$R/etc/kernel/cmdline" ||
+    fail "overrode someone who booted the stick with selinux=0"
 
 setup; echo 'ann:x:1000:1000::/home/ann:/bin/bash' >> "$R/etc/passwd"; run || fail "account run"
 [ ! -s "$CALLS" ] || fail "issued a ticket over an existing account"
 [ "$(default)" = schema-$K ] || fail "existing account: default"
 
-bad() { run && fail "$1: reported success"; [ "$(default)" = "$2" ] || fail "$1: default $(default)"; [ "$(gate)" = 4 ] || fail "$1: gate"; }
+bad() { run && fail "$1: reported success"; [ "$(default)" = "$2" ] || fail "$1: default $(default)"; [ "$(gate)" = 5 ] || fail "$1: gate"; }
 setup; rm "$R/boot/loader/entries/schema-$K.conf"; bad "no twin" $MID-$K
 setup; rm "$R/boot/initramfs-$K.img"; bad "no initramfs" $MID-$K
 setup; sed -i 's/ init=.*//' "$R/boot/loader/entries/schema-$K.conf"; bad "twin without init" $MID-$K

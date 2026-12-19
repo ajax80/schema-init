@@ -99,6 +99,21 @@ class Account(unittest.TestCase):
         self.call("stock-gate")
         self.assertEqual(self.call("status"), "normal")
 
+    def test_relabel(self):
+        # The stock boot relabels and reboots before the gate: it must come back to
+        # stock, without spending the ticket, and only while setup is still owed.
+        self.call("stock-relabel")
+        self.call("issue")
+        for state in self.g["STATES"]:
+            record = self.g["json"].loads(self.boot.read_text())
+            self.g["write"](self.boot, nonce=record["nonce"], state=state)
+            before = self.boot.read_bytes()
+            with patch.dict(self.g, select_stock=unittest.mock.Mock()) as g:
+                self.assertEqual(self.call("stock-relabel"), "")
+                self.assertEqual(g["select_stock"].called, state == "stock-ready")
+            self.assertEqual(self.boot.read_bytes(), before)
+            self.assertFalse((self.run / "setup").exists() or (self.run / "login").exists())
+
     def test_grub(self):
         self.call("issue")
         self.call("claim")

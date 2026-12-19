@@ -32,7 +32,8 @@ people we want to reach.
   change.
 - No new ISO flavors. A second "stock" download is out.
 - No change to what the COPR wizard does on an existing Fedora box.
-- No SELinux policy work. The current posture stays, and the builder records
+- No SELinux policy work. `schema-image-finish` undoes the SELinux-off that Anaconda
+  copies from the live session. Otherwise the current posture stays, and the builder records
   what it is.
 
 ## Anti-goals: failures even if it technically boots
@@ -402,6 +403,11 @@ Credentials are never logged.
 - *No account and no done flag:* it sets `next_entry` to the stock entry, reads it
   back, writes `stock-ready` and reboots. If a different `next_entry` is already
   set, it stops instead.
+- *SELinux relabels first.* Every schema-init boot marks the disk, so the stock boot
+  relabels and reboots before the gate runs, and `next_entry` is already used up. A
+  drop-in on `selinux-autorelabel.service` runs `stock-relabel`, which sets
+  `next_entry` again while the state is `stock-ready`. It spends nothing and cannot
+  loop: the relabel clears its own mark.
 - *Anything else* (a partial account, a done flag without a valid account, a
   failed write): no reboot and no login. The console explains what happened.
   Nothing personal is on the disk yet, so reinstalling is the documented way out.

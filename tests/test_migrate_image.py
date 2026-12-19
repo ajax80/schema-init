@@ -188,10 +188,11 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
         units = root / "etc/systemd/system"
         gate = units / "schema-first-account-gate.service"
         link = units / "multi-user.target.wants/schema-first-account-gate.service"
-        drops = [units / (u + ".service.d/50-schema-first-account.conf") for u in ("plasma-setup", "display-manager")]
+        drops = [units / (u + ".service.d/50-schema-first-account.conf") for u in ("plasma-setup", "display-manager", "selinux-autorelabel")]
         check("stock gate", "stock-gate" in gate.read_text() and link.resolve() == gate.resolve())
         check("single-use passes", "ExecCondition=/usr/bin/rm /run/schema-init/first-account/setup\n" in drops[0].read_text()
               and "schema-first-account stock-dm" in drops[1].read_text())
+        check("relabel returns to stock", "ExecStartPre=-/usr/libexec/schema-init/schema-first-account stock-relabel" in drops[2].read_text())
         check("gate in manifest", all("/" + str(p.relative_to(root)) in manifest.files for p in [gate, link] + drops))
         ks = (root / "usr/share/anaconda/interactive-defaults.ks").read_text()
         check("post script", ks == "# defaults\n\n%post\n/usr/libexec/schema-init/schema-image-finish\n%end\n")

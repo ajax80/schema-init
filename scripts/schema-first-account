@@ -208,8 +208,8 @@ def transition(action, run):
         write(boot, nonce=nonce, state="issued")
         return
     if ticket is None and identity is None:
-        require(action in ("claim", "status", "stock-gate"), "no ticket")
-        if action != "stock-gate":
+        require(action in ("claim", "status", "stock-gate", "stock-relabel"), "no ticket")
+        if not action.startswith("stock-"):
             print("normal")
         return
     uuid = filesystem()
@@ -223,6 +223,11 @@ def transition(action, run):
         require(state in STATES, "invalid ticket state")
     if action == "status":
         print(state or "root-only")
+        return
+    if action == "stock-relabel":
+        # Spends nothing: the gate has not run, and it decides on the next boot.
+        if state == "stock-ready":
+            select_stock()
         return
     users = accounts()
     done = metadata(ROOT / "etc/plasma-setup-done")
@@ -274,8 +279,8 @@ def transition(action, run):
 def main(action):
     try:
         require(os.geteuid() == OWNER, "root required")
-        require(action in ("issue", "claim", "status", "verify", "recover", "stock-gate", "stock-dm"),
-                "expected issue, claim, status, verify, recover, stock-gate or stock-dm")
+        require(action in ("issue", "claim", "status", "verify", "recover", "stock-gate", "stock-dm", "stock-relabel"),
+                "expected issue, claim, status, verify, recover, stock-gate, stock-dm or stock-relabel")
         run = ROOT / "run/schema-init/first-account"
         directory(run, True)
         fd = os.open(run, os.O_DIRECTORY | os.O_NOFOLLOW)

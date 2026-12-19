@@ -44,8 +44,8 @@ echo '{"stage":"R3_DONE","image":true}' > "$state/wizard-stage.json"
 touch "$svc/machine-id.svc"; echo dep=machine-id > "$svc/dbus.svc"; echo args=--exclude-prefix=/etc/resolv.conf > "$svc/tmpfiles.svc"; echo dep=tmpfiles > "$svc/plasma-autologin.svc"
 echo uninitialized > "$tmp/etc/machine-id"
 sd=$tmp/etc/systemd/system
-mkdir -p "$sd"/{multi-user.target.wants,plasma-setup.service.d,display-manager.service.d} "$tmp/usr/libexec/schema-init" "$tmp/usr/share/anaconda" "$tmp/boot"
-touch "$sd/schema-first-account-gate.service" "$sd"/{plasma-setup,display-manager}.service.d/50-schema-first-account.conf
+mkdir -p "$sd"/{multi-user.target.wants,plasma-setup.service.d,display-manager.service.d,selinux-autorelabel.service.d} "$tmp/usr/libexec/schema-init" "$tmp/usr/share/anaconda" "$tmp/boot"
+touch "$sd/schema-first-account-gate.service" "$sd"/{plasma-setup,display-manager,selinux-autorelabel}.service.d/50-schema-first-account.conf
 ln -s ../schema-first-account-gate.service "$sd/multi-user.target.wants/"
 install -m 755 /dev/null "$tmp/usr/libexec/schema-init/schema-first-account"
 install -m 755 /dev/null "$tmp/usr/libexec/schema-init/schema-image-finish"

@@ -39,7 +39,8 @@ if "args=--exclude-prefix=/etc/resolv.conf" not in (services / "tmpfiles.svc").r
     sys.exit("tmpfiles.svc would link resolv.conf to systemd-resolved: no DNS")
 units = root / "etc/systemd/system"
 for name in ("schema-first-account-gate.service", "plasma-setup.service.d/50-schema-first-account.conf",
-             "display-manager.service.d/50-schema-first-account.conf"):
+             "display-manager.service.d/50-schema-first-account.conf",
+             "selinux-autorelabel.service.d/50-schema-first-account.conf"):
     if not (units / name).is_file():
         sys.exit("missing " + name)
 if not (units / "multi-user.target.wants/schema-first-account-gate.service").is_symlink():

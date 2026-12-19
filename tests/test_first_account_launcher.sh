@@ -3,8 +3,8 @@ set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 launcher=distros/fedora-kde/scripts/schema-plasma-autologin.sh
-sed -n '/^ticket() {/,/^}/p; /^choose_login() {/,/^}/p; /^login_identity() {/,/^}/p; /^finish_setup() {/,/^}/p; /^stop_setup() {/,/^}/p' "$launcher" |
-    sed "s|/etc/schema-init/user.conf|$tmp/user.conf|g; s|/etc/passwd|$tmp/passwd|g; s|/run/plasma-setup|$tmp/home|g; s|/boot/schema-init/first-account|$tmp/boot-ticket|g; s|/var/lib/schema-init/first-account|$tmp/root-ticket|g" > "$tmp/functions"
+sed -n '/^ticket() {/,/^}/p; /^blocked() {/,/^}/p; /^choose_login() {/,/^}/p; /^login_identity() {/,/^}/p; /^finish_setup() {/,/^}/p; /^stop_setup() {/,/^}/p' "$launcher" |
+    sed "s|/dev/console|$tmp/console|g; s|/etc/schema-init/user.conf|$tmp/user.conf|g; s|/etc/passwd|$tmp/passwd|g; s|/run/plasma-setup|$tmp/home|g; s|/boot/schema-init/first-account|$tmp/boot-ticket|g; s|/var/lib/schema-init/first-account|$tmp/root-ticket|g" > "$tmp/functions"
 source "$tmp/functions"
 declare -A defaults=([SEAT]=seat1)
 ACCOUNT=$tmp/account
@@ -51,6 +51,12 @@ mv "$ACCOUNT" "$ACCOUNT.off"
 if choose_login; then exit 1; fi
 mv "$ACCOUNT.off" "$ACCOUNT"
 # From here on there is a ticket (the dangling link above).
+timeout() { shift; "$@"; }
+plymouth() { [[ ! -e $tmp/console ]] && echo "plymouth $*" >> "$tmp/splash"; }
+if ( blocked "Refused" ) > /dev/null; then exit 1; fi
+grep -q "Restart the computer" "$tmp/console"
+# The splash must be gone first, or nobody can read it.
+grep -qx "plymouth quit" "$tmp/splash"
 claim_rc=0
 mode=interrupted
 ( choose_login )
