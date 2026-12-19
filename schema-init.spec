@@ -597,6 +597,7 @@ fi
 %{_bindir}/schema-coredump
 %{_bindir}/schema-recorder
 %{_bindir}/schema-snapshot
+%{_bindir}/schema-upgrade
 %{_bindir}/schema-bootok
 %config(noreplace) %{_sysconfdir}/schema-init/services/schema-verify-baseline.svc
 %config(noreplace) %{_sysconfdir}/schema-init/services/selinux-autorelabel-mark.svc

@@ -164,6 +164,7 @@ install: all fonts/schema-10x20.psfu.gz
 	[ -n "$(DESTDIR)" ] || [ -e $(SYSCONFDIR)/schema-init/services/selinux-autorelabel-mark.svc ] || \
 		install -m 0644 services/selinux-autorelabel-mark.svc $(SYSCONFDIR)/schema-init/services/selinux-autorelabel-mark.svc
 	install -m 0755 scripts/schema-snapshot $(DESTDIR)$(BINDIR)/schema-snapshot
+	install -m 0755 scripts/schema-upgrade $(DESTDIR)$(BINDIR)/schema-upgrade
 	install -D -m 0755 scripts/schema-recorder-earlyoom $(DESTDIR)/usr/local/bin/schema-recorder-earlyoom
 	install -D -m 0755 scripts/schema-bus-activate $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-bus-activate
 	install -D -m 0755 distros/fedora-installer/migrate/schema-import.py $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-import
