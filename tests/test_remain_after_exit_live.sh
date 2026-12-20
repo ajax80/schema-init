@@ -9,8 +9,9 @@ T=$(mktemp -d)
 export XDG_RUNTIME_DIR=$T/run XDG_STATE_HOME=$T/state XDG_CACHE_HOME=$T/cache XDG_CONFIG_HOME=$T/cfg SCHEMA_USER_IMPORT=
 unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 PID=
-# pids whose command line starts with $1; CI's container has no pgrep
-running() { for p in /proc/[0-9]*; do case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in "$1"*) echo "${p#/proc/}" ;; esac; done; }
+# pids whose command line starts with $1; CI's container has no pgrep, and under
+# qemu-user (armhf CI) the emulator's own path comes first
+running() { for p in /proc/[0-9]*; do case "$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")" in "$1"*|*/qemu-*" $1"*) echo "${p#/proc/}" ;; esac; done 2>/dev/null; }
 cleanup() { [ -n "$PID" ] && kill -KILL "$PID" 2>/dev/null; for p in $(running "$T/sl"); do kill -KILL "$p" 2>/dev/null; done; rm -rf "$T"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*"; ./schema-ctl --user status 2>&1 | tail -20; cat "$T/log"; tail -25 "$T/out"; exit 1; }
@@ -61,8 +62,9 @@ daemon pod
 one bset 'bind=pod\n'
 # killed half way is not finished
 one half; sed -i "s|^args=echo.*|args=echo half.start >> $T/log; exec $T/sl 50|" "$S/half.svc"
-# its stop command is still running when it is evicted
-one ev 'stop_timeout_sec=2\n'; sed -i "s|^exec_stop=.*|exec_stop=/bin/sh -c \"echo ev.stop >> $T/log; exec $T/sl 60\"|" "$S/ev.svc"
+# its stop command is still running when it is evicted; it leaves its pid because a
+# running() scan under qemu-user takes longer than the 2 s it gets
+one ev 'stop_timeout_sec=2\n'; sed -i "s|^exec_stop=.*|exec_stop=/bin/sh -c \"echo ev.stop >> $T/log; echo \$\$ > $T/ev.pid; exec $T/sl 60\"|" "$S/ev.svc"
 # the key goes away, or arrives, with a reload
 one was
 one gain; sed -i '/^remain_after_exit/d' "$S/gain.svc"
@@ -110,7 +112,7 @@ ctl status half | grep -q 'active (exited)' && fail "a SIGTERMed oneshot reads a
 ctl start half | grep -q queued || fail "a SIGTERMed oneshot can't be started again"
 
 # a reload keeps what is active, and evicts what is gone
-ctl stop ev > /dev/null; until_ok '[ -n "$(running "$T/sl 60")" ]' || fail "ev: exec_stop not running"
+ctl stop ev > /dev/null; until_ok '[ -s "$T/ev.pid" ] && kill -0 "$(cat "$T/ev.pid")" 2>/dev/null' || fail "ev: exec_stop not running"
 rm "$S/gone.svc" "$S/ev.svc"
 sed -i '/^remain_after_exit/d' "$S/was.svc"; echo remain_after_exit=1 >> "$S/gain.svc"
 ctl reload --evict > /dev/null || fail "reload"
@@ -119,17 +121,22 @@ until_ok '[ "$(n gone.post)" = 1 ]' || fail "eviction ran no stop commands"
 [ "$(n keep.stop)" = 0 ] || fail "reload stopped keep"
 ctl status keep | grep -q 'active (exited)' || fail "reload lost keep's active state"
 until_ok '[ "$(n ev.post)" = 1 ]' || fail "evicted while stopping: exec_stop_post did not run"
-until_ok '[ -z "$(running "$T/sl 60")" ]' || fail "evicted while stopping: a hung exec_stop was never killed"
+until_ok '! kill -0 "$(cat "$T/ev.pid")" 2>/dev/null' || fail "evicted while stopping: a hung exec_stop was never killed"
 ctl status gain | grep -q 'active (exited)' || fail "gaining remain_after_exit on a reload: not active"
 ctl status was | grep -q 'active (exited)' && fail "dropping remain_after_exit on a reload: still active"
 ctl start was | grep -q queued || fail "was can't be started again"
 until_ok '[ "$(n was.start)" = 2 ]' || fail "was did not run again"
 
-# so does a re-exec
-cp ./schema-user "$T/su-new"
-ctl reexec "$T/su-new" | grep -q '^ok: re-executed' || fail "reexec"
-[ "$(n keep.start)" = 1 ] && [ "$(n keep.stop)" = 0 ] || fail "re-exec ran keep again or stopped it"
-ctl status keep | grep -q 'active (exited)' || fail "re-exec lost keep's active state"
+# so does a re-exec; qemu-user can't fexecve() a foreign-arch ELF, arm64 runs this natively
+case "$(tr '\0' ' ' < "/proc/$PID/cmdline")" in
+*/qemu-*) echo "re-exec step skipped under qemu-user" ;;
+*)
+    cp ./schema-user "$T/su-new"
+    ctl reexec "$T/su-new" | grep -q '^ok: re-executed' || fail "reexec"
+    [ "$(n keep.start)" = 1 ] && [ "$(n keep.stop)" = 0 ] || fail "re-exec ran keep again or stopped it"
+    ctl status keep | grep -q 'active (exited)' || fail "re-exec lost keep's active state"
+    ;;
+esac
 
 touch "$T/fin.hold"; ctl restart fin > /dev/null
 until_ok '[ "$(n fin.start)" = 2 ]' || fail "fin restart"
