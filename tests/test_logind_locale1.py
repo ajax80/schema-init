@@ -223,6 +223,50 @@ def test_shell_characters_refused():
     check('real values pass', L.get_x11_keyboard()[3] == 'grp:alt_shift_toggle,terminate:ctrl_alt_bksp')
 
 
+def test_change_signal():
+    _kbd(tempfile.mkdtemp())
+    _reset('KEYMAP=us\n')
+    L.set_x11_keyboard('us', 'pc105', '', '')
+    sent = []
+
+    class Loc(L.Locale1):
+        def PropertiesChanged(self, interface, changed, invalidated):
+            sent.append((interface, {str(k): v for k, v in changed.items()}))
+    loc = Loc.__new__(Loc)
+    loc._change(L.set_x11_keyboard, 'gb', 'pc105', '', '')
+    check('signal: a layout change sends the whole X11 group',
+          len(sent) == 1 and sent[0][0] == 'org.freedesktop.locale1' and sent[0][1].get('X11Layout') == 'gb'
+          and set(sent[0][1]) == {'X11Layout', 'X11Model', 'X11Variant', 'X11Options'}, str(sent))
+    loc._change(L.set_x11_keyboard, 'gb', 'pc105', '', '')
+    check('signal: nothing changed, nothing sent', len(sent) == 1, str(sent))
+    loc._change(L.set_vconsole, 'dvorak', '', True)
+    check('signal: a conversion sends both groups', {'VConsoleKeymap', 'X11Layout'} <= set(sent[-1][1]), str(sent[-1]))
+    loc._change(L.set_locale, ['LANG=nl_NL.UTF-8'])
+    check('signal: locale', list(sent[-1][1]) == ['Locale'], str(sent[-1]))
+    n = len(sent)
+    try:
+        loc._change(L.set_vconsole, 'a;b', '')
+        check('signal: a refused value is a D-Bus error', False)
+    except L.dbus.exceptions.DBusException:
+        check('signal: a refused value is a D-Bus error, no signal', len(sent) == n)
+
+    def half(*_):
+        L.set_vconsole('de', '')
+        raise OSError('disk full')
+    try:
+        loc._change(half)
+        check('signal: a half-done change is an error', False)
+    except L.dbus.exceptions.DBusException:
+        check('signal: a half-done change announces what it wrote',
+              len(sent) == n + 1 and sent[-1][1].get('VConsoleKeymap') == 'de', str(sent[n:]))
+    with open(L.X11_KEYMAP_CONF, 'wb') as f:
+        f.write(b'# caf\xe9\n')
+    loc._change(L.set_locale, ['LANG=en_GB.UTF-8'])
+    check('signal: an unreadable keyboard file does not stop a locale change', list(sent[-1][1]) == ['Locale'], str(sent[-1]))
+    loc._change(L.set_x11_keyboard, 'fr', 'pc105', '', '')
+    check('signal: nor the change that replaces it', sent[-1][1].get('X11Layout') == 'fr', str(sent[-1]))
+
+
 def main():
     print('schema-logind locale1 backing-store tests\n')
     for fn in (test_locale_empty_when_absent, test_locale_roundtrip,
@@ -231,7 +275,7 @@ def main():
                test_vconsole_empty_when_absent, test_x11_roundtrip_creates_dir,
                test_x11_empty_when_absent, test_convert_vconsole_to_x11,
                test_convert_x11_to_vconsole, test_x11_from_vconsole_conf,
-               test_shell_characters_refused):
+               test_shell_characters_refused, test_change_signal):
         print(fn.__name__)
         fn()
         print()
