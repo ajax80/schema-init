@@ -110,13 +110,93 @@ def test_x11_empty_when_absent():
     check('x11: empty tuple when no file', L.get_x11_keyboard() == ('', '', '', ''))
 
 
+# a kbd-model-map and an xkb keymap dir like Fedora's
+def _kbd(tmp):
+    L.KBD_MODEL_MAP = os.path.join(tmp, 'kbd-model-map')
+    L.KEYMAP_DIRS = (os.path.join(tmp, 'absent'), os.path.join(tmp, 'keymaps'))
+    os.makedirs(os.path.join(tmp, 'keymaps', 'xkb'), exist_ok=True)
+    for n in ('cz', 'cz-qwerty'):
+        open(os.path.join(tmp, 'keymaps', 'xkb', n + '.map.gz'), 'w').close()
+    with open(L.KBD_MODEL_MAP, 'w') as f:
+        f.write('# comment\n\n'
+                'uk\tgb\tpc105\t-\tterminate:ctrl_alt_bksp\n'
+                'us\tus\tpc105+inet\t-\tterminate:ctrl_alt_bksp\n'
+                'dvorak\tus\tpc105\tdvorak\tterminate:ctrl_alt_bksp\n'
+                'short\trow\n')
+
+
+def _reset(vconsole=None):
+    for f in (L.VCONSOLE_CONF, L.X11_KEYMAP_CONF):
+        if os.path.exists(f):
+            os.remove(f)
+    if vconsole is not None:
+        with open(L.VCONSOLE_CONF, 'w') as f:
+            f.write(vconsole)
+
+
+def test_convert_vconsole_to_x11():
+    _kbd(tempfile.mkdtemp())
+    _reset()
+    L.set_vconsole('us', '', convert=True)
+    check('convert: us gives a layout (the F44 installer waits for one)',
+          L.get_x11_keyboard() == ('us', 'pc105+inet', '', 'terminate:ctrl_alt_bksp'), str(L.get_x11_keyboard()))
+    L.set_vconsole('dvorak', '', convert=True)
+    check('convert: the variant comes along', L.get_x11_keyboard()[0::2] == ('us', 'dvorak'), str(L.get_x11_keyboard()))
+    L.set_vconsole('no-such-map', '', convert=True)
+    check('convert: an unknown keymap leaves the layout', L.get_x11_keyboard()[0::2] == ('us', 'dvorak'))
+    check('convert: and is itself still set', L.get_vconsole()[0] == 'no-such-map')
+    L.set_vconsole('uk', '')
+    check('convert: not asked for, not done', L.get_x11_keyboard()[0::2] == ('us', 'dvorak'))
+    L.set_vconsole('', '', convert=True)
+    check('convert: no keymap clears the layout', L.get_x11_keyboard() == ('', '', '', ''), str(L.get_x11_keyboard()))
+
+
+def test_convert_x11_to_vconsole():
+    _kbd(tempfile.mkdtemp())
+    _reset('KEYMAP=us\nFONT=eurlatgr\n')
+
+    def to(want, *x11):
+        L.set_x11_keyboard(*x11, convert=True)
+        check('convert: %s -> %s' % (','.join(x11), want), L.get_vconsole()[0] == want, L.get_vconsole()[0])
+    to('cz-qwerty', 'cz', 'pc105', 'qwerty', '')
+    to('cz', 'cz', 'pc105', '', '')
+    to('uk', 'gb', 'pc105', '', '')
+    to('dvorak', 'us', 'pc105', 'dvorak', '')
+    to('us', 'us,ru', 'pc105', ',phonetic', '')
+    to('us', 'zz', 'pc105', '', '')
+    check('convert: the font line survives', 'FONT=eurlatgr' in read(L.VCONSOLE_CONF))
+    L.set_x11_keyboard('gb', 'pc105', '', '')
+    check('convert: not asked for, keymap kept', L.get_vconsole()[0] == 'us')
+    L.set_x11_keyboard('../../x', '', '', '', convert=True)
+    check('convert: a path in the layout finds nothing', L.get_vconsole()[0] == 'us')
+    L.KBD_MODEL_MAP = '/nonexistent'
+    L.set_x11_keyboard('gb', '', '', '', convert=True)
+    check('convert: no map file, no error', L.get_vconsole()[0] == 'us')
+
+
+def test_x11_from_vconsole_conf():
+    _reset('KEYMAP=de\nXKBLAYOUT=de\nXKBMODEL=pc105\nXKBVARIANT=nodeadkeys\nXKBOPTIONS=a:b\n')
+    check('x11: read from vconsole.conf when xorg has no layout',
+          L.get_x11_keyboard() == ('de', 'pc105', 'nodeadkeys', 'a:b'), str(L.get_x11_keyboard()))
+    L.set_x11_keyboard('us', 'pc105', '', '')
+    body = read(L.VCONSOLE_CONF)
+    check('x11: a set leaves no stale copy there', 'XKBLAYOUT=us' in body and 'nodeadkeys' not in body
+          and 'KEYMAP=de' in body, body)
+    L.set_x11_keyboard('', 'pc105', '', '')
+    check('x11: cleared in both', L.get_x11_keyboard()[0] == '', str(L.get_x11_keyboard()))
+    _reset('KEYMAP=de\n')
+    L.set_x11_keyboard('us', '', '', '')
+    check('x11: vconsole.conf without XKB lines is left alone', read(L.VCONSOLE_CONF) == 'KEYMAP=de\n')
+
+
 def main():
     print('schema-logind locale1 backing-store tests\n')
     for fn in (test_locale_empty_when_absent, test_locale_roundtrip,
                test_locale_replaces_not_appends, test_locale_rejects_bad_key,
                test_locale_rejects_malformed, test_vconsole_roundtrip,
                test_vconsole_empty_when_absent, test_x11_roundtrip_creates_dir,
-               test_x11_empty_when_absent):
+               test_x11_empty_when_absent, test_convert_vconsole_to_x11,
+               test_convert_x11_to_vconsole, test_x11_from_vconsole_conf):
         print(fn.__name__)
         fn()
         print()
