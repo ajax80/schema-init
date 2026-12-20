@@ -199,12 +199,12 @@ def transition(action, run):
                 and not metadata(ROOT / "etc/schema-init/user.conf"), "target is already configured")
         nonce = secrets.token_hex(32)
         directory(tie.parent, True)
-        mode = stat.S_IMODE(tie.parent.stat().st_mode)
-        for parent in (boot.parent, tie.parent):
-            directory(parent, True)
-            parent.chmod(0o700)
-            sync(parent)
-        write(tie, nonce=nonce, uuid=uuid, directory_mode=mode)
+        # /var/lib/schema-init keeps its mode: the user's wizard reads its stage file
+        # there, and the nonce is in a 0600 file.
+        directory(boot.parent, True)
+        boot.parent.chmod(0o700)
+        sync(boot.parent)
+        write(tie, nonce=nonce, uuid=uuid)
         write(boot, nonce=nonce, state="issued")
         return
     if ticket is None and identity is None:
@@ -241,10 +241,6 @@ def transition(action, run):
             require(not metadata(marker), "setup session still owns this boot")
         remove(boot)
         remove(tie)
-        mode = identity.get("directory_mode", 0o700)
-        if isinstance(mode, int) and mode in (0o750, 0o755, 0o711):
-            tie.parent.chmod(mode)
-            sync(tie.parent)
         if action != "stock-gate":
             print("normal")
         return

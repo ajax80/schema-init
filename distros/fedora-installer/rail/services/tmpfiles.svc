@@ -10,6 +10,8 @@ args=--boot
 args=--exclude-prefix=/dev
 args=--exclude-prefix=/run/nologin
 args=--exclude-prefix=/etc/resolv.conf
+# one bad line in any package's tmpfiles.d; systemd's own unit accepts these too
+success_exit_status=65 73
 oneshot=1
 needs_root=1
 critical=0

@@ -46,6 +46,15 @@ for cls, path, iface in ((L.Hostname1, '/org/freedesktop/hostname1', 'org.freede
     check(iface + ': methods still listed', bool(node and node[0].findall('method')) or iface == 'org.freedesktop.timedate1'
           or not [m for m in dir(cls) if m.startswith('Set')], xml)
 
+# a stray byte in a hand-edited file: Anaconda must still get a proxy, and can replace it
+for path, text in ((L.VCONSOLE_CONF, b'# caf\xe9\nKEYMAP=de\n'), (L.LOCALE_CONF, b'# caf\xe9\nLANG=C\n'), (L.X11_KEYMAP_CONF, b'# caf\xe9\n')):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+        f.write(text)
+loc = L.Locale1.__new__(L.Locale1)
+check('locale1 introspects with undecodable files', 'VConsoleKeymap' in loc.Introspect('/org/freedesktop/locale1', Conn()))
+check('and still reads what it can', loc.GetAll('org.freedesktop.locale1')['VConsoleKeymap'] == 'de')
+
 # what a bus caller reaches: dbus-python dispatches through its metaclass
 # table, so a plain mixin's Introspect is invisible to D-Bus even though a
 # direct Python call finds it

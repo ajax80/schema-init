@@ -69,7 +69,8 @@ sudo kiwi-ng --type=iso --profile=KDE-Desktop-Live --kiwi-file=Fedora.kiwi \
     --add-repo "file://$WORK/repo,rpm-md,schema-local,1,false,false" \
     "${args[@]}" \
     --delete-package kaccounts-fedora
-"$live/check-image.sh" "$WORK/out-build/build/image-root"
+# root: some of what it checks is unreadable to the build user
+sudo "$live/check-image.sh" "$WORK/out-build/build/image-root"
 sudo kiwi-ng result bundle --target-dir "$WORK/out-build" --bundle-dir "$WORK/out" --id="$release" \
     --bundle-format="$(scripts/fedora-kiwi-bundle-format-generator Fedora.kiwi KDE-Desktop-Live)"
 ls -lh "$WORK"/out/*.iso

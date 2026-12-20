@@ -374,7 +374,9 @@ class Account(unittest.TestCase):
         self.call("issue")
         for path in (self.tie, self.boot):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.boot.parent.stat().st_mode & 0o777, 0o700)
+        # never closed, not even during setup: the wizard launcher reads its stage file there
+        self.assertEqual(self.tie.parent.stat().st_mode & 0o777, 0o755)
         self.success()
         self.call("verify")
         self.assertEqual(self.tie.parent.stat().st_mode & 0o777, 0o755)

@@ -328,7 +328,8 @@ Its login is therefore a privileged operation.
 
 **The ticket.** "No accounts found" never opens setup. A one-time ticket does,
 written only by the installer's post-install script on the target. Both files are
-root-owned, mode 0600, in a root 0700 directory:
+root-owned, mode 0600. `/boot/schema-init` is 0700; `/var/lib/schema-init` keeps its
+0755, because the new user's wizard launcher reads its stage file there:
 
 - `/boot/schema-init/first-account`: a random nonce and the **state**. This is the
   only authority on what may still happen.
@@ -378,7 +379,8 @@ service in the same boot is refused.
   Without `-f`, a missing pass fails, and the unit is skipped.
 - The display manager gets a drop-in, `ExecStartPre=schema-first-account stock-dm`.
   It consumes the `login` pass and leaves the autologin files alone. With no pass,
-  it deletes them. If it can do neither, the display manager does not start.
+  it deletes them. If it can do neither, the display manager does not start. With the
+  package removed, the drop-in deletes them itself and the display manager starts.
 
 Nothing here depends on the gate succeeding: no gate means no passes. After a
 finished setup, a display manager restart shows the login screen. Root can undo

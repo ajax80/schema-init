@@ -6,6 +6,16 @@ from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
+
+
+def there(path):   # not exists(): that reads "permission denied" as absent
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 services = root / "etc/schema-init/services"
 state = root / "var/lib/schema-init"
 if sum(p.is_file() for p in services.glob("*.svc")) < 20:
@@ -23,17 +33,17 @@ if "condition=kernel_cmdline:rd.live.image" not in (services / "livesys.svc").re
     sys.exit("missing livesys.svc kernel_cmdline condition")
 import re
 mid = root / "etc/machine-id"
-if mid.exists() and re.fullmatch(r"[0-9a-f]{32}", mid.read_text().strip()):
+if there(mid) and re.fullmatch(r"[0-9a-f]{32}", mid.read_text().strip()):
     sys.exit("etc/machine-id is baked in: every boot and install would share it")
 svc = services / "machine-id.svc"
 if not svc.is_file() or "dep=machine-id" not in (services / "dbus.svc").read_text().splitlines():
     sys.exit("dbus does not wait for machine-id.svc")
 for name in ("boot/schema-init/first-account", "var/lib/schema-init/first-account"):
-    if (root / name).exists():
+    if there(root / name):
         sys.exit(name + ": the image carries a first-account ticket")
 if not (services / "tmpfiles.svc").is_file() or "dep=tmpfiles" not in (services / "plasma-autologin.svc").read_text().splitlines():
     sys.exit("the desktop does not wait for tmpfiles.svc: no /tmp/.X11-unix, no X11 apps, no installer window")
-if (root / "usr/lib/systemd/system/webui-cockpit-ws.service").exists() and not (services / "webui-cockpit-ws.svc").is_file():
+if there(root / "usr/lib/systemd/system/webui-cockpit-ws.service") and not (services / "webui-cockpit-ws.svc").is_file():
     sys.exit("missing webui-cockpit-ws.svc: the installer would never open")
 if "args=--exclude-prefix=/etc/resolv.conf" not in (services / "tmpfiles.svc").read_text().splitlines():
     sys.exit("tmpfiles.svc would link resolv.conf to systemd-resolved: no DNS")
@@ -52,12 +62,12 @@ ks = root / "usr/share/anaconda/interactive-defaults.ks"
 if not ks.is_file() or "/usr/libexec/schema-init/schema-image-finish" not in ks.read_text().splitlines():
     sys.exit("interactive-defaults.ks does not run schema-image-finish")
 env = root / "boot/grub2/grubenv"
-if env.exists() and b"\nblsdir=" in env.read_bytes():
+if there(env) and b"\nblsdir=" in env.read_bytes():
     sys.exit("grubenv carries blsdir, a path on the build machine: an installed system's GRUB would be empty")
 # disabled, not missing: `systemctl enable sshd` needs the file to rename back
-if (services / "sshd.svc").exists() or not (services / "sshd.svc.disabled").is_file():
+if there(services / "sshd.svc") or not (services / "sshd.svc.disabled").is_file():
     sys.exit("sshd must ship as sshd.svc.disabled: the installed system would accept logins")
 for name in ("sddm.svc", "plasmalogin.svc", "display-manager.svc"):
-    if (services / name).exists():
+    if there(services / name):
         sys.exit("unexpected " + name)
 PY

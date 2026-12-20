@@ -4942,7 +4942,8 @@ def _read_kv_conf(path):
     """Parse a KEY=VALUE shell-ish conf (locale.conf / vconsole.conf)."""
     out = {}
     try:
-        with open(path) as f:
+        # a stray byte in a hand-edited file must not take locale1 down with it
+        with open(path, errors='replace') as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith('#') or '=' not in line:
@@ -5071,7 +5072,7 @@ def set_vconsole(keymap, toggle, convert=False):
 def get_x11_keyboard():
     layout = model = variant = options = ''
     try:
-        with open(X11_KEYMAP_CONF) as f:
+        with open(X11_KEYMAP_CONF, errors='replace') as f:
             for line in f:
                 m = re.search(r'Option\s+"Xkb(Layout|Model|Variant|Options)"\s+"([^"]*)"',
                               line)

@@ -65,6 +65,18 @@ refuse plasma-setup.service.d
 mv "$tmp/held" "$sd/plasma-setup.service.d/50-schema-first-account.conf"
 mkdir -p "$tmp/boot/grub2"; printf '# GRUB Environment Block\nblsdir=/root/var/tmp/x/boot/loader/entries\n' > "$tmp/boot/grub2/grubenv"
 refuse blsdir
+if [ "$(id -u)" != 0 ]; then   # unreadable is not absent: the check once ran as the build user
+    chmod 000 "$tmp/boot/grub2"; refuse PermissionError; chmod 755 "$tmp/boot/grub2"
+fi
+grep -q '^sudo "$live/check-image.sh"' "$live/build-live.sh"
+dm=$live/units/display-manager.conf
+pre=$(sed -n "s/^ExecStartPre=.*sh -c '\(.*\)'$/\1/p" "$dm")
+[ -n "$pre" ]
+dmrun() { sh -c "$(sed "s| /usr/libexec/| $tmp/dm/|g; s| /etc/| $tmp/dm/etc/|g" <<< "$pre")"; }
+mkdir -p "$tmp/dm/etc/plasmalogin.conf.d" "$tmp/dm/schema-init"; touch "$tmp/dm/etc/plasmalogin.conf.d/99-plasma-setup.conf"
+dmrun; [ ! -e "$tmp/dm/etc/plasmalogin.conf.d/99-plasma-setup.conf" ]   # package removed: login screen stays, autologin goes
+printf '#!/bin/sh\necho "$1"; exit 3\n' > "$tmp/dm/schema-init/schema-first-account"; chmod +x "$tmp/dm/schema-init/schema-first-account"
+rc=0; out=$(dmrun) || rc=$?; [ "$rc $out" = "3 stock-dm" ]
 printf '# GRUB Environment Block\nsaved_entry=x\n' > "$tmp/boot/grub2/grubenv"
 mv "$svc/sshd.svc.disabled" "$svc/sshd.svc"
 refuse sshd.svc.disabled
