@@ -1,6 +1,7 @@
 #!/bin/bash
 set -eu
-python3 - "${1:?missing image root}" <<'PY'
+# -I: root runs this from inside the cloned kiwi repo; no imports from there
+python3 -I - "${1:?missing image root}" <<'PY'
 import json
 from pathlib import Path
 import sys

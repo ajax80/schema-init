@@ -54,6 +54,8 @@ install -m 755 /dev/null "$tmp/usr/libexec/schema-init/schema-image-finish"
 printf '%%post\n/usr/libexec/schema-init/schema-image-finish\n%%end\n' > "$tmp/usr/share/anaconda/interactive-defaults.ks"
 touch "$svc/sshd.svc.disabled"
 "$live/check-image.sh" "$tmp"
+mkdir "$tmp/cwd"; echo 'raise SystemExit("imported from the current directory")' > "$tmp/cwd/json.py"
+(check=$PWD/$live/check-image.sh; cd "$tmp/cwd" && "$check" "$tmp")
 refuse() { if "$live/check-image.sh" "$tmp" 2>"$tmp/error"; then echo "accepted: $1"; exit 1; fi; grep -q "$1" "$tmp/error"; }
 for ticket in boot/schema-init var/lib/schema-init; do
     mkdir -p "$tmp/$ticket"; touch "$tmp/$ticket/first-account"
