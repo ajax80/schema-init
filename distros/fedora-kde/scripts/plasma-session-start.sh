@@ -90,6 +90,25 @@ for _ in $(seq 1 150); do
     fi
     sleep 0.1
 done
+# startplasma-wayland's job: kwin falls back to XKB_DEFAULT_* for a user with no
+# layout of their own, so without this a UK install typed US (2026-12-20). A set
+# XKB_DEFAULT_LAYOUT wins: mixing it with the system's variant names no keymap.
+_schema_xkb_defaults() {
+    [ -n "${XKB_DEFAULT_LAYOUT:-}" ] && return 0
+    for _p in Model Layout Variant Options; do
+        _v=$(timeout 3 busctl --system get-property org.freedesktop.locale1 /org/freedesktop/locale1 \
+            org.freedesktop.locale1 "X11$_p" 2>/dev/null | sed -n 's/^s "\([A-Za-z0-9_.,:+()/-]*\)"$/\1/p')
+        [ -n "$_v" ] || continue
+        case $_p in
+        Model) export XKB_DEFAULT_MODEL="$_v" ;;
+        Layout) export XKB_DEFAULT_LAYOUT="$_v" ;;
+        Variant) export XKB_DEFAULT_VARIANT="$_v" ;;
+        Options) export XKB_DEFAULT_OPTIONS="$_v" ;;
+        esac
+    done
+    unset _p _v
+}
+_schema_xkb_defaults
 # Every boot's first session attempt exits rc=1 and the respawn succeeds; the
 # truncating redirect below erased attempt 1's reason. Keep the prior log.
 [ -f "$HOME/kwin-debug.log" ] && mv -f "$HOME/kwin-debug.log" "$HOME/kwin-debug.log.prev"
