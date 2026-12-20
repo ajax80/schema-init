@@ -91,22 +91,29 @@ for _ in $(seq 1 150); do
     sleep 0.1
 done
 # startplasma-wayland's job: kwin falls back to XKB_DEFAULT_* for a user with no
-# layout of their own, so without this a UK install typed US (2026-12-20). A set
-# XKB_DEFAULT_LAYOUT wins: mixing it with the system's variant names no keymap.
+# layout of their own, so without this a UK install typed US (2026-12-20). What
+# the user set wins, but a variant means nothing without its layout, so those two
+# go together. One call, one timeout: a stuck schema-logind must not hold up kwin.
 _schema_xkb_defaults() {
     [ -n "${XKB_DEFAULT_LAYOUT:-}" ] && return 0
-    for _p in Model Layout Variant Options; do
-        _v=$(timeout 3 busctl --system get-property org.freedesktop.locale1 /org/freedesktop/locale1 \
-            org.freedesktop.locale1 "X11$_p" 2>/dev/null | sed -n 's/^s "\([A-Za-z0-9_.,:+()/-]*\)"$/\1/p')
-        [ -n "$_v" ] || continue
-        case $_p in
-        Model) export XKB_DEFAULT_MODEL="$_v" ;;
-        Layout) export XKB_DEFAULT_LAYOUT="$_v" ;;
-        Variant) export XKB_DEFAULT_VARIANT="$_v" ;;
-        Options) export XKB_DEFAULT_OPTIONS="$_v" ;;
-        esac
-    done
-    unset _p _v
+    _x=$(timeout 3 busctl --system get-property org.freedesktop.locale1 /org/freedesktop/locale1 \
+        org.freedesktop.locale1 X11Layout X11Variant X11Model X11Options 2>/dev/null |
+        sed -n 's/^s "\([A-Za-z0-9_.,:+()/-]*\)"$/=\1/p')
+    if [ "$(printf '%s\n' "$_x" | grep -c '^=')" != 4 ]; then
+        echo "plasma-session-start: no usable system keyboard layout from locale1; kwin picks its own" >&2
+        unset _x
+        return 0
+    fi
+    _l=$(printf '%s\n' "$_x" | sed -n '1s/^=//p')
+    _v=$(printf '%s\n' "$_x" | sed -n '2s/^=//p')
+    _m=$(printf '%s\n' "$_x" | sed -n '3s/^=//p')
+    _o=$(printf '%s\n' "$_x" | sed -n '4s/^=//p')
+    if [ -n "$_l" ]; then
+        export XKB_DEFAULT_LAYOUT="$_l" XKB_DEFAULT_VARIANT="$_v"
+        [ -z "$_m" ] || export XKB_DEFAULT_MODEL="${XKB_DEFAULT_MODEL-$_m}"
+        [ -z "$_o" ] || export XKB_DEFAULT_OPTIONS="${XKB_DEFAULT_OPTIONS-$_o}"
+    fi
+    unset _x _l _v _m _o
 }
 _schema_xkb_defaults
 # Every boot's first session attempt exits rc=1 and the respawn succeeds; the

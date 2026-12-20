@@ -250,6 +250,22 @@ def test_change_signal():
     except L.dbus.exceptions.DBusException:
         check('signal: a refused value is a D-Bus error, no signal', len(sent) == n)
 
+    def half(*_):
+        L.set_vconsole('de', '')
+        raise OSError('disk full')
+    try:
+        loc._change(half)
+        check('signal: a half-done change is an error', False)
+    except L.dbus.exceptions.DBusException:
+        check('signal: a half-done change announces what it wrote',
+              len(sent) == n + 1 and sent[-1][1].get('VConsoleKeymap') == 'de', str(sent[n:]))
+    with open(L.X11_KEYMAP_CONF, 'wb') as f:
+        f.write(b'# caf\xe9\n')
+    loc._change(L.set_locale, ['LANG=en_GB.UTF-8'])
+    check('signal: an unreadable keyboard file does not stop a locale change', list(sent[-1][1]) == ['Locale'], str(sent[-1]))
+    loc._change(L.set_x11_keyboard, 'fr', 'pc105', '', '')
+    check('signal: nor the change that replaces it', sent[-1][1].get('X11Layout') == 'fr', str(sent[-1]))
+
 
 def main():
     print('schema-logind locale1 backing-store tests\n')

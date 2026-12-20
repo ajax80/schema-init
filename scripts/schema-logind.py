@@ -5102,38 +5102,46 @@ class Locale1(dbus.service.Object):
     @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='s', out_signature='a{sv}')
     def GetAll(self, interface_name):
         if interface_name == 'org.freedesktop.locale1' or not interface_name:
-            layout, model, variant, options = get_x11_keyboard()
-            keymap, toggle = get_vconsole()
-            return {
-                'Locale': dbus.Array([dbus.String(s) for s in get_locale()],
-                                     signature='s'),
-                'X11Layout': dbus.String(layout),
-                'X11Model': dbus.String(model),
-                'X11Variant': dbus.String(variant),
-                'X11Options': dbus.String(options),
-                'VConsoleKeymap': dbus.String(keymap),
-                'VConsoleKeymapToggle': dbus.String(toggle),
-            }
+            return {k: v for read in self._groups() for k, v in read().items()}
         return {}
 
     @dbus.service.signal('org.freedesktop.DBus.Properties', signature='sa{sv}as')
     def PropertiesChanged(self, interface, changed, invalidated):
         pass
 
+    @staticmethod
+    def _groups():
+        def strings(names, read):
+            return lambda: {n: dbus.String(v) for n, v in zip(names, read())}
+        return (lambda: {'Locale': dbus.Array([dbus.String(s) for s in get_locale()], signature='s')},
+                strings(('X11Layout', 'X11Model', 'X11Variant', 'X11Options'), get_x11_keyboard),
+                strings(('VConsoleKeymap', 'VConsoleKeymapToggle'), get_vconsole))
+
+    # A file that can't be read is an unknown group: it must not stop the write
+    # that would replace it.
+    def _snapshot(self):
+        out = []
+        for read in self._groups():
+            try:
+                out.append(read())
+            except (ValueError, OSError):
+                out.append(None)
+        return out
+
     # Whole groups, as localed sends them: Anaconda reads X11Variant from the signal
     # whenever X11Layout is in it, and refreshes its keyboard page on nothing else.
+    # Sent on failure too: with convert, one file can be written and the other not.
     def _change(self, setter, *args):
-        old = self.GetAll('org.freedesktop.locale1')
+        old = self._snapshot()
         try:
             setter(*args)
         except (ValueError, OSError) as e:
             raise dbus.exceptions.DBusException(
                 str(e), name='org.freedesktop.locale1.Error.Failed')
-        new = self.GetAll('org.freedesktop.locale1')
-        moved = [g for g in ('Locale', 'X11', 'VConsole') if any(new[k] != old[k] for k in new if k.startswith(g))]
-        if moved:
-            self.PropertiesChanged('org.freedesktop.locale1', dbus.Dictionary(
-                {k: v for k, v in new.items() if k.startswith(tuple(moved))}, signature='sv'), [])
+        finally:
+            moved = {k: v for was, now in zip(old, self._snapshot()) if now and now != was for k, v in now.items()}
+            if moved:
+                self.PropertiesChanged('org.freedesktop.locale1', dbus.Dictionary(moved, signature='sv'), [])
 
     @dbus.service.method('org.freedesktop.locale1', in_signature='asb', out_signature='', sender_keyword='sender')
     def SetLocale(self, locale, interactive, sender=None):

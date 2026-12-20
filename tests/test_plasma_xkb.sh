@@ -14,20 +14,28 @@ kwin=$(grep -n '^/usr/bin/kwin_wayland ' "$S" | cut -d: -f1)
 [ -n "$call" ] && [ "$call" -lt "$kwin" ] || fail "not called before kwin starts"
 cat > "$T/busctl" <<'B'
 #!/bin/sh
-for p; do :; done
-[ -f "$D/$p" ] || exit 1
-cat "$D/$p"
+echo x >> "$D/calls"
+[ -f "$D/props" ] && cat "$D/props"
 B
 chmod +x "$T/busctl"
-run() { env -i D="$T" PATH="$T:$PATH" "$@" sh -c ". '$T/fn.sh'; _schema_xkb_defaults; env | grep ^XKB_ | sort | tr '\n' ' '"; }
+run() { : > "$T/calls"; env -i D="$T" PATH="$T:$PATH" "$@" sh -c ". '$T/fn.sh'; _schema_xkb_defaults; env | grep ^XKB_ | sort | sed 's/XKB_DEFAULT_//' | tr '\n' ' '" 2>"$T/err"; }
 is() { [ "$1" = "$2" ] || fail "$3: got '$1'"; }
+props() { printf 's "%s"\n' "$@" > "$T/props"; }   # layout variant model options
 
 is "$(run)" "" "no locale1"
-echo 's "pc105"' > "$T/X11Model"; echo 's "gb"' > "$T/X11Layout"
-echo 's ""' > "$T/X11Variant"; echo 's ""' > "$T/X11Options"
-is "$(run)" "XKB_DEFAULT_LAYOUT=gb XKB_DEFAULT_MODEL=pc105 " "gb"
-echo 's "us,de"' > "$T/X11Layout"; echo 's ",nodeadkeys"' > "$T/X11Variant"
-echo 's "grp:alt_shift_toggle"' > "$T/X11Options"
-is "$(run)" "XKB_DEFAULT_LAYOUT=us,de XKB_DEFAULT_MODEL=pc105 XKB_DEFAULT_OPTIONS=grp:alt_shift_toggle XKB_DEFAULT_VARIANT=,nodeadkeys " "two layouts"
-is "$(run XKB_DEFAULT_LAYOUT=fr)" "XKB_DEFAULT_LAYOUT=fr " "the user's own wins"
+grep -q 'no usable' "$T/err" || fail "a missing layout is not logged"
+[ "$(wc -l < "$T/calls")" = 1 ] || fail "more than one bus call: each can time out"
+props gb '' pc105 ''
+is "$(run)" "LAYOUT=gb MODEL=pc105 VARIANT= " "gb"
+props us,de ,nodeadkeys pc105 grp:alt_shift_toggle
+is "$(run)" "LAYOUT=us,de MODEL=pc105 OPTIONS=grp:alt_shift_toggle VARIANT=,nodeadkeys " "two layouts"
+is "$(run XKB_DEFAULT_LAYOUT=fr)" "LAYOUT=fr " "the user's layout wins"
+is "$(run XKB_DEFAULT_OPTIONS=ctrl:nocaps)" "LAYOUT=us,de MODEL=pc105 OPTIONS=ctrl:nocaps VARIANT=,nodeadkeys " "the user's options win"
+props de '' pc105 ''
+is "$(run XKB_DEFAULT_VARIANT=dvorak)" "LAYOUT=de MODEL=pc105 VARIANT= " "a variant without its layout goes"
+props 'us, de' ,nodeadkeys pc105 ''
+is "$(run)" "" "an unusable layout takes its variant with it"
+grep -q 'no usable' "$T/err" || fail "an unusable layout is not logged"
+props '' '' '' ''
+is "$(run)" "" "none set"
 echo "plasma_xkb: PASS"
