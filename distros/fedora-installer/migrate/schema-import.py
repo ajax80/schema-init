@@ -2915,6 +2915,12 @@ def enabled_units():
         if not u.endswith((".service", ".timer", ".socket")) or "@" in u \
                 or u.startswith(_RECLAIMED) or u in out:
             continue
+        # systemctl disable leaves systemd's link and saves a hand-written .svc as
+        # .disabled: the owner turned it off here, whatever systemd still says
+        base = u.rsplit(".", 1)[0]
+        svc = os.path.join(svc_dir(), _UNIT_ALIAS.get(base, base) + ".svc")
+        if os.path.exists(svc + ".disabled") and not os.path.exists(svc):
+            continue
         out.append(u)
     return with_deps(out)
 

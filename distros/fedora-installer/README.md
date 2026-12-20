@@ -107,6 +107,8 @@ Only touch the **udev flip wizard** after step 1 is solid.
 
 ## Known caveats
 
+- **SSH is off**, as on stock Fedora desktop, unless `sshd.service` or `sshd.socket`
+  was enabled. Turn it on with `sudo systemctl enable --now sshd`.
 - **Live ISO base does not work** — use netinst (see above).
 - **`mkefiboot` case-collision:** some Fedora ISOs carry duplicate case-variant EFI
   files (`bootx64.efi` + `BOOTX64.EFI`); on those, `mkksiso`'s `mkefiboot` fails with

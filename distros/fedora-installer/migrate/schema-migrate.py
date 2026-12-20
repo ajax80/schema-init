@@ -116,6 +116,20 @@ DOCTOR_TIMERS = {"schema-doctor-periodic", "schema-doctor-verify"}
 SERVICE_DIRS = ["distros/fedora-installer/rail/services", "distros/fedora-kde/services"]
 
 
+def sshd_off():
+    # Fedora's desktop leaves sshd off, and a conversion must not open a login port.
+    # What an earlier run or the owner set under schema-init wins.
+    svc = P("etc/schema-init/services/sshd.svc")
+    if os.path.exists(svc) or os.path.exists(svc + ".disabled"):
+        return not os.path.exists(svc)
+    # a mask keeps the old enable links, and sshd.socket can't start a masked sshd.service
+    def masked(unit):
+        return os.path.realpath(P("etc/systemd/system/" + unit)) == "/dev/null"
+    return masked("sshd.service") or not any(
+        os.path.lexists(P("etc/systemd/system/" + w)) and not masked(os.path.basename(w))
+        for w in ("multi-user.target.wants/sshd.service", "sockets.target.wants/sshd.socket"))
+
+
 def deploy_prevent_set(manifest, dry_run=False):
     ps = load_prevent_set()
     skip = DOCTOR_TIMERS if "no-doctor-timers" in _adv() else set()
@@ -143,11 +157,15 @@ def deploy_prevent_set(manifest, dry_run=False):
             continue
         src = find_source(*(d + "/" + name + ".svc" for d in SERVICE_DIRS))
         if src:
-            dst = P("etc/schema-init/services/" + name + ".svc")
+            rel = "etc/schema-init/services/" + name + ".svc"
+            # `systemctl enable sshd` renames .disabled back
+            dst = P(rel + (".disabled" if name == "sshd" and sshd_off() else ""))
             _copy_into(src, dst, manifest, dry_run)
             written.append(dst)
             if not dry_run:
-                manifest.add_file("/etc/schema-init/services/" + name + ".svc")
+                manifest.add_file("/" + rel)
+                if name == "sshd":
+                    manifest.add_file("/" + rel + ".disabled")
     return written
 
 
