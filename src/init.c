@@ -33,6 +33,7 @@
 #include "schema_shm.h"
 #include "recorder.h"
 #include "static_nodes.h"
+#include "etc_hostname.h"
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -897,6 +898,29 @@ static void rtc_timewarp(void) {
         fprintf(stderr, "schema-init: RTC timescale not applied: %s\n", strerror(errno));
 }
 
+/* An initrd only knows the name it was built with, or the distro's default, so
+ * the real root's file wins, and systemd.hostname= over that, as in systemd.
+ * No file or no name: keep what is set. */
+static void hostname_boot(void) {
+    char buf[4096], name[ETC_HOSTNAME_MAX + 1];
+    read_small("/proc/cmdline", buf, sizeof buf);
+    int rc = etc_hostname_karg(buf, name);
+    if (rc < 0) fprintf(stderr, "schema-init: systemd.hostname=: not a valid hostname, ignored\n");
+    if (rc <= 0) {
+        read_small("/etc/hostname", buf, sizeof buf);
+        size_t len = strlen(buf);
+        int cut = len == sizeof buf - 1;
+        /* a name the buffer cut short must not be set as if it were whole */
+        while (cut && len && buf[len - 1] != '\n') buf[--len] = '\0';
+        rc = etc_hostname_parse(buf, name);
+        if (cut && !rc) rc = -1;
+    }
+    if (rc < 0)
+        fprintf(stderr, "schema-init: /etc/hostname: no plain hostname (? and $ patterns are not supported), ignored\n");
+    else if (rc && sethostname(name, strlen(name)) < 0)
+        fprintf(stderr, "schema-init: hostname not set: %s\n", strerror(errno));
+}
+
 /* the box's configured console font: vconsole.conf FONT=, Debian FONTFACE= */
 static void rail_vconsole_font(char *out, size_t sz) {
     static const struct { const char *path, *key; } src[] = {
@@ -971,9 +995,7 @@ static void rail_setup(int reexeced) {
     rail_init(&rail_io, font, reexeced, (int64_t)init_start.tv_sec * 1000 + init_start.tv_nsec / 1000000);
     rail_on = 1;
     service_log_hook = rail_hook;
-    read_small("/etc/hostname", host, sizeof host);
-    host[strcspn(host, " \n")] = '\0';
-    if (!host[0]) gethostname(host, sizeof host);
+    gethostname(host, sizeof host);
     rail_banner(SCHEMA_INIT_VERSION, host, svc_count);
 }
 
@@ -1538,6 +1560,7 @@ int main(int argc, char **argv) {
         /* first, so every timestamp and timer this boot sees the right time */
         rtc_timewarp();
         mount_pseudo();
+        hostname_boot();
         /* before modules-load.d, so a module it loads finds its node there */
         static_nodes_boot();
         cleanup_tmp_locks();

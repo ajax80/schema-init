@@ -134,6 +134,7 @@ schema-dbus: src/schema-dbus.c include/sdbus_wire.h include/sdbus_policy.h inclu
 $(OBJS) schema-user.o: $(CORE_HDRS)
 check.o init.o: include/check.h
 check.o karg.o: include/karg.h
+init.o: include/etc_hostname.h include/karg.h
 check.o: include/pi_target.h include/pi_bootguard.h
 
 %.o: src/%.c
@@ -424,6 +425,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) tests/test_cdrom_media.c -o $(TESTDIR)/cdrommedia && $(TESTDIR)/cdrommedia
 	$(CC) $(CFLAGS) tests/test_disk_links.c -o $(TESTDIR)/disklinks && $(TESTDIR)/disklinks
 	$(CC) $(CFLAGS) tests/test_static_nodes.c -o $(TESTDIR)/staticnodes && $(TESTDIR)/staticnodes
+	$(CC) $(CFLAGS) tests/test_etc_hostname.c src/karg.c -o $(TESTDIR)/etchostname && $(TESTDIR)/etchostname
 	$(CC) $(CFLAGS) tests/test_notify.c -o $(TESTDIR)/notify && $(TESTDIR)/notify
 	$(CC) $(CFLAGS) tests/test_fdstore.c -o $(TESTDIR)/fdstore && $(TESTDIR)/fdstore
 	$(CC) $(CFLAGS) tests/test_fdclose.c -o $(TESTDIR)/fdclose && $(TESTDIR)/fdclose
