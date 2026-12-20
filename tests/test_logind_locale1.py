@@ -209,6 +209,13 @@ def test_shell_characters_refused():
                 check('refused: %r' % bad, False, fn.__name__)
             except ValueError:
                 pass
+    for bad in ('/home/u/x.map', '../x', '.x', '-u'):
+        for args in ((bad, ''), ('us', bad)):
+            try:
+                L.set_vconsole(*args)
+                check('refused: keymap %r' % bad, False)
+            except ValueError:
+                pass
     check('refused: nothing written', read(L.VCONSOLE_CONF) == before and not os.path.exists(L.X11_KEYMAP_CONF))
     L.set_vconsole('uk', '')
     check('an existing value stays quoted', "FONT='a $(b)'" in read(L.VCONSOLE_CONF), read(L.VCONSOLE_CONF))

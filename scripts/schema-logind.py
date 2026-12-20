@@ -5014,6 +5014,9 @@ def _write_vconsole(kv):
 
 def set_vconsole(keymap, toggle, convert=False):
     _check_kbd(keymap, toggle)
+    # root's loadkeys gets these: a name from the keymap dirs, never a path or an option
+    if any('/' in v or v[:1] in ('-', '.') for v in (keymap, toggle)):
+        raise ValueError('invalid keymap name: %r' % keymap)
     # Preserve any FONT* lines already present; only rewrite the KEYMAP pair.
     kv = _read_kv_conf(VCONSOLE_CONF)
     kv.pop('KEYMAP', None)
