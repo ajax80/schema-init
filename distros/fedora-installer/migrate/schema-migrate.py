@@ -122,11 +122,12 @@ def sshd_off():
     svc = P("etc/schema-init/services/sshd.svc")
     if os.path.exists(svc) or os.path.exists(svc + ".disabled"):
         return not os.path.exists(svc)
-    # a mask keeps the old enable links; sshd.socket starts sshd.service, so it counts for both
-    if os.path.realpath(P("etc/systemd/system/sshd.service")) == "/dev/null":
-        return True
-    return not any(os.path.lexists(P("etc/systemd/system/" + w)) for w in
-                   ("multi-user.target.wants/sshd.service", "sockets.target.wants/sshd.socket"))
+    # a mask keeps the old enable links, and sshd.socket can't start a masked sshd.service
+    def masked(unit):
+        return os.path.realpath(P("etc/systemd/system/" + unit)) == "/dev/null"
+    return masked("sshd.service") or not any(
+        os.path.lexists(P("etc/systemd/system/" + w)) and not masked(os.path.basename(w))
+        for w in ("multi-user.target.wants/sshd.service", "sockets.target.wants/sshd.socket"))
 
 
 def deploy_prevent_set(manifest, dry_run=False):

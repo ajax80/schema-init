@@ -48,6 +48,13 @@ check("already running under schema-init: a re-run keeps it", on and not off)
 _, _, _, on, off = deploy(lambda r: (link(r, WANTS), touch(r, SVC + ".disabled", "name=sshd\n")))
 check("turned off under schema-init: a re-run leaves it off", not on and off)
 
+def mask_socket(r):
+    link(r, SOCK); os.symlink("/dev/null", os.path.join(r, "etc/systemd/system/sshd.socket"))
+_, _, _, on, off = deploy(mask_socket)
+check("sshd.socket masked over its stale link: off", not on and off)
+_, _, _, on, off = deploy(lambda r: (mask_socket(r), link(r, WANTS)))
+check("only the socket masked, sshd.service enabled: live", on and not off)
+
 # the whole deploy: the bulk import that follows must not bring it back
 def unit(r):
     touch(r, "usr/lib/systemd/system/sshd.service",
