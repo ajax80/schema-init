@@ -51,6 +51,9 @@ for name in ("schema-first-account", "schema-image-finish"):
 ks = root / "usr/share/anaconda/interactive-defaults.ks"
 if not ks.is_file() or "/usr/libexec/schema-init/schema-image-finish" not in ks.read_text().splitlines():
     sys.exit("interactive-defaults.ks does not run schema-image-finish")
+# disabled, not missing: `systemctl enable sshd` needs the file to rename back
+if (services / "sshd.svc").exists() or not (services / "sshd.svc.disabled").is_file():
+    sys.exit("sshd must ship as sshd.svc.disabled: the installed system would accept logins")
 for name in ("sddm.svc", "plasmalogin.svc", "display-manager.svc"):
     if (services / name).exists():
         sys.exit("unexpected " + name)

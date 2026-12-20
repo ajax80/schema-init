@@ -50,6 +50,7 @@ ln -s ../schema-first-account-gate.service "$sd/multi-user.target.wants/"
 install -m 755 /dev/null "$tmp/usr/libexec/schema-init/schema-first-account"
 install -m 755 /dev/null "$tmp/usr/libexec/schema-init/schema-image-finish"
 printf '%%post\n/usr/libexec/schema-init/schema-image-finish\n%%end\n' > "$tmp/usr/share/anaconda/interactive-defaults.ks"
+touch "$svc/sshd.svc.disabled"
 "$live/check-image.sh" "$tmp"
 refuse() { if "$live/check-image.sh" "$tmp" 2>"$tmp/error"; then echo "accepted: $1"; exit 1; fi; grep -q "$1" "$tmp/error"; }
 for ticket in boot/schema-init var/lib/schema-init; do
@@ -60,6 +61,9 @@ done
 mv "$sd/plasma-setup.service.d/50-schema-first-account.conf" "$tmp/held"
 refuse plasma-setup.service.d
 mv "$tmp/held" "$sd/plasma-setup.service.d/50-schema-first-account.conf"
+mv "$svc/sshd.svc.disabled" "$svc/sshd.svc"
+refuse sshd.svc.disabled
+mv "$svc/sshd.svc" "$svc/sshd.svc.disabled"
 mv "$tmp/usr/share/anaconda/interactive-defaults.ks" "$tmp/held"
 refuse interactive-defaults
 mv "$svc/tmpfiles.svc" "$tmp/held2"
