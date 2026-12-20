@@ -258,6 +258,7 @@ name=test-readypath
 exec=/usr/bin/readypath.sh
 ready_path=/run/test-rp.ready
 EOF
+printf '# a comment\nvm-static\n' > "$ROOT/etc/hostname"
 printf 'ENVF_V=from-file\n' > "$ROOT/etc/test-env"
 cat > "$ROOT/etc/schema-init/services/test-envfile.svc" <<'EOF'
 name=test-envfile
@@ -743,6 +744,7 @@ cat > "$ROOT/usr/bin/vmfinish.sh" <<'EOF'
 exec >/dev/console 2>&1   # service stdout is captured to a logfile; force serial
 echo "===== VMTEST-REPORT ====="
 ls -la /run/test-timer.fired /run/test-dependent.ran 2>&1
+echo "HOSTNAME-BOOT: $(cat /proc/sys/kernel/hostname)"
 [ -d /run/systemd/system ] && echo "SDBOOTED-DIR: present" || echo "SDBOOTED-DIR: MISSING"
 # NB: this initramfs only has the applets linked above -- no wc, find or sed.
 RAIL=/var/log/schema-init/rail.log
@@ -1055,6 +1057,7 @@ grep -Eq "test-timer .*timer-done"      "$SERIAL" || { echo "  MISS: timer-done"
 grep -Eq "test-hang .*start-timeout"    "$SERIAL" || { echo "  MISS: start-timeout"; pass=0; }
 grep -Eq "test-dependent .*(spawn|oneshot-done)" "$SERIAL" || { echo "  MISS: dependent ran"; pass=0; }
 grep -Eq "SDBOOTED-DIR: present"        "$SERIAL" || { echo "  MISS: /run/systemd/system (sd_booted signal)"; pass=0; }
+grep -Eq "HOSTNAME-BOOT: vm-static"       "$SERIAL" || { echo "  MISS: /etc/hostname not applied at boot ($(grep -ao 'HOSTNAME-BOOT: .*' "$SERIAL" | tr -d '\r'))"; pass=0; }
 grep -Fq "PATHPROBE=[PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin]" "$SERIAL" || { echo "  MISS: PID1 did not hand services a default PATH"; pass=0; }
 # The rail must outlive the console it was printed on.
 grep -Eq "RAIL\| .*test-hang .*start-timeout" "$SERIAL" || { echo "  MISS: rail.log did not persist the rail"; pass=0; }
