@@ -5116,33 +5116,40 @@ class Locale1(dbus.service.Object):
             }
         return {}
 
-    @dbus.service.method('org.freedesktop.locale1', in_signature='asb', out_signature='', sender_keyword='sender')
-    def SetLocale(self, locale, interactive, sender=None):
-        authz_check(self._connection, sender, "SetLocale")
+    @dbus.service.signal('org.freedesktop.DBus.Properties', signature='sa{sv}as')
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    # Whole groups, as localed sends them: Anaconda reads X11Variant from the signal
+    # whenever X11Layout is in it, and refreshes its keyboard page on nothing else.
+    def _change(self, setter, *args):
+        old = self.GetAll('org.freedesktop.locale1')
         try:
-            set_locale([str(x) for x in locale])
+            setter(*args)
         except (ValueError, OSError) as e:
             raise dbus.exceptions.DBusException(
                 str(e), name='org.freedesktop.locale1.Error.Failed')
+        new = self.GetAll('org.freedesktop.locale1')
+        moved = [g for g in ('Locale', 'X11', 'VConsole') if any(new[k] != old[k] for k in new if k.startswith(g))]
+        if moved:
+            self.PropertiesChanged('org.freedesktop.locale1', dbus.Dictionary(
+                {k: v for k, v in new.items() if k.startswith(tuple(moved))}, signature='sv'), [])
+
+    @dbus.service.method('org.freedesktop.locale1', in_signature='asb', out_signature='', sender_keyword='sender')
+    def SetLocale(self, locale, interactive, sender=None):
+        authz_check(self._connection, sender, "SetLocale")
+        self._change(set_locale, [str(x) for x in locale])
 
     # `convert`: Fedora 44's installer sets a keymap and waits for the layout it becomes.
     @dbus.service.method('org.freedesktop.locale1', in_signature='ssbb', out_signature='', sender_keyword='sender')
     def SetVConsoleKeyboard(self, keymap, keymap_toggle, convert, interactive, sender=None):
         authz_check(self._connection, sender, "SetVConsoleKeyboard")
-        try:
-            set_vconsole(str(keymap), str(keymap_toggle), bool(convert))
-        except (ValueError, OSError) as e:
-            raise dbus.exceptions.DBusException(
-                str(e), name='org.freedesktop.locale1.Error.Failed')
+        self._change(set_vconsole, str(keymap), str(keymap_toggle), bool(convert))
 
     @dbus.service.method('org.freedesktop.locale1', in_signature='ssssbb', out_signature='', sender_keyword='sender')
     def SetX11Keyboard(self, layout, model, variant, options, convert, interactive, sender=None):
         authz_check(self._connection, sender, "SetX11Keyboard")
-        try:
-            set_x11_keyboard(str(layout), str(model), str(variant), str(options), bool(convert))
-        except (ValueError, OSError) as e:
-            raise dbus.exceptions.DBusException(
-                str(e), name='org.freedesktop.locale1.Error.Failed')
+        self._change(set_x11_keyboard, str(layout), str(model), str(variant), str(options), bool(convert))
 
 
 class VarlinkServer:
