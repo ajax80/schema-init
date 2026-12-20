@@ -38,10 +38,29 @@ _, _, _, on, off = deploy(lambda r: link(r, WANTS))
 check("sshd.service enabled: live", on and not off)
 _, _, _, on, off = deploy(lambda r: link(r, SOCK))
 check("sshd.socket enabled: live", on and not off)
+def mask(r, unit):
+    link(r, WANTS); link(r, SOCK)
+    os.symlink("/dev/null", os.path.join(r, "etc/systemd/system", unit))
+_, _, _, on, off = deploy(lambda r: mask(r, "sshd.service"))
+check("sshd.service masked over stale enable links: off", not on and off)
 _, _, _, on, off = deploy(lambda r: touch(r, SVC, "name=sshd\n"))
 check("already running under schema-init: a re-run keeps it", on and not off)
 _, _, _, on, off = deploy(lambda r: (link(r, WANTS), touch(r, SVC + ".disabled", "name=sshd\n")))
 check("turned off under schema-init: a re-run leaves it off", not on and off)
+
+# the whole deploy: the bulk import that follows must not bring it back
+def unit(r):
+    touch(r, "usr/lib/systemd/system/sshd.service",
+          "[Service]\nExecStart=/usr/bin/sshd -D\n[Install]\nWantedBy=multi-user.target\n")
+    touch(r, "usr/bin/sshd"); os.chmod(os.path.join(r, "usr/bin/sshd"), 0o755)
+    link(r, WANTS)
+def live(r): return os.path.exists(os.path.join(r, SVC))
+root, sm, m, on, off = deploy(lambda r: (unit(r), touch(r, SVC + ".disabled", "name=sshd\n")))
+sm.import_enabled_units(m, run=subprocess.run)
+check("turned off: the enabled-unit import leaves it off", not live(root))
+IMP = os.path.join(REPO, "distros/fedora-installer/migrate/schema-import.py")
+subprocess.run([sys.executable, IMP, "sshd.service"], env=dict(os.environ, MIGRATE_ROOT=root), capture_output=True)
+check("naming the unit still imports it", live(root))
 
 # the installer ISO's %post makes the same choice
 ks = open(os.path.join(REPO, "distros/fedora-installer/schema.ks")).read()
