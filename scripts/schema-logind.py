@@ -4,6 +4,7 @@ import os
 import fcntl
 import struct
 import termios
+import shlex
 import signal
 import time
 import threading
@@ -367,6 +368,8 @@ USERS_DIR = _RUN_SYSTEMD + '/users'
 _ETC = os.environ.get('SCHEMA_LOGIND_ETC', '/etc')
 LOCALE_CONF = _ETC + '/locale.conf'
 VCONSOLE_CONF = _ETC + '/vconsole.conf'
+KBD_MODEL_MAP = '/usr/share/systemd/kbd-model-map'
+KEYMAP_DIRS = ('/usr/lib/kbd/keymaps', '/usr/share/kbd/keymaps', '/usr/share/keymaps')
 X11_KEYMAP_CONF = _ETC + '/X11/xorg.conf.d/00-keyboard.conf'
 # Same override, same reason: CreateSession() creates session scope cgroups and
 # ReleaseSession() rmdirs them, so a test must be able to aim that at a temp
@@ -4955,17 +4958,78 @@ def get_vconsole():
     return (kv.get('KEYMAP', ''), kv.get('KEYMAP_TOGGLE', ''))
 
 
-def set_vconsole(keymap, toggle):
+# (keymap, layout, model, variant, options) rows; '-' is empty
+def _kbd_model_rows():
+    try:
+        with open(KBD_MODEL_MAP) as f:
+            rows = [ln.split() for ln in f if ln.strip() and not ln.lstrip().startswith('#')]
+    except OSError:
+        return []
+    return [tuple('' if c == '-' else c for c in r[:5]) for r in rows if len(r) >= 5]
+
+
+def _xkb_keymap(name):
+    return '/' not in name and any(os.path.exists('%s/xkb/%s.map.gz' % (d, name)) for d in KEYMAP_DIRS)
+
+
+def vconsole_to_x11(keymap):
+    for r in _kbd_model_rows():
+        if r[0] == keymap:
+            return r[1:]
+    if _xkb_keymap(keymap):   # made from that layout and variant, and named after them
+        layout, _, variant = keymap.partition('-')
+        return (layout, 'pc105', variant, '')
+    return None
+
+
+# The console keymap for an X11 layout, or None. Closest first: the whole list,
+# its first layout, a map for that layout paired with another (ua,us), and last
+# the layout without its variant.
+def x11_to_vconsole(layout, variant):
+    rows = _kbd_model_rows()
+    lay, var = layout.split(',')[0], variant.split(',')[0]
+    for l, v in dict.fromkeys(((layout, variant), (lay, var), (lay, ''))):
+        name = l + ('-' + v if v else '')
+        if _xkb_keymap(name):
+            return name
+        for r in rows:
+            if (r[1], r[3]) == (l, v):
+                return r[0]
+        for r in rows:
+            if (r[1].split(',')[0], r[3].split(',')[0]) == (l, v):
+                return r[0]
+    return next((r[0] for r in rows if r[1].split(',')[0] == lay), None)
+
+
+# shell scripts source vconsole.conf: nothing but what a keyboard name is made of
+def _check_kbd(*values):
+    for v in values:
+        if not re.fullmatch(r'[A-Za-z0-9_.,:+()/-]*', v):
+            raise ValueError('invalid keyboard value: %r' % v)
+
+
+def _write_vconsole(kv):
+    _atomic_write(VCONSOLE_CONF, ''.join('%s=%s\n' % (k, shlex.quote(v) if v else '') for k, v in kv.items()))
+
+
+def set_vconsole(keymap, toggle, convert=False):
+    _check_kbd(keymap, toggle)
+    # root's loadkeys gets these: a name from the keymap dirs, never a path or an option
+    if any('/' in v or v[:1] in ('-', '.') for v in (keymap, toggle)):
+        raise ValueError('invalid keymap name: %r' % keymap)
     # Preserve any FONT* lines already present; only rewrite the KEYMAP pair.
     kv = _read_kv_conf(VCONSOLE_CONF)
     kv.pop('KEYMAP', None)
     kv.pop('KEYMAP_TOGGLE', None)
-    lines = ['%s=%s' % (k, v) for k, v in kv.items()]
     if keymap:
-        lines.append('KEYMAP=%s' % keymap)
+        kv['KEYMAP'] = keymap
     if toggle:
-        lines.append('KEYMAP_TOGGLE=%s' % toggle)
-    _atomic_write(VCONSOLE_CONF, '\n'.join(lines) + '\n' if lines else '')
+        kv['KEYMAP_TOGGLE'] = toggle
+    _write_vconsole(kv)
+    if convert:
+        x11 = vconsole_to_x11(keymap) if keymap else ('',) * 4
+        if x11:
+            set_x11_keyboard(*x11)
 
 
 def get_x11_keyboard():
@@ -4988,13 +5052,19 @@ def get_x11_keyboard():
                     options = val
     except FileNotFoundError:
         pass
+    if not layout:
+        # systemd 254+ keeps the X11 settings here as well
+        kv = _read_kv_conf(VCONSOLE_CONF)
+        if kv.get('XKBLAYOUT'):
+            return tuple(kv.get(k, '') for k in _VC_XKB)
     return (layout, model, variant, options)
 
 
-def set_x11_keyboard(layout, model, variant, options):
-    for v in (layout, model, variant, options):
-        if any(c in v for c in '"\r\n\0'):
-            raise ValueError('invalid X11 keyboard value: %r' % v)
+_VC_XKB = ('XKBLAYOUT', 'XKBMODEL', 'XKBVARIANT', 'XKBOPTIONS')
+
+
+def set_x11_keyboard(layout, model, variant, options, convert=False):
+    _check_kbd(layout, model, variant, options)
     opts = [('XkbLayout', layout), ('XkbModel', model),
             ('XkbVariant', variant), ('XkbOptions', options)]
     body = ['Section "InputClass"',
@@ -5003,6 +5073,16 @@ def set_x11_keyboard(layout, model, variant, options):
     body += ['        Option "%s" "%s"' % (k, v) for k, v in opts if v]
     body += ['EndSection', '']
     _atomic_write(X11_KEYMAP_CONF, '\n'.join(body))
+    kv = _read_kv_conf(VCONSOLE_CONF)
+    if any(k in kv for k in _VC_XKB):
+        # a stock systemd boot reads these before the xorg file
+        kv = {k: v for k, v in kv.items() if k not in _VC_XKB}
+        kv.update((k, v) for k, v in zip(_VC_XKB, (layout, model, variant, options)) if v)
+        _write_vconsole(kv)
+    if convert:
+        keymap = x11_to_vconsole(layout, variant) if layout else ''
+        if keymap is not None:
+            set_vconsole(keymap, '')
 
 
 class Locale1(dbus.service.Object):
@@ -5045,13 +5125,12 @@ class Locale1(dbus.service.Object):
             raise dbus.exceptions.DBusException(
                 str(e), name='org.freedesktop.locale1.Error.Failed')
 
-    # `convert` (cross-generate the X11 layout from the vconsole keymap and vice
-    # versa) is not honoured yet — a v1 follow-up. The pair is written verbatim.
+    # `convert`: Fedora 44's installer sets a keymap and waits for the layout it becomes.
     @dbus.service.method('org.freedesktop.locale1', in_signature='ssbb', out_signature='', sender_keyword='sender')
     def SetVConsoleKeyboard(self, keymap, keymap_toggle, convert, interactive, sender=None):
         authz_check(self._connection, sender, "SetVConsoleKeyboard")
         try:
-            set_vconsole(str(keymap), str(keymap_toggle))
+            set_vconsole(str(keymap), str(keymap_toggle), bool(convert))
         except (ValueError, OSError) as e:
             raise dbus.exceptions.DBusException(
                 str(e), name='org.freedesktop.locale1.Error.Failed')
@@ -5060,7 +5139,7 @@ class Locale1(dbus.service.Object):
     def SetX11Keyboard(self, layout, model, variant, options, convert, interactive, sender=None):
         authz_check(self._connection, sender, "SetX11Keyboard")
         try:
-            set_x11_keyboard(str(layout), str(model), str(variant), str(options))
+            set_x11_keyboard(str(layout), str(model), str(variant), str(options), bool(convert))
         except (ValueError, OSError) as e:
             raise dbus.exceptions.DBusException(
                 str(e), name='org.freedesktop.locale1.Error.Failed')
