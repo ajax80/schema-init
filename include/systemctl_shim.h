@@ -1194,6 +1194,71 @@ __attribute__((unused)) static void inst_stop(const char *unit, int no_block) {
     if (no_block) _exit(0);
 }
 
+/* `--user show-environment`: no user manager holds an environment here, so report
+ * the desktop's own, from this user's oldest process that has a display and a
+ * session bus. Anaconda's liveinst exports every line it gets as root: only these
+ * names go out, and no value that could smuggle in another line. */
+__attribute__((unused)) static int shim_show_environment(void) {
+    static const char *names[] = { "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+                                   "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "XDG_SESSION_ID",
+                                   "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP" };
+    enum { N = sizeof names / sizeof names[0], CAP = 1 << 20 };
+    const char *proc = getenv("SCHEMA_SHIM_PROC"), *want = getenv("XDG_RUNTIME_DIR");
+    if (!proc) proc = "/proc";
+    DIR *d = opendir(proc);
+    char *buf = malloc(CAP), *best = malloc(CAP);
+    unsigned long long best_start = 0;
+    size_t best_n = 0, len;
+    struct dirent *e;
+    while (d && buf && best && (e = readdir(d))) {
+        char p[PATH_MAX], st[1024];
+        struct stat sb;
+        unsigned long long start;
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        snprintf(p, sizeof p, "%s/%s", proc, e->d_name);
+        if (stat(p, &sb) != 0 || sb.st_uid != geteuid()) continue;
+        snprintf(p, sizeof p, "%s/%s/stat", proc, e->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        len = fread(st, 1, sizeof st - 1, f);
+        fclose(f);
+        st[len] = 0;
+        char *q = strrchr(st, ')');   /* comm may hold spaces and parens */
+        if (!q || sscanf(q + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu", &start) != 1) continue;
+        if (best_n && start >= best_start) continue;
+        snprintf(p, sizeof p, "%s/%s/environ", proc, e->d_name);
+        if (!(f = fopen(p, "r"))) continue;
+        len = fread(buf, 1, CAP - 1, f);
+        fclose(f);
+        buf[len] = 0;
+        int display = 0, bus = 0, same = 0;
+        for (char *v = buf; v < buf + len; v += strlen(v) + 1) {
+            if (strncmp(v, "WAYLAND_DISPLAY=", 16) == 0 || strncmp(v, "DISPLAY=", 8) == 0) display = 1;
+            else if (strncmp(v, "DBUS_SESSION_BUS_ADDRESS=", 25) == 0) bus = 1;
+            else if (strncmp(v, "XDG_RUNTIME_DIR=", 16) == 0) same = want && strcmp(v + 16, want) == 0;
+        }
+        if (!display || !bus || !same) continue;
+        char *t = best; best = buf; buf = t;
+        best_n = len;
+        best_start = start;
+    }
+    if (d) closedir(d);
+    for (int i = 0; best_n && i < N; i++) {
+        size_t k = strlen(names[i]);
+        for (char *v = best; v < best + best_n; v += strlen(v) + 1)
+            if (strncmp(v, names[i], k) == 0 && v[k] == '=') {
+                const char *c = v;
+                while (*c && (unsigned char)*c >= ' ' && *c != 127) c++;
+                if (!*c && v[k + 1]) puts(v);
+                break;
+            }
+    }
+    free(buf);
+    free(best);
+    if (!best_n) fprintf(stderr, "systemctl --user: no desktop session found\n");
+    return best_n ? 0 : 1;
+}
+
 __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
     shim_user = 0;
     /* a caller with stdio closed would have our lock or log land on 0-2,
@@ -1230,6 +1295,8 @@ __attribute__((unused)) static int shim_dispatch(int argc, char **argv) {
     }
     if (!verb) return 0;
     int i;
+
+    if (shim_user && strcmp(verb, "show-environment") == 0) return shim_show_environment();
 
     if (shim_user && (strcmp(verb, "enable") == 0 || strcmp(verb, "disable") == 0 ||
                       strcmp(verb, "is-enabled") == 0)) {

@@ -5,15 +5,18 @@ in place, non-destructively, with a fallback boot entry and post-reboot heal.
 Stdlib only. MIGRATE_ROOT prefixes filesystem paths (tests inject a temp tree);
 MIGRATE_REPO points at the schema-init tree on the USB.
 """
+import contextlib
 import glob
 import glob as _glob
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import time
 import importlib.util as _ilu
 
@@ -276,6 +279,82 @@ def bootloader_kind():
     return "unknown"
 
 
+def image_kernel(root=ROOT):
+    versions = [os.path.basename(os.path.dirname(path))
+                for path in glob.glob(os.path.join(root, "lib/modules/*/vmlinuz"))
+                if os.path.isfile(path)]
+    if len(versions) != 1:
+        raise ImageRefused("expected exactly one installed image kernel, found %d" % len(versions))
+    return versions[0]
+
+
+def build_image_profile():
+    kernel = image_kernel()
+    script = _import_script()
+    if not script:
+        raise RuntimeError("schema-import not found")
+    enabled = runpy.run_path(script)["enabled_units"]()
+    units = [name.removesuffix(".service") for name in enabled if name.endswith(".service")]
+    return {
+        "platform": detect_platform()[0],
+        "user": None,
+        "uid": None,
+        "services": classify_services(units, load_prevent_set()),
+        "mounts": [],
+        "bootloader": "image",
+        "kernel": kernel,
+    }
+
+
+def install_image_service(manifest, name):
+    rel = "/etc/schema-init/services/" + name + ".svc"
+    src = find_source("distros/fedora-installer/rail/services/" + name + ".svc")
+    _copy_into(src, P(rel), manifest, False)
+    manifest.add_file(rel)
+
+
+GATE_DIR = "etc/systemd/system/"
+GATE_UNITS = {"schema-first-account-gate.service": "schema-first-account-gate.service",
+              "plasma-setup.conf": "plasma-setup.service.d/50-schema-first-account.conf",
+              "display-manager.conf": "display-manager.service.d/50-schema-first-account.conf",
+              "selinux-autorelabel.conf": "selinux-autorelabel.service.d/50-schema-first-account.conf"}
+ANACONDA_DEFAULTS = "usr/share/anaconda/interactive-defaults.ks"
+
+
+def install_first_account_gate(manifest):
+    for name, rel in GATE_UNITS.items():
+        _copy_into(find_source("distros/fedora-live/units/" + name), P(GATE_DIR + rel), manifest, False)
+        manifest.add_file("/" + GATE_DIR + rel)
+    want = GATE_DIR + "multi-user.target.wants/schema-first-account-gate.service"
+    os.makedirs(os.path.dirname(P(want)), exist_ok=True)
+    if not os.path.islink(P(want)):
+        os.symlink("../schema-first-account-gate.service", P(want))
+    manifest.add_file("/" + want)
+
+
+def install_webui(run=subprocess.run):
+    # Anaconda's web UI starts this by hand, so --enabled never carries it. Both
+    # conditions are read again at each start: idle at boot, dead once installed.
+    if not os.path.exists(P("usr/lib/systemd/system/webui-cockpit-ws.service")):
+        return
+    r = run([sys.executable, _import_script(), "webui-cockpit-ws"], capture_output=True, text=True,
+            env=dict(os.environ, MIGRATE_ROOT=ROOT))
+    svc = P("etc/schema-init/services/webui-cockpit-ws.svc")
+    if r.returncode or not os.path.exists(svc):
+        raise RuntimeError("webui-cockpit-ws did not import: " + r.stdout + r.stderr)
+    with open(svc, "a") as f:
+        f.write("condition=kernel_cmdline:rd.live.image\ncondition=path_exists:/tmp/webui-cockpit-ws.env\n")
+
+
+def install_anaconda_post():
+    # Not post-scripts/*.ks: Anaconda 44 and 45 parse those in the main process,
+    # but the module that runs scripts only has the kickstart it was handed.
+    post = "\n%post\n/usr/libexec/schema-init/schema-image-finish\n%end\n"
+    with open(P(ANACONDA_DEFAULTS), "r+") as f:
+        if post not in f.read():
+            f.write(post)
+
+
 def build_profile(run=subprocess.run):
     plat, _ = detect_platform()
     user, uid = primary_user()
@@ -346,16 +425,21 @@ def install_kernel_hook(manifest):
     return dst
 
 
-def seed_boot_entries(kernel, manifest, run=subprocess.run):
-    had_hook = os.path.exists(P(HOOK_REL))
-    hook = install_kernel_hook(manifest)
-    before = set(os.listdir(P("boot/loader/entries")))
+def _install_boot_default(manifest):
     marker = P(BOOT_DEFAULT)
     had_marker = os.path.exists(marker)
     if not had_marker:
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         open(marker, "w").close()
         manifest.add_file("/" + BOOT_DEFAULT)
+    return had_marker
+
+
+def seed_boot_entries(kernel, manifest, run=subprocess.run):
+    had_hook = os.path.exists(P(HOOK_REL))
+    hook = install_kernel_hook(manifest)
+    before = set(os.listdir(P("boot/loader/entries")))
+    had_marker = _install_boot_default(manifest)
     try:
         os.remove(P("boot/loader/entries/" + LEGACY_ENTRY))
     except OSError:
@@ -537,13 +621,14 @@ class Manifest:
     PATH = "var/lib/schema-init/migrate-manifest.json"
 
     def __init__(self, files=None, packages=None, boot_entry=None, grub=None, links=None,
-                 snapshot=None):
+                 snapshot=None, image=False):
         self.files = list(files or [])
         self.packages = list(packages or [])
         self.boot_entry = boot_entry
         self.grub = dict(grub or {})
         self.links = dict(links or {})
         self.snapshot = snapshot
+        self.image = image
 
     def add_file(self, path):
         if path not in self.files:
@@ -562,7 +647,7 @@ class Manifest:
         with open(p, "w") as fh:
             json.dump({"files": self.files, "packages": self.packages,
                        "boot_entry": self.boot_entry, "grub": self.grub,
-                       "links": self.links, "snapshot": self.snapshot}, fh, indent=2)
+                       "links": self.links, "snapshot": self.snapshot, "image": self.image}, fh, indent=2)
         os.chmod(p, 0o644)
         return p
 
@@ -575,7 +660,7 @@ class Manifest:
         except (OSError, ValueError):
             d = {}
         return cls(d.get("files"), d.get("packages"), d.get("boot_entry"), d.get("grub"),
-                   d.get("links"), d.get("snapshot"))
+                   d.get("links"), d.get("snapshot"), d.get("image", False))
 
 
 def _rpm_owned(rel):
@@ -588,6 +673,9 @@ def _rpm_owned(rel):
 
 def uninstall(run=subprocess.run):
     m = Manifest.load()
+    if m.image and not stock_entries():
+        raise RuntimeError("this system was installed from the schema-init live ISO and has no stock boot "
+                           "entry yet — boot it once after a kernel install, or add one with kernel-install, then retry")
     restore_grub(m.grub, run=run)
     removed = 0
     for rel in m.files:
@@ -816,18 +904,20 @@ def _add_unit_dep(unit, dep, dry_run=False):
 MODULE_LOAD_DENY = {"binfmt_misc"}
 
 
-def generate_module_load(manifest, dry_run=False):
+def generate_module_load(manifest, dry_run=False, image=False):
     try:
-        mods = [ln.split()[0] for ln in open("/proc/modules") if ln.strip()]
+        mods = [] if image else [ln.split()[0] for ln in open("/proc/modules") if ln.strip()]
     except OSError:
         mods = []
     mods = [m for m in mods if m not in MODULE_LOAD_DENY]
-    if not mods or dry_run:
+    if dry_run or (not image and not mods):
         return mods
     script = P("usr/local/bin/schema-coldplug-modules.sh")
     os.makedirs(os.path.dirname(script), exist_ok=True)
     with open(script, "w") as fh:
         fh.write("#!/bin/sh\n")
+        if image:
+            fh.write("exit 0\n")
         for m in mods:
             fh.write('modprobe %s 2>/dev/null || true\n' % m)
     os.chmod(script, 0o755)
@@ -1072,6 +1162,26 @@ def arm_flip(root="/", flip=_default_flip):
         return 1
     stage.transition(stage.R2_PENDING, root=root, extra={"armed_boot": _boot_id()})
     return 0
+
+class ImageRefused(RuntimeError):
+    pass
+
+
+def image_context(proc_root="/proc", root="/"):
+    if os.environ.get("SCHEMA_IMAGE_BUILD") != "1":
+        return False
+    try:
+        current = os.stat(root)
+    except OSError:
+        return False
+    try:
+        host = os.stat(os.path.join(proc_root, "1/root/"))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return not os.path.samestat(current, host)
+
 
 def _boot_id():
     try:
@@ -1409,6 +1519,116 @@ def import_enabled_units(manifest, run=subprocess.run, dry_run=False):
     return added
 
 
+def _deploy_dependencies(dry_run=False):
+    _add_unit_dep("network-manager", "coldplug-modules", dry_run=dry_run)
+    _add_unit_dep("network-manager", "udev-trigger", dry_run=dry_run)
+    _add_unit_dep("network-manager", "resolv-unstub", dry_run=dry_run)
+    # both read and write /var/lib/schema-init (the wizard stage, timer stamps);
+    # journal-sink writes /var/log (the other rails gate it the same way)
+    _add_unit_dep("schema-doctor", "mount-fstab", dry_run=dry_run)
+    _add_unit_dep("journal-sink", "mount-fstab", dry_run=dry_run)
+    _add_unit_dep("schema-migrate-finish", "mount-fstab", dry_run=dry_run)
+
+
+@contextlib.contextmanager
+def _scratch_machine_id():
+    # dbus-arm starts the broker on a scratch socket, and libdbus aborts on the
+    # image's "uninitialized" machine-id. The image must ship it that way, so
+    # each boot and each install makes its own (machine-id.svc).
+    path = P("etc/machine-id")
+    try:
+        orig = open(path, "rb").read()
+    except FileNotFoundError:
+        orig = None
+    if orig is not None and re.fullmatch(rb"[0-9a-f]{32}\n?", orig):
+        yield
+        return
+    with open(path, "w") as f:
+        f.write(uuid.uuid4().hex + "\n")
+    try:
+        yield
+    finally:
+        if orig is None:
+            os.remove(path)
+        else:
+            with open(path, "wb") as f:
+                f.write(orig)
+
+
+def finalize_image_flips(flip=_default_flip):
+    with _scratch_machine_id():
+        for step in ("arm", "confirm", "dbus-arm", "dbus-confirm"):
+            result = flip(step)
+            if result.returncode:
+                detail = getattr(result, "stderr", "") or getattr(result, "stdout", "")
+                raise RuntimeError("image flip failed at %s: %s" % (step, detail or result.returncode))
+    for rel in (UDEV_LIVE_FLAG, "etc/schema-init/dbus-broker",
+                "var/lib/schema-init/dbus.svc.stock", "usr/bin/schema-udev.bak-preflip",
+                "var/lib/schema-init/firstboot.state", "var/lib/schema-init/dbus-flip.state"):
+        if not os.path.isfile(P(rel)):
+            raise RuntimeError("missing image flip artifact: " + rel)
+        if rel.endswith(".state"):
+            with open(P(rel)) as f:
+                state = f.read().strip()
+            if state != "done":
+                raise RuntimeError("%s: expected done, got %s" % (rel, state))
+    stage.write_stage(stage.R3_DONE, root=ROOT, extra={"image": True})
+
+
+def do_image_deploy(run=subprocess.run, flip=_default_flip):
+    if not image_context():
+        raise ImageRefused("--image requires SCHEMA_IMAGE_BUILD=1 in an image chroot")
+    if ROOT != "/" and flip is _default_flip:
+        raise ImageRefused("the flip helper requires the image chroot as /")
+    profile = build_image_profile()
+    log = P("var/log/schema-init/image-build.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    with open(log, "a") as out, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        print("Deploying image for kernel", profile["kernel"])
+        try:
+            return _deploy_image_profile(profile, run, flip)
+        except Exception as exc:
+            print("Image deploy failed:", exc)
+            raise
+
+
+def _deploy_image_profile(profile, run, flip):
+    write_profile(profile)
+    m = Manifest(image=True)
+    generate_module_load(m, image=True)
+    provision_binaries(m, run=run, prebuilt=True)
+    deploy_prevent_set(m)
+    generate_udev_units(m)
+    install_flip_seatbelt(m)
+    generate_nm_config(m)
+    _deploy_dependencies()
+    install_unit_helpers(m)
+    install_session_support(profile, m)
+    import_enabled_units(m, run=run)
+    install_image_service(m, "desktop-groups")
+    _add_unit_dep("plasma-autologin", "desktop-groups")
+    # Fedora orders both livesys units Before=display-manager: livesys creates
+    # liveuser, livesys-late finishes its session setup
+    for live in ("livesys", "livesys-late"):
+        if os.path.exists(P("etc/schema-init/services/%s.svc" % live)):
+            _add_unit_dep("desktop-groups", live)
+            _add_unit_dep("plasma-autologin", live)
+    install_image_service(m, "mount-fstab")
+    install_image_service(m, "machine-id")
+    _add_unit_dep("dbus", "machine-id")
+    install_image_service(m, "tmpfiles")
+    _add_unit_dep("plasma-autologin", "tmpfiles")
+    install_kernel_hook(m)
+    _install_boot_default(m)
+    install_first_account_gate(m)
+    install_anaconda_post()
+    install_webui(run)
+    m.add_file("/etc/schema-init/services/webui-cockpit-ws.svc")
+    m.save()
+    finalize_image_flips(flip)
+    return m
+
+
 def do_deploy(run=subprocess.run, dry_run=False, prebuilt=False):
     profile = build_profile(run=run)
     if profile["kernel"] not in stock_entries():
@@ -1429,14 +1649,7 @@ def do_deploy(run=subprocess.run, dry_run=False, prebuilt=False):
     install_flip_seatbelt(m, dry_run=dry_run)
     generate_nm_config(m, dry_run=dry_run)
     ensure_user_groups(profile, run=run, dry_run=dry_run)
-    _add_unit_dep("network-manager", "coldplug-modules", dry_run=dry_run)
-    _add_unit_dep("network-manager", "udev-trigger", dry_run=dry_run)
-    _add_unit_dep("network-manager", "resolv-unstub", dry_run=dry_run)
-    # both read and write /var/lib/schema-init (the wizard stage, timer stamps);
-    # journal-sink writes /var/log (the other rails gate it the same way)
-    _add_unit_dep("schema-doctor", "mount-fstab", dry_run=dry_run)
-    _add_unit_dep("journal-sink", "mount-fstab", dry_run=dry_run)
-    _add_unit_dep("schema-migrate-finish", "mount-fstab", dry_run=dry_run)
+    _deploy_dependencies(dry_run)
     install_unit_helpers(m, dry_run=dry_run)
     install_session_support(profile, m, dry_run=dry_run)
     install_packages(m, run=run, dry_run=dry_run)
@@ -1515,10 +1728,11 @@ def reboot_pending(run=subprocess.run):
         return None
 
 
-def main(argv, run=subprocess.run):
+def main(argv, run=subprocess.run, flip=_default_flip):
     import argparse
     ap = argparse.ArgumentParser(prog="schema-migrate")
     ap.add_argument("--discover", action="store_true", help="preview the profile, change nothing")
+    ap.add_argument("--image", action="store_true", help="deploy and finalize inside an image build chroot")
     ap.add_argument("--deploy", action="store_true", help="run the flip")
     ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     ap.add_argument("--uninstall", action="store_true", help="reverse a prior migration")
@@ -1541,6 +1755,20 @@ def main(argv, run=subprocess.run):
     ap.add_argument("--advanced-no-dbus-broker", action="store_true")
     ap.add_argument("--advanced-no-doctor-timers", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.image:
+        if len(argv) != 1:
+            print("--image must be used alone", file=sys.stderr)
+            return 2
+        try:
+            do_image_deploy(run=run, flip=flip)
+        except ImageRefused as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        except Exception as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        return 0
 
     os.environ.setdefault("MIGRATE_ADV", ",".join(
         k for k in ("no-fallback-entry", "no-snapshot", "no-udev-flip", "no-dbus-broker", "no-doctor-timers")
@@ -1587,7 +1815,11 @@ def main(argv, run=subprocess.run):
         return 0
 
     if args.uninstall:
-        res = uninstall(run=run)
+        try:
+            res = uninstall(run=run)
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            return 1
         print("uninstalled: %d files, packages=%s" % (res["files_removed"], res["packages"]))
         if res.get("relabel"):
             print("the next boot relabels SELinux file contexts (a few minutes, then it reboots once more)")

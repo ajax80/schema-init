@@ -61,53 +61,103 @@ READY=/run/schema-plasma-ready
 rm -f "$READY"
 set -x
 
-# --- who logs in. user.conf if the installer wrote one; else auto-detect the
-#     first real human account (uid 1000..64999). Never fail out over this.
-[ -r /etc/schema-init/user.conf ] && . /etc/schema-init/user.conf
-if [ -z "${SCHEMA_USER:-}" ]; then
-    SCHEMA_USER=$(awk -F: '$3>=1000 && $3<65000 {print $1; exit}' /etc/passwd)
-fi
-SCHEMA_USER="${SCHEMA_USER:-user}"
-SCHEMA_UID="${SCHEMA_UID:-$(id -u "$SCHEMA_USER" 2>/dev/null)}"
-SCHEMA_UID="${SCHEMA_UID:-1000}"
-SCHEMA_SEAT="${SCHEMA_SEAT:-seat0}"
-SCHEMA_VTNR="${SCHEMA_VTNR:-1}"
-SCHEMA_HOME="${SCHEMA_HOME:-$(getent passwd "$SCHEMA_USER" | cut -d: -f6)}"
-SCHEMA_HOME="${SCHEMA_HOME:-/home/$SCHEMA_USER}"
-SCHEMA_SHELL="${SCHEMA_SHELL:-$(getent passwd "$SCHEMA_USER" | cut -d: -f7)}"
-SCHEMA_SHELL="${SCHEMA_SHELL:-/bin/bash}"
-SCHEMA_DATA_DIRS="${SCHEMA_DATA_DIRS:-$SCHEMA_HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share:/var/lib/snapd/desktop}"
+ACCOUNT=/usr/libexec/schema-init/schema-first-account
+declare -A defaults
+for key in USER UID GID HOME SHELL DATA_DIRS SEAT VTNR; do
+    var=SCHEMA_$key
+    defaults[$key]=${!var-}
+done
 
-mkdir -p "/run/user/$SCHEMA_UID"
-chown "$SCHEMA_UID:$SCHEMA_UID" "/run/user/$SCHEMA_UID"
-chmod 700 "/run/user/$SCHEMA_UID"
-
-( set +x; gpu_wait )
-
-# input devices coldplugged so libinput sees the keyboard/mouse
-udevadm trigger --subsystem-match=input --action=add 2>/dev/null || true
-udevadm settle --timeout=10 2>/dev/null || true
-stty -F "/dev/tty$SCHEMA_VTNR" -echo 2>/dev/null || true
-clear > "/dev/tty$SCHEMA_VTNR" 2>/dev/null || true
-
-# Hand the DRM master from plymouth to the compositor. plymouthd is started in
-# the initramfs and persists across switch-root holding /dev/dri; with no
-# systemd there is no plymouth-quit.service to release it, so the splash would
-# otherwise sit forever and kwin could never open the card (the classic
-# first-boot spinner hang). Quit it here, right before the session starts.
-# --retain-splash leaves the last frame up until kwin draws, so boot looks
-# seamless (splash -> desktop). Then wait for plymouthd to actually exit and
-# drop the master before the compositor grabs it, to avoid a DRM race.
-if command -v plymouth >/dev/null 2>&1; then
-    plymouth quit --retain-splash 2>/dev/null || true
-    for _ in $(seq 1 50); do
-        pgrep -x plymouthd >/dev/null 2>&1 || break
-        sleep 0.1
+ticket() {
+    local path
+    for path in /boot/schema-init/first-account /var/lib/schema-init/first-account; do
+        [[ ! -e $path && ! -L $path ]] || return 0
     done
-fi
-# A respawn after the user switched consoles must take its VT back: kwin draws
-# without it, but the kernel keeps feeding keys to the active VT's tty.
-timeout 5 chvt "$SCHEMA_VTNR" 2>/dev/null || true
+    return 1
+}
+
+blocked() {
+    # The boot splash covers the console.
+    timeout 5 plymouth quit 2>/dev/null
+    printf 'schema-init: %s. Details: /var/log/schema-autologin.log\n' "$1" | tee /dev/console
+    ticket && printf 'Account setup is not finished. Restart the computer to continue.\nIf this message comes back, reinstall Fedora.\n' | tee /dev/console
+    exit 1
+}
+
+choose_login() {
+    # Every desktop runs this and almost none has a ticket: those must not need
+    # the helper, or Python, to log in.
+    if ! ticket; then
+        LOGIN=normal
+        return 0
+    fi
+    LOGIN=$("$ACCOUNT" claim) || return 1
+    if [[ $LOGIN == interrupted ]]; then
+        LOGIN=$("$ACCOUNT" recover) || return 1
+        if [[ $LOGIN == reboot ]]; then
+            schema-ctl reboot --force || return 1
+            exit 0
+        fi
+    fi
+    [[ $LOGIN == setup || $LOGIN == normal ]]
+}
+
+login_identity() {
+    local key record
+    for key in USER UID GID HOME SHELL DATA_DIRS SEAT VTNR; do
+        printf -v "SCHEMA_$key" %s "${defaults[$key]-}"
+    done
+    if [[ $LOGIN == setup ]]; then
+        record=$(getent passwd plasma-setup) || return 1
+        IFS=: read -r SCHEMA_USER _ SCHEMA_UID SCHEMA_GID _ SCHEMA_HOME SCHEMA_SHELL <<< "$record"
+        [[ $SCHEMA_USER == plasma-setup && $SCHEMA_UID =~ ^[1-9][0-9]{0,2}$ &&
+           $SCHEMA_GID =~ ^[1-9][0-9]*$ && $SCHEMA_HOME == /run/plasma-setup && -x $SCHEMA_SHELL ]] || return 1
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/plasma-setup-tmpfiles.conf || return 1
+        [[ -f $SCHEMA_HOME/.config/autostart/plasma-setup.desktop ]] || return 1
+        SCHEMA_DATA_DIRS=
+    else
+        [ -r /etc/schema-init/user.conf ] && . /etc/schema-init/user.conf
+        if [ -z "${SCHEMA_USER:-}" ]; then
+            SCHEMA_USER=$(awk -F: '$3>=1000 && $3<65000 {print $1; exit}' /etc/passwd)
+        fi
+        SCHEMA_USER="${SCHEMA_USER:-user}"
+        SCHEMA_UID="${SCHEMA_UID:-$(id -u "$SCHEMA_USER" 2>/dev/null)}"
+        SCHEMA_UID="${SCHEMA_UID:-1000}"
+        SCHEMA_HOME="${SCHEMA_HOME:-$(getent passwd "$SCHEMA_USER" | cut -d: -f6)}"
+        SCHEMA_HOME="${SCHEMA_HOME:-/home/$SCHEMA_USER}"
+        SCHEMA_SHELL="${SCHEMA_SHELL:-$(getent passwd "$SCHEMA_USER" | cut -d: -f7)}"
+        SCHEMA_SHELL="${SCHEMA_SHELL:-/bin/bash}"
+        [[ $SCHEMA_USER != plasma-setup ]] || return 1
+        SCHEMA_GID="${SCHEMA_GID:-$(id -g "$SCHEMA_USER" 2>/dev/null)}"
+        SCHEMA_GID="${SCHEMA_GID:-$SCHEMA_UID}"
+    fi
+    SCHEMA_SEAT="${SCHEMA_SEAT:-seat0}"
+    SCHEMA_VTNR="${SCHEMA_VTNR:-1}"
+    SCHEMA_DATA_DIRS="${SCHEMA_DATA_DIRS:-$SCHEMA_HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share:/var/lib/snapd/desktop}"
+}
+
+stop_setup() {
+    [[ $SCHEMA_UID =~ ^[1-9][0-9]{0,2}$ ]] || return 1
+    [[ $(id -u plasma-setup) == "$SCHEMA_UID" ]] || return 1
+    local rc
+    for _ in {1..30}; do
+        pkill -KILL -u "$SCHEMA_UID" 2>/dev/null || :
+        if pgrep -u "$SCHEMA_UID" >/dev/null; then
+            sleep 0.1
+        else
+            rc=$?
+            [[ $rc == 1 ]]
+            return
+        fi
+    done
+    return 1
+}
+
+finish_setup() {
+    stop_setup || return 1
+    "$ACCOUNT" verify || return 1
+    schema-ctl reboot --force
+}
 
 REGISTER=/usr/local/bin/schema-session-register
 UNREGISTER=/usr/local/bin/schema-session-unregister
@@ -185,12 +235,55 @@ stop_session() {
     fi
     printf 'session_stopped\n'
     release_session
+    if [[ $LOGIN == setup ]]; then stop_setup || blocked "Setup processes remain"; fi
     exit 0
 }
+prepared=""
+prepare_display() {
+    ( set +x; gpu_wait )
+
+    # input devices coldplugged so libinput sees the keyboard/mouse
+    udevadm trigger --subsystem-match=input --action=add 2>/dev/null || true
+    udevadm settle --timeout=10 2>/dev/null || true
+    stty -F "/dev/tty$SCHEMA_VTNR" -echo 2>/dev/null || true
+    clear > "/dev/tty$SCHEMA_VTNR" 2>/dev/null || true
+
+    # Hand the DRM master from plymouth to the compositor. plymouthd is started in
+    # the initramfs and persists across switch-root holding /dev/dri; with no
+    # systemd there is no plymouth-quit.service to release it, so the splash would
+    # otherwise sit forever and kwin could never open the card (the classic
+    # first-boot spinner hang). Quit it here, right before the session starts.
+    # --retain-splash leaves the last frame up until kwin draws, so boot looks
+    # seamless (splash -> desktop). Then wait for plymouthd to actually exit and
+    # drop the master before the compositor grabs it, to avoid a DRM race.
+    if command -v plymouth >/dev/null 2>&1; then
+        plymouth quit --retain-splash 2>/dev/null || true
+        for _ in $(seq 1 50); do
+            pgrep -x plymouthd >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+    fi
+    # A respawn after the user switched consoles must take its VT back: kwin draws
+    # without it, but the kernel keeps feeding keys to the active VT's tty.
+    timeout 5 chvt "$SCHEMA_VTNR" 2>/dev/null || true
+    prepared=1
+}
+
 trap 'release_session' EXIT
 trap 'stop_session' HUP INT TERM
 
 while true; do
+    choose_login || blocked "First-account login refused"
+    set +x
+    login_identity || blocked "Could not prepare the login account"
+    set -x
+    SESSION_SCOPE=""
+    mkdir -p "/run/user/$SCHEMA_UID" || blocked "Cannot create runtime directory"
+    chown "$SCHEMA_UID:$SCHEMA_GID" "/run/user/$SCHEMA_UID" || blocked "Cannot set runtime owner"
+    chmod 700 "/run/user/$SCHEMA_UID" || blocked "Cannot protect runtime directory"
+
+    [ -n "$prepared" ] || prepare_display
+
     rm -f "/run/user/$SCHEMA_UID"/wayland-* /tmp/.ICE-unix/* /tmp/.X*-lock 2>/dev/null || true
 
     SID=""
@@ -210,11 +303,12 @@ while true; do
     SESSION_SCOPE="/sys/fs/cgroup/user.slice/user-$SCHEMA_UID.slice/session-$SID.scope"
     mkdir -p "$SESSION_SCOPE" 2>/dev/null || true
 
-    [ -e "$READY" ] || ( set +x
+    ( set +x
         for _ in $(seq 1 600); do
             [ -S "/run/user/$SCHEMA_UID/wayland-0" ] && { : > "$READY"; break; }
             sleep 0.2
         done ) &
+    watcher=$!
 
     # A background job starts with SIGINT/SIGQUIT ignored; env puts them back
     # so the session does not inherit that.
@@ -245,10 +339,16 @@ while true; do
     SESSION_PID=$!
     wait "$SESSION_PID"
     RC=$?
+    kill "$watcher" 2>/dev/null || :
+    wait "$watcher" 2>/dev/null || :
     SESSION_PID=""
     release_session
     printf 'plasma_exited rc=%d\n' $RC
     command -v schema-recorder >/dev/null 2>&1 && schema-recorder send src=session kind=plasma-exit rc=$RC 2>/dev/null || :
+    if [[ $LOGIN == setup ]]; then
+        finish_setup || blocked "Setup did not finish safely"
+        exit 0
+    fi
     [ $RC -ne 0 ] && exit "$RC"
     sleep 2
 done

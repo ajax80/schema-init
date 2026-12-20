@@ -1384,6 +1384,7 @@ _FIRSTBOOT = ("first-boot wizard; a schema-init install or migration has made th
               "already, and its done-marker is often missing, so it would run")
 _DENY = {"rsyslog": "journal-sink owns /dev/log under schema-init",
          "abrtd": "schema-coredump owns kernel core dumps under schema-init",
+         "schema-first-account-gate": "guards the stock entry; the autologin asks the ticket itself",
          "plasma-setup": _FIRSTBOOT, "initial-setup": _FIRSTBOOT,
          "initial-setup-graphical": _FIRSTBOOT, "gnome-initial-setup": _FIRSTBOOT}
 for _ap in ("console", "wall", "plymouth"):
@@ -1395,6 +1396,8 @@ _QUIRKS = {"intel_lpmd": lambda f: None if f.get("cpu_vendor") == "GenuineIntel"
 
 
 def _denied(name):
+    if os.environ.get("SCHEMA_IMAGE_BUILD") == "1" and name in ("display-manager", "plasmalogin", "sddm"):
+        return "image desktop is started by plasma-autologin"
     if name in _DENY:
         return _DENY[name]
     if name.startswith("abrt-"):

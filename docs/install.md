@@ -11,6 +11,14 @@ Replacing PID 1 sounds scary. It isn't, if you do it in the right order: your sy
 | Convert your Fedora KDE install | [COPR + `schema-migrate`](#convert-fedora-kde-in-place) | Adds a non-default boot entry; one command undoes it |
 | Run it on another distro | [`setup.sh` from source](#build-from-source-any-distro) | Adds a non-default boot entry |
 
+### No password at startup
+
+> ⚠️ **On Fedora KDE, schema-init opens straight to the desktop without asking for a password.** Anyone who can turn the computer on can use it and read your files.
+
+This applies to every Fedora KDE install in this guide: the ISOs, `schema-migrate` and the wizard. schema-init has no login screen yet. It logs in one account, the first regular user on the system. Don't use it on a computer that other people can reach, or a laptop you carry around.
+
+The stock systemd entry in the GRUB menu still shows Fedora's login screen, but that doesn't protect you: anyone at the keyboard can pick the schema-init entry instead. Installing with disk encryption has not been tested.
+
 ### Fresh install — the installer ISO
 
 Grab the prebuilt Fedora 44 installer (`schema-netinst44-installer-*.iso`) from the [latest release](https://github.com/ajax80/schema-init/releases/latest) and write it to a USB stick (or point a VM at it):
@@ -24,6 +32,8 @@ It is Fedora's normal installer: you pick the disk, user and timezone on the usu
 The install is package-managed: schema-init, -daemons, -session and -migrate are RPMs and the `ajax80/schema-init` COPR repo is enabled, so `sudo dnf upgrade` brings later builds and PID 1 re-execs onto them in place. -migrate also brings the flip tools and health checks (in `/usr/libexec/schema-init`), the `systemctl` stand-in, and the import of any systemd unit a later package installs.
 
 The stock systemd boot entries stay in the GRUB menu as a fallback. SELinux is off while schema-init is PID 1, so files written then carry no labels, and schema-init's `selinux-autorelabel-mark` service flags the disk for relabelling. The first boot of a systemd entry after running schema-init therefore relabels the whole filesystem and reboots once. That takes a few minutes, happens again on each switch back to systemd, and is expected; it is what makes the fallback safe to use.
+
+**You may have to pick the systemd entry twice.** The reboot after the relabel takes the default GRUB entry. If that is schema-init, you land back in schema-init, and the disk is marked for relabelling again. To reach systemd, stay at the computer and pick the systemd entry again when the menu comes back after the relabel; it shows for about 5 seconds ([#722](https://github.com/ajax80/schema-init/issues/722)).
 
 After the first login a wizard offers the *optional* **guided udev cutover** — that step retires `systemd-udevd` and hands `/dev` to schema-udev. schema-udev names network interfaces the way systemd does (`enp3s0`, `wlo1`, from the same `.link` files), so Wi-Fi and wired profiles keep working across the switch. Once that's confirmed healthy, it offers a second optional step on its own reboot: switching both the system and session bus to **schema-dbus**, with the same automatic rollback if the bus doesn't come up.
 

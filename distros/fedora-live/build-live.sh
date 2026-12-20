@@ -1,7 +1,8 @@
 #!/bin/bash
-# Fedora KDE live ISO with schema-init on board (#680). The live session runs
-# stock systemd; the installed system opens schema-wizard at first login and
-# migrates in place, the same proven path COPR users take.
+# Fedora KDE live ISO that boots schema-init by default (#680). Inside kiwi's
+# chroot, schema-migrate --image lays down the rail with both flips done, so
+# the live session and any install from it run schema-init; a stock systemd
+# entry stays in the boot menu as the fallback.
 #   distros/fedora-live/build-live.sh WORKDIR [RELEASE]    (as yourself; it sudos for kiwi)
 # RELEASE is 44 (default) or 45. WORKDIR needs ~25 GB; the ISO lands in WORKDIR/out.
 set -euo pipefail
@@ -46,6 +47,15 @@ git -C "$WORK/desc" clean -qfdx
 install -Dm0644 "$REPO/distros/fedora-live/copr-schema-init.repo" \
     "$WORK/desc/root/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:ajax80:schema-init.repo"
 
+live="$REPO/distros/fedora-live"
+source "$live/patch-desc.sh"
+patch_config_sh "$WORK/desc/config.sh"
+patch_grub_template "$WORK/desc/grub-x86.cfg.iso-template"
+packages=(schema-init schema-init-migrate schema-init-wizard schema-init-session seatd egl-wayland)
+if [[ $REL == 45 ]]; then packages+=(dbus-daemon); fi
+args=()
+for package in "${packages[@]}"; do args+=(--add-package "$package"); done
+
 cd "$WORK/desc"
 # kiwi-build, Fedora's wrapper, passes --color-output, which kiwi 11 dropped;
 # these are its two calls with its generators' arguments
@@ -57,8 +67,10 @@ sudo kiwi-ng --type=iso --profile=KDE-Desktop-Live --kiwi-file=Fedora.kiwi \
     system build --description . --target-dir "$WORK/out-build" \
     $(scripts/fedora-live-iso-label-generator Fedora.kiwi KDE-Desktop-Live --output-kiwi-args) \
     --add-repo "file://$WORK/repo,rpm-md,schema-local,1,false,false" \
-    --add-package schema-init-wizard --add-package schema-init-session \
+    "${args[@]}" \
     --delete-package kaccounts-fedora
+# root: some of what it checks is unreadable to the build user
+sudo "$live/check-image.sh" "$WORK/out-build/build/image-root"
 sudo kiwi-ng result bundle --target-dir "$WORK/out-build" --bundle-dir "$WORK/out" --id="$release" \
     --bundle-format="$(scripts/fedora-kiwi-bundle-format-generator Fedora.kiwi KDE-Desktop-Live)"
 ls -lh "$WORK"/out/*.iso

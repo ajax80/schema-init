@@ -1,0 +1,60 @@
+#!/bin/sh
+# Runs in the installed target from Anaconda's %post (live ISO installs only).
+# Issues the first-account ticket, then makes schema-init the default entry.
+set -eu
+R="${SCHEMA_ROOT:-}"
+FA="${SCHEMA_FIRST_ACCOUNT:-/usr/libexec/schema-init/schema-first-account}"
+mkdir -p "$R/var/log/schema-init"
+exec >> "$R/var/log/schema-init/image-finish.log" 2>&1
+say() { echo "schema-image-finish: $*"; }
+saved() { grub2-editenv - list | sed -n 's/^saved_entry=//p'; }
+
+# The live session loads no SELinux policy, so liveinst passes --noselinux and
+# Anaconda turns SELinux off in the target, stock entry included. Undo that, unless
+# the stick itself was booted with selinux=0.
+if [ -f "$R/etc/selinux/config" ] && ! tr ' ' '\n' < "$R/proc/cmdline" | grep -qx selinux=0; then
+    sed -i 's/^SELINUX=disabled$/SELINUX=enforcing/' "$R/etc/selinux/config"
+    # The exact argument only, and only on command lines.
+    q="[[:space:]\"']"
+    drop=":a; s/(^|$q)selinux=0[[:space:]]+/\\1/; ta; s/[[:space:]]+selinux=0($q|\$)/\\1/; ta; s/(^|$q)selinux=0($q|\$)/\\1\\2/; ta"
+    for f in "$R/etc/default/grub" "$R"/boot/loader/entries/*.conf; do
+        [ ! -f "$f" ] || sed -E -i "/^(options[[:space:]]|GRUB_CMDLINE_LINUX)/ { $drop }" "$f"
+    done
+    [ ! -f "$R/etc/kernel/cmdline" ] || sed -E -i "$drop" "$R/etc/kernel/cmdline"
+    touch "$R/.autorelabel"
+    say "SELinux is back to enforcing for the stock entry"
+fi
+
+if [ -n "$(awk -F: '$3 >= 1000 && $3 < 65000' "$R/etc/passwd")" ]; then
+    say "the installer made an account: no ticket needed"
+elif ! "$FA" issue; then
+    # With the gate in place and no ticket nobody could ever make an account.
+    # Without it this is plain Fedora, whose own setup makes one.
+    say "no ticket: leaving the stock entry as default and removing the gate"
+    d="$R/etc/systemd/system"
+    rm -f "$d/multi-user.target.wants/schema-first-account-gate.service" \
+          "$d/schema-first-account-gate.service" \
+          "$d/plasma-setup.service.d/50-schema-first-account.conf" \
+          "$d/selinux-autorelabel.service.d/50-schema-first-account.conf" \
+          "$d/display-manager.service.d/50-schema-first-account.conf"
+    exit 1
+fi
+
+# Anaconda has just saved the entry of the kernel it installed; take its twin
+# rather than guess which kernel is meant.
+mid=$(cat "$R/etc/machine-id")
+was=$(saved)
+k=${was#"$mid-"}
+twin="$R/boot/loader/entries/schema-$k.conf"
+keep() { say "$*: default stays on ${was:-unset}"; exit 1; }
+[ -f "$R/etc/schema-init/boot-default" ] || keep "not opted in to a schema-init default"
+[ -n "$mid" ] && [ "$k" != "$was" ] || keep "saved entry is not this install's kernel"
+case "$k" in *rescue*) keep "saved entry is a rescue entry" ;; esac
+[ -f "$twin" ] || keep "no ${twin##*/}"
+[ "$(sed -n 's/^options //p' "$twin" | tr -s ' ' '\n' | grep -c '^init=')" = 1 ] &&
+    grep -q '^options .*init=[^ ]*/schema-init\( \|$\)' "$twin" || keep "${twin##*/} does not boot schema-init"
+[ -f "$R/boot/vmlinuz-$k" ] && [ -f "$R/boot/initramfs-$k.img" ] || keep "kernel or initramfs missing for $k"
+grub2-editenv - set "saved_entry=schema-$k"
+now=$(saved)
+[ "$now" = "schema-$k" ] || { say "grubenv reads back $now, not schema-$k"; exit 1; }
+say "default is now schema-$k (was $was)"

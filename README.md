@@ -67,6 +67,8 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
 
 The live session runs stock systemd. Install from it, and at first login schema-wizard switches the installed system to schema-init as PID 1.
 
+> ⚠️ **The installed desktop does not ask for a password at startup.** Under schema-init, Fedora KDE opens straight to your desktop: anyone who can turn the computer on can use it and read your files. Don't put it on a computer that other people can reach, or a laptop you carry around. [Details](docs/install.md#no-password-at-startup).
+
 Prefer to build it yourself? [Build, test and boot from source in a VM](docs/install.md#build-from-source-any-distro).
 
 <details>

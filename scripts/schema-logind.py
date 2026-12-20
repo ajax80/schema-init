@@ -4533,7 +4533,41 @@ class Login1Manager(dbus.service.Object):
             }
         return {}
 
-class Hostname1(dbus.service.Object):
+_SIG = {dbus.Boolean: 'b', dbus.Byte: 'y', dbus.Int16: 'n', dbus.UInt16: 'q', dbus.Int32: 'i',
+        dbus.UInt32: 'u', dbus.Int64: 'x', dbus.UInt64: 't', dbus.Double: 'd', dbus.String: 's',
+        dbus.ObjectPath: 'o', bool: 'b', str: 's', int: 'x', float: 'd'}
+
+
+def _dbus_sig(v):
+    if type(v) in _SIG:
+        return _SIG[type(v)]
+    if isinstance(v, (dbus.Array, list)):
+        sig = getattr(v, 'signature', None)
+        return 'a' + (str(sig) if sig else (_dbus_sig(v[0]) if v else 's'))
+    raise TypeError('no D-Bus signature for %r' % (v,))
+
+
+class PropsIntrospect:
+    # dbus-python leaves properties out of Introspect, and dasbus (Anaconda)
+    # builds its proxies from that XML: a property only Get serves reads as
+    # "DBus object has no attribute". List what GetAll returns.
+    _props_iface = None
+
+    @dbus.service.method(dbus.INTROSPECTABLE_IFACE, in_signature='', out_signature='s',
+                         path_keyword='object_path', connection_keyword='connection')
+    def Introspect(self, object_path, connection):
+        xml = dbus.service.Object.Introspect(self, object_path, connection)
+        props = ''.join('    <property name="%s" type="%s" access="read"/>\n' % (k, _dbus_sig(v))
+                        for k, v in sorted(self.GetAll(self._props_iface).items()))
+        tag = '<interface name="%s">' % self._props_iface
+        if tag in xml:
+            return xml.replace(tag, tag + '\n' + props, 1)
+        return xml.replace('</node>', '  %s\n%s  </interface>\n</node>' % (tag, props), 1)
+
+
+class Hostname1(PropsIntrospect, dbus.service.Object):
+    _props_iface = 'org.freedesktop.hostname1'
+
     def __init__(self, bus):
         dbus.service.Object.__init__(self, bus, '/org/freedesktop/hostname1')
         print("login1-stub: Registered Hostname1 at /org/freedesktop/hostname1")
@@ -4835,7 +4869,9 @@ class ConsoleKitManager(dbus.service.Object):
         return {}
 
 
-class Timedate1(dbus.service.Object):
+class Timedate1(PropsIntrospect, dbus.service.Object):
+    _props_iface = 'org.freedesktop.timedate1'
+
     def __init__(self, bus):
         dbus.service.Object.__init__(self, bus, '/org/freedesktop/timedate1')
         print("login1-stub: Registered Timedate1 at /org/freedesktop/timedate1")
@@ -4906,7 +4942,8 @@ def _read_kv_conf(path):
     """Parse a KEY=VALUE shell-ish conf (locale.conf / vconsole.conf)."""
     out = {}
     try:
-        with open(path) as f:
+        # a stray byte in a hand-edited file must not take locale1 down with it
+        with open(path, errors='replace') as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith('#') or '=' not in line:
@@ -5035,7 +5072,7 @@ def set_vconsole(keymap, toggle, convert=False):
 def get_x11_keyboard():
     layout = model = variant = options = ''
     try:
-        with open(X11_KEYMAP_CONF) as f:
+        with open(X11_KEYMAP_CONF, errors='replace') as f:
             for line in f:
                 m = re.search(r'Option\s+"Xkb(Layout|Model|Variant|Options)"\s+"([^"]*)"',
                               line)
@@ -5085,7 +5122,9 @@ def set_x11_keyboard(layout, model, variant, options, convert=False):
             set_vconsole(keymap, '')
 
 
-class Locale1(dbus.service.Object):
+class Locale1(PropsIntrospect, dbus.service.Object):
+    _props_iface = 'org.freedesktop.locale1'
+
     def __init__(self, bus):
         dbus.service.Object.__init__(self, bus, '/org/freedesktop/locale1')
         print("login1-stub: Registered Locale1 at /org/freedesktop/locale1")
