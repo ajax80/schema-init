@@ -62,10 +62,10 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
 
 | Live ISO | SHA-256 |
 |---|---|
-| [Fedora 45 KDE](https://archive.org/details/schema-init-live-fedora45-bbed0091) (3.4 GiB) | `434cb9f7f188b87deb6ee77c63c7077177613a48afd4ff8b1de5a4e50d04721e` |
-| [Fedora 44 KDE](https://archive.org/details/schema-init-live-fedora44-45b146f9) (3.4 GiB) | `a3631bd0d54145a13dece0bcd3d0731791148789285fa1852e6341f216da1fe3` |
+| [Fedora 45 KDE](https://archive.org/details/schema-init-live-fedora45-a52db2d3) (3.4 GiB) | `88512eaccf9c5bf20106c72ddab5303af10bf791b21bc420bdc5183a3066e855` |
+| [Fedora 44 KDE](https://archive.org/details/schema-init-live-fedora44-a52db2d3) (3.4 GiB) | `d8728114690871d31c5db3058b112eb9c6f285c9e4a257504374236b7b538e4d` |
 
-The live session runs stock systemd. Install from it, and at first login schema-wizard switches the installed system to schema-init as PID 1.
+The live session already runs schema-init as PID 1, and so does the system you install from it. Stock systemd stays in the boot menu as a fallback.
 
 > ⚠️ **The installed desktop does not ask for a password at startup.** Under schema-init, Fedora KDE opens straight to your desktop: anyone who can turn the computer on can use it and read your files. Don't put it on a computer that other people can reach, or a laptop you carry around. [Details](docs/install.md#no-password-at-startup).
 
