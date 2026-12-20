@@ -4,6 +4,7 @@ import os
 import fcntl
 import struct
 import termios
+import shlex
 import signal
 import time
 import threading
@@ -4967,34 +4968,61 @@ def _kbd_model_rows():
     return [tuple('' if c == '-' else c for c in r[:5]) for r in rows if len(r) >= 5]
 
 
+def _xkb_keymap(name):
+    return '/' not in name and any(os.path.exists('%s/xkb/%s.map.gz' % (d, name)) for d in KEYMAP_DIRS)
+
+
 def vconsole_to_x11(keymap):
-    return next((r[1:] for r in _kbd_model_rows() if r[0] == keymap), None)
-
-
-# the console keymap for an X11 layout, or None; a list of layouts tries its first
-def x11_to_vconsole(layout, variant):
-    rows = _kbd_model_rows()
-    for lay, var in dict.fromkeys(((layout, variant), (layout.split(',')[0], variant.split(',')[0]))):
-        name = lay + ('-' + var if var else '')
-        if '/' not in name and any(os.path.exists('%s/xkb/%s.map.gz' % (d, name)) for d in KEYMAP_DIRS):
-            return name
-        for r in rows:
-            if (r[1], r[3]) == (lay, var):
-                return r[0]
+    for r in _kbd_model_rows():
+        if r[0] == keymap:
+            return r[1:]
+    if _xkb_keymap(keymap):   # made from that layout and variant, and named after them
+        layout, _, variant = keymap.partition('-')
+        return (layout, 'pc105', variant, '')
     return None
 
 
+# The console keymap for an X11 layout, or None. Closest first: the whole list,
+# its first layout, a map for that layout paired with another (ua,us), and last
+# the layout without its variant.
+def x11_to_vconsole(layout, variant):
+    rows = _kbd_model_rows()
+    lay, var = layout.split(',')[0], variant.split(',')[0]
+    for l, v in dict.fromkeys(((layout, variant), (lay, var), (lay, ''))):
+        name = l + ('-' + v if v else '')
+        if _xkb_keymap(name):
+            return name
+        for r in rows:
+            if (r[1], r[3]) == (l, v):
+                return r[0]
+        for r in rows:
+            if (r[1].split(',')[0], r[3].split(',')[0]) == (l, v):
+                return r[0]
+    return next((r[0] for r in rows if r[1].split(',')[0] == lay), None)
+
+
+# shell scripts source vconsole.conf: nothing but what a keyboard name is made of
+def _check_kbd(*values):
+    for v in values:
+        if not re.fullmatch(r'[A-Za-z0-9_.,:+()/-]*', v):
+            raise ValueError('invalid keyboard value: %r' % v)
+
+
+def _write_vconsole(kv):
+    _atomic_write(VCONSOLE_CONF, ''.join('%s=%s\n' % (k, shlex.quote(v) if v else '') for k, v in kv.items()))
+
+
 def set_vconsole(keymap, toggle, convert=False):
+    _check_kbd(keymap, toggle)
     # Preserve any FONT* lines already present; only rewrite the KEYMAP pair.
     kv = _read_kv_conf(VCONSOLE_CONF)
     kv.pop('KEYMAP', None)
     kv.pop('KEYMAP_TOGGLE', None)
-    lines = ['%s=%s' % (k, v) for k, v in kv.items()]
     if keymap:
-        lines.append('KEYMAP=%s' % keymap)
+        kv['KEYMAP'] = keymap
     if toggle:
-        lines.append('KEYMAP_TOGGLE=%s' % toggle)
-    _atomic_write(VCONSOLE_CONF, '\n'.join(lines) + '\n' if lines else '')
+        kv['KEYMAP_TOGGLE'] = toggle
+    _write_vconsole(kv)
     if convert:
         x11 = vconsole_to_x11(keymap) if keymap else ('',) * 4
         if x11:
@@ -5033,9 +5061,7 @@ _VC_XKB = ('XKBLAYOUT', 'XKBMODEL', 'XKBVARIANT', 'XKBOPTIONS')
 
 
 def set_x11_keyboard(layout, model, variant, options, convert=False):
-    for v in (layout, model, variant, options):
-        if any(c in v for c in '"\r\n\0'):
-            raise ValueError('invalid X11 keyboard value: %r' % v)
+    _check_kbd(layout, model, variant, options)
     opts = [('XkbLayout', layout), ('XkbModel', model),
             ('XkbVariant', variant), ('XkbOptions', options)]
     body = ['Section "InputClass"',
@@ -5049,7 +5075,7 @@ def set_x11_keyboard(layout, model, variant, options, convert=False):
         # a stock systemd boot reads these before the xorg file
         kv = {k: v for k, v in kv.items() if k not in _VC_XKB}
         kv.update((k, v) for k, v in zip(_VC_XKB, (layout, model, variant, options)) if v)
-        _atomic_write(VCONSOLE_CONF, ''.join('%s=%s\n' % i for i in kv.items()))
+        _write_vconsole(kv)
     if convert:
         keymap = x11_to_vconsole(layout, variant) if layout else ''
         if keymap is not None:

@@ -115,13 +115,15 @@ def _kbd(tmp):
     L.KBD_MODEL_MAP = os.path.join(tmp, 'kbd-model-map')
     L.KEYMAP_DIRS = (os.path.join(tmp, 'absent'), os.path.join(tmp, 'keymaps'))
     os.makedirs(os.path.join(tmp, 'keymaps', 'xkb'), exist_ok=True)
-    for n in ('cz', 'cz-qwerty'):
+    for n in ('cz', 'cz-qwerty', 'us-colemak'):
         open(os.path.join(tmp, 'keymaps', 'xkb', n + '.map.gz'), 'w').close()
     with open(L.KBD_MODEL_MAP, 'w') as f:
         f.write('# comment\n\n'
                 'uk\tgb\tpc105\t-\tterminate:ctrl_alt_bksp\n'
                 'us\tus\tpc105+inet\t-\tterminate:ctrl_alt_bksp\n'
                 'dvorak\tus\tpc105\tdvorak\tterminate:ctrl_alt_bksp\n'
+                'ua-utf\tua,us\tpc105\t-\tgrp:shifts_toggle\n'
+                'sg\tch\tpc105\tde_nodeadkeys\t-\n'
                 'short\trow\n')
 
 
@@ -142,6 +144,9 @@ def test_convert_vconsole_to_x11():
           L.get_x11_keyboard() == ('us', 'pc105+inet', '', 'terminate:ctrl_alt_bksp'), str(L.get_x11_keyboard()))
     L.set_vconsole('dvorak', '', convert=True)
     check('convert: the variant comes along', L.get_x11_keyboard()[0::2] == ('us', 'dvorak'), str(L.get_x11_keyboard()))
+    L.set_vconsole('us-colemak', '', convert=True)
+    check('convert: a keymap only the xkb dir has', L.get_x11_keyboard()[0::2] == ('us', 'colemak'), str(L.get_x11_keyboard()))
+    L.set_vconsole('dvorak', '', convert=True)
     L.set_vconsole('no-such-map', '', convert=True)
     check('convert: an unknown keymap leaves the layout', L.get_x11_keyboard()[0::2] == ('us', 'dvorak'))
     check('convert: and is itself still set', L.get_vconsole()[0] == 'no-such-map')
@@ -162,6 +167,10 @@ def test_convert_x11_to_vconsole():
     to('cz', 'cz', 'pc105', '', '')
     to('uk', 'gb', 'pc105', '', '')
     to('dvorak', 'us', 'pc105', 'dvorak', '')
+    to('ua-utf', 'ua', 'pc105', '', '')
+    to('cz', 'cz', 'pc105', 'no-map-for-this', '')
+    to('sg', 'ch', 'pc105', '', '')
+    to('us-colemak', 'us,ru', 'pc105', 'colemak,', '')
     to('us', 'us,ru', 'pc105', ',phonetic', '')
     to('us', 'zz', 'pc105', '', '')
     check('convert: the font line survives', 'FONT=eurlatgr' in read(L.VCONSOLE_CONF))
@@ -189,6 +198,24 @@ def test_x11_from_vconsole_conf():
     check('x11: vconsole.conf without XKB lines is left alone', read(L.VCONSOLE_CONF) == 'KEYMAP=de\n')
 
 
+def test_shell_characters_refused():
+    _reset('KEYMAP=us\nXKBLAYOUT=us\nFONT="a $(b)"\n')
+    before = read(L.VCONSOLE_CONF)
+    for bad in ('us$(id)', 'us;id', '`id`', 'us\nX=1', 'a b', "a'b", 'a"b'):
+        for fn, args in ((L.set_vconsole, (bad, '')), (L.set_vconsole, ('us', bad)),
+                         (L.set_x11_keyboard, (bad, '', '', '')), (L.set_x11_keyboard, ('us', '', '', bad))):
+            try:
+                fn(*args)
+                check('refused: %r' % bad, False, fn.__name__)
+            except ValueError:
+                pass
+    check('refused: nothing written', read(L.VCONSOLE_CONF) == before and not os.path.exists(L.X11_KEYMAP_CONF))
+    L.set_vconsole('uk', '')
+    check('an existing value stays quoted', "FONT='a $(b)'" in read(L.VCONSOLE_CONF), read(L.VCONSOLE_CONF))
+    L.set_x11_keyboard('us,ru', 'pc105+inet', ',phonetic_mac', 'grp:alt_shift_toggle,terminate:ctrl_alt_bksp')
+    check('real values pass', L.get_x11_keyboard()[3] == 'grp:alt_shift_toggle,terminate:ctrl_alt_bksp')
+
+
 def main():
     print('schema-logind locale1 backing-store tests\n')
     for fn in (test_locale_empty_when_absent, test_locale_roundtrip,
@@ -196,7 +223,8 @@ def main():
                test_locale_rejects_malformed, test_vconsole_roundtrip,
                test_vconsole_empty_when_absent, test_x11_roundtrip_creates_dir,
                test_x11_empty_when_absent, test_convert_vconsole_to_x11,
-               test_convert_x11_to_vconsole, test_x11_from_vconsole_conf):
+               test_convert_x11_to_vconsole, test_x11_from_vconsole_conf,
+               test_shell_characters_refused):
         print(fn.__name__)
         fn()
         print()
