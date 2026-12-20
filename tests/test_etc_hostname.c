@@ -14,6 +14,12 @@ static void no(const char *text, int rc) {
     assert(out[0] == '\0');
 }
 
+static void karg(const char *cmdline, int rc, const char *want) {
+    char out[ETC_HOSTNAME_MAX + 1] = "junk";
+    assert(etc_hostname_karg(cmdline, out) == rc);
+    assert(strcmp(out, want) == 0);
+}
+
 int main(void) {
     char max[ETC_HOSTNAME_MAX + 2];
 
@@ -29,6 +35,7 @@ int main(void) {
     no("two words\n", -1);
     no("caf\xc3\xa9\n", -1);
     no("a/b\n", -1);
+    no("node-????\n", -1);
     no("-x\n", -1);
     no(".x\n", -1);
 
@@ -38,6 +45,14 @@ int main(void) {
     max[ETC_HOSTNAME_MAX] = 'a';
     max[ETC_HOSTNAME_MAX + 1] = '\0';
     no(max, -1);
+
+    karg("ro quiet\n", 0, "");
+    karg("ro systemd.hostname=rescue1 quiet\n", 1, "rescue1");
+    karg("systemd.hostname=a systemd.hostname=b\n", 1, "b");
+    karg("systemd.hostname=\"rescue1\"\n", 1, "rescue1");
+    karg("hostname=kernel xsystemd.hostname=no\n", 0, "");
+    karg("systemd.hostname=a/b\n", -1, "");
+    karg("systemd.hostname=\n", 0, "");
 
     printf("test_etc_hostname: ok\n");
     return 0;

@@ -899,13 +899,24 @@ static void rtc_timewarp(void) {
 }
 
 /* An initrd only knows the name it was built with, or the distro's default, so
- * the real root's file wins, as in systemd. No file or no name: keep what is set. */
+ * the real root's file wins, and systemd.hostname= over that, as in systemd.
+ * No file or no name: keep what is set. */
 static void hostname_boot(void) {
-    char buf[1024], name[ETC_HOSTNAME_MAX + 1];
-    read_small("/etc/hostname", buf, sizeof buf);
-    int rc = etc_hostname_parse(buf, name);
+    char buf[4096], name[ETC_HOSTNAME_MAX + 1];
+    read_small("/proc/cmdline", buf, sizeof buf);
+    int rc = etc_hostname_karg(buf, name);
+    if (rc < 0) fprintf(stderr, "schema-init: systemd.hostname=: not a valid hostname, ignored\n");
+    if (rc <= 0) {
+        read_small("/etc/hostname", buf, sizeof buf);
+        size_t len = strlen(buf);
+        int cut = len == sizeof buf - 1;
+        /* a name the buffer cut short must not be set as if it were whole */
+        while (cut && len && buf[len - 1] != '\n') buf[--len] = '\0';
+        rc = etc_hostname_parse(buf, name);
+        if (cut && !rc) rc = -1;
+    }
     if (rc < 0)
-        fprintf(stderr, "schema-init: /etc/hostname: not a valid hostname, ignored\n");
+        fprintf(stderr, "schema-init: /etc/hostname: no plain hostname (? and $ patterns are not supported), ignored\n");
     else if (rc && sethostname(name, strlen(name)) < 0)
         fprintf(stderr, "schema-init: hostname not set: %s\n", strerror(errno));
 }

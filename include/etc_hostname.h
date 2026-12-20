@@ -2,10 +2,12 @@
 #define ETC_HOSTNAME_H
 
 #include <string.h>
+#include "karg.h"
 
 #define ETC_HOSTNAME_MAX 64   /* the kernel's __NEW_UTS_LEN */
 
-/* hostname(5): the first line that is neither blank nor a # comment.
+/* hostname(5): the first line that is neither blank nor a # comment. Its ? and
+ * $ patterns are not expanded, so a name using them is refused.
  * 1 name in out, 0 none set, -1 a name we won't hand the kernel. */
 static inline int etc_hostname_parse(const char *text, char out[ETC_HOSTNAME_MAX + 1]) {
     static const char ok[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
@@ -25,6 +27,18 @@ static inline int etc_hostname_parse(const char *text, char out[ETC_HOSTNAME_MAX
     memcpy(out, p, n);
     out[n] = '\0';
     return 1;
+}
+
+/* systemd.hostname= on the kernel cmdline, the last one given; same returns */
+static inline int etc_hostname_karg(const char *cmdline, char out[ETC_HOSTNAME_MAX + 1]) {
+    static const char key[] = "systemd.hostname=";
+    char w[128][512];
+    int n = karg_split(cmdline, w, 128);
+
+    out[0] = '\0';
+    while (n-- > 0)
+        if (!strncmp(w[n], key, sizeof key - 1)) return etc_hostname_parse(w[n] + sizeof key - 1, out);
+    return 0;
 }
 
 #endif

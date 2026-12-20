@@ -1042,7 +1042,7 @@ echo ">> booting QEMU (timeout ${TIMEOUT}s, kernel $(uname -r))..."
 timeout "$TIMEOUT" qemu-system-x86_64 \
   -enable-kvm -m 512 -smp 4 -no-reboot -nographic -nic none \
   -kernel "$KERNEL" -initrd "$WORK/initramfs.cpio.gz" \
-  -append "console=ttyS0 rdinit=/sbin/schema-init panic=1 loglevel=4" \
+  -append "console=ttyS0 rdinit=/sbin/schema-init hostname=initrd-default panic=1 loglevel=4" \
   < /dev/null >"$SERIAL" 2>&1 || true
 
 # 5. Verdict.  Always keep the serial so there's an artifact to inspect.
