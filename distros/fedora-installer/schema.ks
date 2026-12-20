@@ -144,6 +144,10 @@ cp -a --no-preserve=ownership "$SRC/services/." /etc/schema-init/services/
 chmod -R go-w /etc/schema-init/services
 rm -f /etc/schema-init/services/*.example        # .svc.example are templates, not live
 rm -f /etc/schema-init/services/schema-migrate-finish.svc  # finishes an in-place migration; an ISO install never runs one
+# sshd stays off unless Fedora enabled it; `systemctl enable --now sshd` turns it on
+if [ ! -L /etc/systemd/system/multi-user.target.wants/sshd.service ] && [ ! -L /etc/systemd/system/sockets.target.wants/sshd.socket ]; then
+    mv /etc/schema-init/services/sshd.svc /etc/schema-init/services/sshd.svc.disabled
+fi
 [ -n "$RPMS" ] || install -m0755 "$SRC/scripts/schema-sysprep.sh" /usr/local/bin/schema-sysprep.sh  # sysprep.svc execs this
 [ -n "$RPMS" ] || install -m0755 "$SRC/scripts/schema-sshd-start.sh" /usr/local/bin/schema-sshd-start.sh  # sshd.svc execs this
 [ -n "$RPMS" ] || install -Dm0755 "$SRC/scripts/schema-sysctl-apply" /usr/libexec/schema-init/schema-sysctl-apply  # sysctl.svc execs this
