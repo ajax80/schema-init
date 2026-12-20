@@ -51,6 +51,9 @@ for name in ("schema-first-account", "schema-image-finish"):
 ks = root / "usr/share/anaconda/interactive-defaults.ks"
 if not ks.is_file() or "/usr/libexec/schema-init/schema-image-finish" not in ks.read_text().splitlines():
     sys.exit("interactive-defaults.ks does not run schema-image-finish")
+env = root / "boot/grub2/grubenv"
+if env.exists() and b"\nblsdir=" in env.read_bytes():
+    sys.exit("grubenv carries blsdir, a path on the build machine: an installed system's GRUB would be empty")
 # disabled, not missing: `systemctl enable sshd` needs the file to rename back
 if (services / "sshd.svc").exists() or not (services / "sshd.svc.disabled").is_file():
     sys.exit("sshd must ship as sshd.svc.disabled: the installed system would accept logins")

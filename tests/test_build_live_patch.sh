@@ -6,17 +6,19 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export LOG="$tmp/log"
 printf '%s\n' '#!/bin/bash' 'echo "$SCHEMA_IMAGE_BUILD $*" >> "$LOG"' 'exit "${RC:-0}"' > "$tmp/schema-migrate"
-chmod +x "$tmp/schema-migrate"
+printf '%s\n' '#!/bin/bash' 'echo "grubenv $*" >> "$LOG"' > "$tmp/grub2-editenv"
+chmod +x "$tmp/schema-migrate" "$tmp/grub2-editenv"
 for dir in tests/fixtures/kiwi-f{44,45}; do
     config=$tmp/config.sh
     cp "$dir/config.sh" "$config"
     patch_config_sh "$config"
     bash -n "$config"
-    tail -n 4 "$config" | sed "s|/usr/bin/schema-migrate|$tmp/schema-migrate|" > "$tmp/tail"
+    tail -n "$(($(wc -l < "$live/image-hook.sh") + 1))" "$config" | sed "s|/usr/bin/schema-migrate|$tmp/schema-migrate|; s|grub2-editenv -|$tmp/grub2-editenv -|" > "$tmp/tail"
+    grep -q "$tmp/grub2-editenv" "$tmp/tail"   # never the real one
     : > "$LOG"
     kiwi_profiles=FEX bash "$tmp/tail"
     kiwi_profiles=KDE-Desktop-Live bash "$tmp/tail"
-    [[ $(cat "$LOG") == "1 --image" ]]
+    [[ $(cat "$LOG") == $'1 --image\ngrubenv - unset blsdir' ]]
     if RC=1 kiwi_profiles=KDE-Desktop-Live bash "$tmp/tail"; then exit 1; fi
     if patch_config_sh "$config"; then exit 1; fi
     sed '/^exit 0$/d' "$dir/config.sh" > "$config"
@@ -61,6 +63,9 @@ done
 mv "$sd/plasma-setup.service.d/50-schema-first-account.conf" "$tmp/held"
 refuse plasma-setup.service.d
 mv "$tmp/held" "$sd/plasma-setup.service.d/50-schema-first-account.conf"
+mkdir -p "$tmp/boot/grub2"; printf '# GRUB Environment Block\nblsdir=/root/var/tmp/x/boot/loader/entries\n' > "$tmp/boot/grub2/grubenv"
+refuse blsdir
+printf '# GRUB Environment Block\nsaved_entry=x\n' > "$tmp/boot/grub2/grubenv"
 mv "$svc/sshd.svc.disabled" "$svc/sshd.svc"
 refuse sshd.svc.disabled
 mv "$svc/sshd.svc" "$svc/sshd.svc.disabled"
