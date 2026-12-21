@@ -523,11 +523,15 @@ fi
 
 %posttrans
 # Kernels installed before the hook shipped never got a schema entry; on an
-# opted-in box, give each one its entry now (the hook is idempotent).
+# opted-in box, give each one its entry now (the hook is idempotent). A default
+# already on a schema entry stays: a new release's kernel can have the lower version.
 if [ -f %{_sysconfdir}/schema-init/boot-default ]; then
+    saved=$(grub2-editenv - list 2>/dev/null | sed -n 's/^saved_entry=//p' | tail -1)
+    keep=
+    case "$saved" in schema-*) [ ! -f "/boot/loader/entries/$saved.conf" ] || keep=1 ;; esac
     for kv in $(ls /lib/modules 2>/dev/null | sort -V); do
         [ -f "/lib/modules/$kv/vmlinuz" ] || continue
-        %{_prefix}/lib/kernel/install.d/99-schema-init.install add "$kv" "/boot/vmlinuz-$kv" || :
+        SCHEMA_INIT_NO_DEFAULT=$keep %{_prefix}/lib/kernel/install.d/99-schema-init.install add "$kv" "/boot/vmlinuz-$kv" || :
     done
 fi
 # PID 1 swaps itself onto the upgraded binary in place. schema-ctl runs verify
