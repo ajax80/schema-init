@@ -166,6 +166,7 @@ install: all fonts/schema-10x20.psfu.gz
 		install -m 0644 services/selinux-autorelabel-mark.svc $(SYSCONFDIR)/schema-init/services/selinux-autorelabel-mark.svc
 	install -m 0755 scripts/schema-snapshot $(DESTDIR)$(BINDIR)/schema-snapshot
 	install -m 0755 scripts/schema-upgrade $(DESTDIR)$(BINDIR)/schema-upgrade
+	install -D -m 0755 scripts/schema-akmod-test $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-akmod-test
 	install -D -m 0755 scripts/schema-recorder-earlyoom $(DESTDIR)/usr/local/bin/schema-recorder-earlyoom
 	install -D -m 0755 scripts/schema-bus-activate $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-bus-activate
 	install -D -m 0755 distros/fedora-installer/migrate/schema-import.py $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-import
@@ -491,6 +492,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_snapshot_arm_gate.sh
 	sh tests/test_snapshot_prune.sh
 	sh tests/test_snapshot_identity.sh
+	python3 tests/test_akmod_test.py
 	$(CC) $(CFLAGS) tests/test_svc_audit0.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/audit0 && $(TESTDIR)/audit0
 	sh tests/test_zram_sizes.sh
 	sh tests/test_binfmt_apply.sh

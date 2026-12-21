@@ -1,0 +1,143 @@
+#!/usr/bin/python3
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+NAMESPACE = ["unshare", "--mount", "--propagation=private", "--pid", "--fork", "--kill-child=KILL"]
+MOUNT = r"""
+root=$1
+shift
+mkdir -p "$root/dev" "$root/proc"
+mount -t proc proc "$root/proc"
+mount -t tmpfs tmpfs "$root/dev"
+for node in null zero random urandom; do
+    touch "$root/dev/$node"
+    mount --bind "/dev/$node" "$root/dev/$node"
+done
+ln -sfn /proc/self/fd "$root/dev/fd"
+unset TMPDIR
+exec chroot --userspec=65534:65534 --groups=65534 "$root" bash -c "$@"
+"""
+BUILD = r"""
+set -o pipefail
+HOME=$(mktemp -d) || exit 2
+export HOME
+cd "$HOME" || exit 2
+src=$(rpm -ql "$1" | grep -E '^/usr/src/akmods/[^/]+\.src\.rpm$') || exit 2
+akmodsbuild -k "$2" "$src" || exit 42
+shopt -s nullglob
+packages=(*.rpm)
+(( ${#packages[@]} )) || exit 42
+for pkg in "${packages[@]}"; do
+    rpm2cpio "$pkg" | cpio -idm --no-absolute-filenames || exit 2
+done
+find . -type f \( -name '*.ko' -o -name '*.ko.zst' -o -name '*.ko.xz' -o -name '*.ko.gz' \) -print0 > modules || exit 2
+[[ -s modules ]] || exit 42
+while IFS= read -r -d '' module; do
+    magic=$(modinfo -F vermagic "$module") || exit 2
+    echo "$module: $magic"
+    [[ ${magic%% *} == "$2" ]] || exit 42
+done < modules
+"""
+
+
+def run(args, log, capture=False):
+    with subprocess.Popen(args, start_new_session=True, text=True, stderr=log,
+                          stdout=subprocess.PIPE if capture else log) as proc:
+        try:
+            out, _ = proc.communicate()
+        except BaseException:
+            os.killpg(proc.pid, signal.SIGKILL)
+            raise
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, args[0])
+        return out
+
+
+def packages(stage, installed, kernel, log):
+    files = sorted(stage.rglob("*.rpm"))
+    if not files:
+        raise ValueError("no staged RPMs")
+    selected = []
+    devel = []
+    headers = "kernel-devel-uname-r = " + kernel
+    query = r"%{NAME}[\t%{PROVIDENAME} %{PROVIDEFLAGS:depflags} %{PROVIDEVERSION}]\n"
+    for i in range(0, len(files), 128):
+        batch = files[i:i + 128]
+        rows = run(["rpm", "-qp", "--qf", query, *batch], log, True)
+        for path, row in zip(batch, rows.splitlines(), strict=True):
+            name, *provides = row.split("\t")
+            if headers in provides:
+                devel.append(path)
+            elif name in installed or name.endswith("-kmodsrc"):
+                selected.append(path)
+                installed.pop(name, None)
+    if not devel:
+        devel.append(headers)
+    return [*selected, *installed.values(), *devel]
+
+
+def test(args, work, log):
+    query = run(["rpm", "-qa", "--qf", "%{NAME} %{NEVRA}\\n", "akmod-*"], log, True)
+    installed = dict(line.split() for line in query.splitlines())
+    if not installed:
+        print("No installed akmods")
+        return 0
+    names = sorted(installed)
+    inputs = packages(args.stage.resolve(), installed, args.kernel, log)
+    root = work / "root"
+    root.mkdir()
+    keys = work / "public.asc"
+    keys.write_text(run(["rpmkeys", "--export"], log, True))
+    run(["rpmkeys", "--root", root, "--import", keys], log)
+    run([*NAMESPACE, "dnf5", "-y", f"--installroot={root}", "--use-host-config",
+         f"--releasever={args.release}", "--setopt=localpkg_gpgcheck=1", "--setopt=*.pkg_gpgcheck=1",
+         *["--enablerepo=" + repo for repo in args.enablerepo], "install", *inputs,
+         "akmods", "rpm-build", "gcc", "make", "cpio", "kmod", "findutils"], log)
+    root.chmod(0o755)
+    for name in names:
+        print(f"Building {name} for {args.kernel}", file=log, flush=True)
+        try:
+            run([*NAMESPACE, "bash", "-ec", MOUNT, "mount", root, BUILD, "build", name, args.kernel], log)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 42:
+                print(f"{name} failed for {args.kernel}", file=sys.stderr)
+                return 1
+            raise
+        print(f"{name} compiles for {args.kernel}; loading and signing not tested")
+    return 0
+
+
+def interrupted(signum, frame):
+    raise InterruptedError(signal.Signals(signum).name)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("stage", type=Path)
+    parser.add_argument("release", type=int)
+    parser.add_argument("kernel")
+    parser.add_argument("--enablerepo", action="append", default=[])
+    args = parser.parse_args()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    with tempfile.NamedTemporaryFile(mode="w", prefix="schema-akmod-", suffix=".log", delete=False) as log:
+        try:
+            with tempfile.TemporaryDirectory(prefix="schema-akmod-", dir=os.getenv("TMPDIR", "/var/tmp")) as work:
+                code = test(args, Path(work), log)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f"Could not test akmods: {exc}", file=sys.stderr)
+            code = 2
+        if code:
+            print(f"Log: {log.name}", file=sys.stderr)
+        else:
+            os.unlink(log.name)
+        return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
