@@ -26,7 +26,12 @@ case "$1" in
      [ "$FAIL" = empty ] || printf 'akmod-a akmod-a-1.x86_64\\nakmod-b akmod-b-1.x86_64\\n' ;;
 -qp) shift 3; for f; do
         name=$(basename "$f" .rpm)
-        case "$name" in kernel-old-devel) echo "$name old";; *) echo "$name $KERNEL";; esac
+        printf '%s\\t%s = %s' "$name" "$name" "$KERNEL"
+        case "$name" in
+            kernel-custom-devel) printf '\\tkernel-devel-uname-r = %s' "$KERNEL" ;;
+            kernel-old-devel) printf '\\tkernel-devel-uname-r = old' ;;
+        esac
+        echo
      done ;;
 -ql) echo /usr/src/akmods/test.src.rpm ;;
 *) exit 2 ;;
@@ -87,6 +92,15 @@ if [ "$FAIL" = wrong ] && [ "${3##*/}" = two.ko.zst ]; then echo wrong; else ech
         (self.stage / "kernel-custom-devel.rpm").unlink()
         self.check("", 0)
         self.assertIn("kernel-devel-uname-r = " + KERNEL, (self.dir / "trace").read_text())
+
+    def test_tools_devel_does_not_supply_headers(self):
+        (self.stage / "kernel-custom-devel.rpm").unlink()
+        (self.stage / "kernel-tools-libs-devel.rpm").touch()
+        self.check("", 0)
+        install = next(line for line in (self.dir / "trace").read_text().splitlines()
+                       if line.startswith("dnf5 "))
+        self.assertIn("kernel-devel-uname-r = " + KERNEL, install)
+        self.assertNotIn("kernel-tools-libs-devel.rpm", install)
 
     def test_empty(self):
         self.check("empty", 0)

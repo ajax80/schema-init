@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 import argparse
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -65,18 +64,20 @@ def packages(stage, installed, kernel, log):
         raise ValueError("no staged RPMs")
     selected = []
     devel = []
+    headers = "kernel-devel-uname-r = " + kernel
+    query = r"%{NAME}[\t%{PROVIDENAME} %{PROVIDEFLAGS:depflags} %{PROVIDEVERSION}]\n"
     for i in range(0, len(files), 128):
         batch = files[i:i + 128]
-        names = run(["rpm", "-qp", "--qf", "%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\\n", *batch], log, True)
-        for path, row in zip(batch, names.splitlines(), strict=True):
-            name, version = row.split()
-            if version == kernel and re.fullmatch("kernel.*-devel", name):
+        rows = run(["rpm", "-qp", "--qf", query, *batch], log, True)
+        for path, row in zip(batch, rows.splitlines(), strict=True):
+            name, *provides = row.split("\t")
+            if headers in provides:
                 devel.append(path)
             elif name in installed or name.endswith("-kmodsrc"):
                 selected.append(path)
                 installed.pop(name, None)
     if not devel:
-        devel.append("kernel-devel-uname-r = " + kernel)
+        devel.append(headers)
     return [*selected, *installed.values(), *devel]
 
 
