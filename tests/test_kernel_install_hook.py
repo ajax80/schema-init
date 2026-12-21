@@ -580,6 +580,47 @@ def test_dracut_shim():
         check('no dracut installed: stock add succeeds', rc == 0 and got is None, (rc, got))
 
 
+def posttrans(saved, kernels, with_entry):
+    """Run the spec's own %posttrans loop; returns the saved_entry it leaves."""
+    root, boot, entries, conf_root, rec, bind = new_tree()
+    for k in kernels:
+        stock = open(os.path.join(entries, f'{TOKEN}-{VER}.conf')).read().replace(VER, k)
+        open(os.path.join(entries, f'{TOKEN}-{k}.conf'), 'w').write(stock)
+        os.makedirs(os.path.join(root, 'lib/modules', k))
+        open(os.path.join(root, 'lib/modules', k, 'vmlinuz'), 'w').close()
+        if k in with_entry:
+            open(os.path.join(entries, f'schema-{k}.conf'), 'w').write(stock)
+    env_file = os.path.join(root, 'grubenv')
+    open(env_file, 'w').write(f'saved_entry={saved}\n' if saved else '')
+    with open(os.path.join(bind, 'grub2-editenv'), 'w') as f:
+        f.write('#!/bin/sh\ncase "$*" in *" set "*) echo "$3" > ' + env_file + ';; *list*) cat ' + env_file + ';; esac\n')
+    spec = open(os.path.join(REPO, 'schema-init.spec')).read()
+    block = spec.split('\n%posttrans\n')[1].split('\nfi\n')[0] + '\nfi\n'
+    for a, b in (('%{_sysconfdir}/schema-init', conf_root), ('%{_prefix}/lib/kernel/install.d/99-schema-init.install', f'sh {HOOK}'),
+                 ('%%', '%'), ('/lib/modules', os.path.join(root, 'lib/modules')), ('/boot/', boot + '/')):
+        block = block.replace(a, b)
+    env = dict(os.environ, PATH=bind + os.pathsep + os.environ['PATH'], KERNEL_INSTALL_BOOT_ROOT=boot,
+               KERNEL_INSTALL_ENTRY_TOKEN=TOKEN, SCHEMA_INIT_CONF_ROOT=conf_root, SCHEMA_INIT_BIN='/usr/bin/schema-init',
+               SCHEMA_INIT_SYSFS=os.path.join(root, 'sys'), SCHEMA_INIT_MODULES=os.path.join(root, 'lib/modules'),
+               SCHEMA_INIT_PROC_CMDLINE=os.path.join(root, 'proc-cmdline'), SCHEMA_INIT_RUNNING_KERNEL='7.0.1-200.fc44.x86_64',
+               SCHEMA_INIT_STATE_DIR=os.path.join(root, 'var/lib/schema-init'))
+    r = subprocess.run(['sh', '-c', block], env=env, capture_output=True, text=True)
+    made = all(os.path.isfile(os.path.join(entries, f'schema-{k}.conf')) for k in kernels)
+    return open(env_file).read().strip(), made and r.returncode == 0, r.stderr
+
+
+def test_posttrans_keeps_the_default():
+    # Fedora 44 -> 45, 2026-12-21: F44 had the higher kernel, and this loop took the default back to it
+    old, new = '7.3.10-200.fc44.x86_64', '7.3.9-300.fc45.x86_64'
+    got, ok, err = posttrans(f'schema-{new}', [old, new], [old, new])
+    check('posttrans: a default on a schema entry stays, whatever its version', got == f'saved_entry=schema-{new}' and ok, got + err)
+    got, ok, err = posttrans(f'schema-{new}', [old, new], [new])
+    check('posttrans: a missing entry is still made, the default stays', got == f'saved_entry=schema-{new}' and ok, got + err)
+    for what, saved in (('none', ''), ('a stock entry', f'{TOKEN}-{new}'), ('a missing entry', 'schema-7.0.0-1.x86_64')):
+        got, ok, err = posttrans(saved, [old, new], [])
+        check(f'posttrans: default was {what}: the newest schema entry', got == f'saved_entry=schema-{old}' and ok, got + err)
+
+
 def main():
     print('schema-init kernel-install hook tests\n')
     for fn in (test_add_full, test_no_marker_leaves_default, test_no_default_knob, test_no_extras,
@@ -597,7 +638,8 @@ def main():
                test_remove_clears_held, test_marker_gate_never_picks_stock,
                test_hold_respects_pin_and_no_default, test_promote_needs_the_file_without_nvidia_loaded,
                test_promote_never_steps_back, test_remove_does_not_default_to_held,
-               test_multidevice_root_left_alone, test_dracut_shim):
+               test_multidevice_root_left_alone, test_dracut_shim,
+               test_posttrans_keeps_the_default):
         print(fn.__name__)
         fn()
         print()
