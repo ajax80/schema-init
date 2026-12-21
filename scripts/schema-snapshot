@@ -355,6 +355,9 @@ cmd_arm() {
     die "not armed: GRUB can't save its counter to a file on btrfs, and this grub2-editenv adds no env_block; update grub2-tools"
   fi
   grub2-editenv "$GRUBENV" set boot_success=0
+  if [ "$fs" = btrfs ] && ! grep -aq '^env_block=.' "$GRUBENV"; then
+    die "not armed: GRUB lost env_block before setting the boot counter"
+  fi
   # last: this is what arms it
   grub2-editenv "$GRUBENV" set boot_counter="$n"
   if [ "$named" = 1 ]; then

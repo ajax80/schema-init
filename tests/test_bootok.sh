@@ -30,7 +30,7 @@ chmod 755 "$T/bin/"*
 run() {
     rm -f "$T/editenv" "$T/rc" "$T/err" "$T/ctl" "$T/order" "$T/unconfirmed" "$T/bootok.err"
     unshare -r --map-auto -p -f -m --mount-proc env -i PATH="$T/bin:$PATH" T="$T" BOOTOK="$BOOTOK" PROCS="$*" CTL_RC="${CTL_RC:-0}" \
-        SCHEMA_UPGRADE_DIR="$T/upg" SCHEMA_UPGRADE_VERDICT="$T/verdict" SCHEMA_UPGRADE_TTY="$T/tty" SCHEMA_UPGRADE_FLAG="$T/unconfirmed" SCHEMA_SNAP_LOCK="$T/lock" \
+        SCHEMA_UPGRADE_DIR="$T/upg" SCHEMA_UPGRADE_VERDICT="$T/verdict" SCHEMA_UPGRADE_OPENVT=/bin/true SCHEMA_UPGRADE_TTY="$T/tty" SCHEMA_UPGRADE_FLAG="$T/unconfirmed" SCHEMA_SNAP_LOCK="$T/lock" \
         SCHEMA_BOOTOK_TIMEOUT=4 SCHEMA_GRUBENV="$T/grubenv" SCHEMA_LOGIN_DEFS="$T/login.defs" sh -c '
         mount -t tmpfs tmpfs /dev/dri || exit 1
         : > /dev/dri/card0

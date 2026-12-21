@@ -376,7 +376,20 @@ try:
         restore()
     print("  ok  declined transaction and spent boot cancellation")
 
-    b.stub("grub2-editenv", """case "$2" in
+    b.stub("unshare", """test "$1 $2 $3" = "-m --propagation private" || exit 1
+shift 3
+export PRIVATE=1
+exec "$@" """)
+    b.stub("mount", """test ! -f "$R/bind-failure" || exit 1
+test "$PRIVATE $1 $2 $3" = "1 --bind $R/top/system/boot/grub2 $R/boot/grub2" || exit 1
+echo "$2/grubenv" > "$R/bound" """)
+    b.stub("grub2-editenv", """if test "$1" = -; then
+    test "$PRIVATE" = 1 || exit 1
+    set -- "$(cat "$R/bound")" "$2" "$3"
+elif test "$1" != "$R/boot/grub2/grubenv" && test "$2" != list; then
+    sed -i '/^env_block=/d' "$1"
+fi
+case "$2" in
 list) cat "$1"
 if test -f "$R/cut" && test "$(cat "$R/cut")" = 0 && grep -q '^intent=' "$R/var/lib/schema-upgrade/run"; then kill -9 "$PPID"; fi;;
 set|unset) test ! -e "$R/ignore" || exit 0
@@ -423,6 +436,24 @@ esac""")
     def decide(*args, success=True):
         return stage(*args, answers="y\n", success=success)
 
+    for separate in (True, False):
+        env = recovery(True, separate)
+        cfg = root / "boot/efi/EFI/fedora/grub.cfg"
+        cfg.write_text(cfg.read_text().replace("--fs-uuid", "--root-dev-only --fs-uuid"))
+        out = stage("status", success=True)
+        assert "Target: Fedora 46" in out and "Phase: snapshot" in out
+        cfg.write_text(cfg.read_text().replace("--root-dev-only", "--unknown"))
+        decide("--retry", success=False)
+        assert not (root / "writes").exists()
+    env = recovery(True)
+    b.put("/bind-failure", "")
+    decide("--retry", success=False)
+    assert not (root / "writes").exists() and "intent=" not in state.read_text()
+    (root / "bind-failure").unlink()
+    env.write_text(env.read_text().replace("env_block=512+1", ""))
+    assert "env_block" in stage("status")
+    decide("--retry", success=False)
+    assert not (root / "writes").exists()
     for args in (("--keep",), ("--rollback",), ("--retry",), ("--finish",), ("--rollback", "--for-good")):
         for point in (0, 1, 2):
             env = recovery(args[0] == "--retry" or len(args) == 2)
@@ -454,7 +485,7 @@ esac""")
     for separate in (True, False):
         env = recovery(True, separate)
         decide("--retry")
-        assert "boot_counter=2" in env.read_text()
+        assert "boot_counter=2" in env.read_text() and "env_block=512+1" in env.read_text()
         if not separate:
             assert (root / "boot/grub2/grubenv").read_text() == "stale"
         for cutpoint in range(1, 4):

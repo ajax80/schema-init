@@ -80,6 +80,36 @@ boot_on() {
     exit 0
 }
 
+select_upgrade_kernel() {
+    kernel=$(val run kernel)
+    case "$kernel" in ""|*[!a-zA-Z0-9._+-]*) return 1 ;; esac
+    entries=${SCHEMA_INIT_GRUB_ENTRIES:-/boot/loader/entries}
+    held=${SCHEMA_INIT_STATE_DIR:-/var/lib/schema-init}/held-kernel
+    entry=schema-$kernel
+    if [ ! -f "$entries/$entry.conf" ]; then
+        [ ! -e "${SCHEMA_INIT_CONF_ROOT:-/etc/schema-init}/boot-default" ] || return 1
+        entry=
+        for file in "$entries"/*-"$kernel".conf; do
+            [ -f "$file" ] || continue
+            case "${file##*/}" in schema-*|*rescue*) continue ;; esac
+            [ -z "$entry" ] || return 1
+            entry=${file##*/}
+            entry=${entry%.conf}
+        done
+        [ -n "$entry" ] || return 1
+    fi
+    file=$entries/$entry.conf
+    [ "$(sed -n 's|^linux[[:space:]].*/vmlinuz-\([^[:space:]]*\).*|\1|p' "$file")" = "$kernel" ] &&
+        grep -Eq '^options([[:space:]]+[^[:space:]]+)*[[:space:]]+init=([^[:space:]]*/)?schema-init([[:space:]]|$)' "$file" || return 1
+    grub2-editenv - set "saved_entry=$entry" || return 1
+    env_after=$(grub2-editenv - list) || return 1
+    [ "$(printf '%s\n' "$env_after" | sed -n 's/^saved_entry=//p')" = "$entry" ] || return 1
+    if [ -f "$held" ] && [ "$(cat "$held")" = "$kernel" ]; then
+        rm -f "$held" || return 1
+    fi
+    say "next boot uses $entry"
+}
+
 # read before running: both updaters may delete their state when done
 after=reboot
 rc=0
@@ -151,7 +181,14 @@ case "${target%/}" in
     }
     if [ "$upgrade" = 1 ]; then
         s=ok; [ "$rc" = 0 ] || s=failed
-        record $s "$rc" || say "cannot record how the upgrade ended"
+        if record "$s" "$rc"; then
+            was=$s
+        else
+            say "cannot record how the upgrade ended"
+        fi
+    fi
+    if [ -n "$upgrade" ] && [ "$was" = ok ]; then
+        select_upgrade_kernel || say "cannot verify the default kernel $(val run kernel) and its hold; guard remains armed"
     fi ;;
 *)
     say "/system-update -> $target is no updater we know; removed, booting on"

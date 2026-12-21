@@ -655,11 +655,13 @@ def boot_environment(volume, original, snapshot):
     configs = list((base / "boot/efi/EFI").glob("*/grub.cfg"))
     require(configs, "cannot find the ESP GRUB stub")
     disk = command("findmnt", "-nro", "UUID", "-T", str(boot))
+    searches = (["search --no-floppy --fs-uuid --set=dev " + disk],
+                ["search --no-floppy --root-dev-only --fs-uuid --set=dev " + disk])
     for cfg in configs:
         lines = [line.strip() for line in cfg.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
         require(disk and lines and lines[-1] == "configfile $prefix/grub.cfg"
                 and [line for line in lines if line.startswith("set prefix=")] == ["set prefix=($dev)" + prefix]
-                and [line for line in lines if line.startswith("search ")] == ["search --no-floppy --fs-uuid --set=dev " + disk]
+                and [line for line in lines if line.startswith("search ")] in searches
                 and all(line.startswith(("search ", "set prefix=", "export ", "set root=")) for line in lines[:-1]),
                 f"cannot verify GRUB location from {cfg}")
     path = boot / "grub2/grubenv"
@@ -669,16 +671,28 @@ def boot_environment(volume, original, snapshot):
     return path
 
 
+def edit_environment(path, *args):
+    if path == grubenv:
+        return command("grub2-editenv", str(path), *args)
+    require(grubenv.parent.resolve() == grubenv.parent and grubenv.parent.is_dir(),
+            "cannot bind the original GRUB directory")
+    return command("unshare", "-m", "--propagation", "private", "sh", "-ec",
+                   'mount --bind "$1" "$2"; shift 2; exec grub2-editenv - "$@"',
+                   "schema-upgrade", str(path.parent), str(grubenv.parent), *args)
+
+
 def environment(path):
-    env = dict(line.split("=", 1) for line in command("grub2-editenv", str(path), "list").splitlines() if "=" in line)
+    env = dict(line.split("=", 1) for line in edit_environment(path, "list").splitlines() if "=" in line)
     require(not env.get("next_entry"), "another one-shot boot is pending")
-    require(env.get("saved_entry") and (is_mount("/boot") or env.get("env_block")), "unknown GRUB layout")
+    require(is_mount("/boot") or env.get("env_block"),
+            "Next boot unknown. GRUB has no env_block on btrfs, so it cannot count failed boots or guarantee fallback.")
+    require(env.get("saved_entry"), "GRUB has no saved default")
     return env
 
 
 def change(path, key, value=None):
     args = ("unset", key) if value is None else ("set", key + "=" + value)
-    command("grub2-editenv", str(path), *args)
+    edit_environment(path, *args)
     require(environment(path).get(key) == value, f"GRUB did not persist {key}")
 
 
@@ -720,7 +734,8 @@ def recover(a, volume):
     local = record(directory / "run")
     status = a.cmd == "status"
     if status:
-        print("Fedora", local["target"], local["phase"])
+        print("Target: Fedora", local["target"])
+        print("Phase:", local["phase"])
         if local["phase"] == "kept":
             print("Accepted without confirmation.")
         verdict = Path(__file__).with_name("schema-upgrade-verdict") if ROOT else "/usr/libexec/schema-init/schema-upgrade-verdict"

@@ -67,7 +67,7 @@ notice() {
         ! grep -q '^next_entry=.' <<< "$env" &&
         grep -qx 'boot_success=0' <<< "$env" &&
         grep -Eq '^boot_counter=(-1|0|1)$' <<< "$env" &&
-        grep -q '^schema_fallback_id=.' <<< "$env" && next="Next boot is the fallback snapshot." ;;
+        grep -q '^schema_fallback_id=.' <<< "$env" && next="A restart will boot the fallback snapshot." ;;
     *) return ;;
   esac
   printf '%s\n%s\n%s\n' "$reason" "$next" "$choices" > "$FLAG"
@@ -139,8 +139,19 @@ while [ "$waited" -lt "$TIMEOUT" ]; do
   waited=$((waited + 2))
 done
 
-if [ -e "$RUN" ] && [ "$("$VERDICT" 2>/dev/null)" = good ]; then
-  notice "unconfirmed the install finished but the desktop did not start"
+if [ -e "$RUN" ]; then
+  v="$("$VERDICT" 2>/dev/null)"
+  case "$v" in
+    good) v="unconfirmed the install finished but the desktop did not start" ;;
+    none|clean) v="" ;;
+    snapshot|unconfirmed*) ;;
+    *) v="unconfirmed the upgrade's record can't be judged" ;;
+  esac
+  if [ -n "$v" ]; then
+    notice "$v"
+    "${SCHEMA_UPGRADE_OPENVT:-openvt}" -s -- cat "$FLAG" ||
+      echo "schema-bootok: could not switch to a text console. See $FLAG" >&2
+  fi
 fi
 echo "schema-bootok: no login user's session (their compositor, or an X server plus their session shell) holding the GPU after ${TIMEOUT}s; boot_success left 0 (fallback stays armed)" >&2
 exit 1

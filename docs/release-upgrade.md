@@ -58,7 +58,12 @@ transaction stays on disk. If the offline state file is empty, check
 Run `schema-upgrade status` to check the evidence again. It cannot confirm the
 upgrade. Automatic confirmation requires the expected transaction, release,
 kernel and a working desktop. Check tty1 or the desktop notice if confirmation
-fails. On the fallback snapshot, /home shows the earlier files. Newer files
+fails. If the desktop times out, the notice is repeated on a fresh text console.
+After a successful install the updater selects the recorded kernel, even if an
+older release has a higher kernel version. It clears a matching kernel hold
+only after verifying the saved boot entry.
+
+On the fallback snapshot, /home shows the earlier files. Newer files
 remain on the original home subvolume. Save changes from both before deleting
 either copy.
 
