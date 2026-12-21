@@ -628,6 +628,22 @@ rm "$T/fx/bootok"
 v --arming
 expect 1 good-guard
 has "[FAIL] 09_schema_fallback is not live" || fail "good-guard: guard not judged"
+# --arming=ENTRY judges that entry, not the newest one or what a finished guard left behind
+entry schema-good-20260901 schema-good-20260901
+v --arming
+has "guard fallback schema-good-20260915" || fail "arming newest: not judged"
+v --arming=schema-good-20260901
+has "guard fallback schema-good-20260901" || fail "arming=: not judged"
+has "guard fallback schema-good-20260915" && fail "arming=: judged the newest as the fallback"
+printf 'saved_entry=m-7.2.11\nschema_fallback_id=schema-snap-gone\n' > "$T/grubenv"
+v --arming=schema-good-20260901
+has "schema-snap-gone" && fail "arming=: judged the stale id"
+v --arming=nope
+expect 1 arming-missing
+has "schema_fallback_id=nope names no boot entry" || fail "arming-missing: line"
+v --arming=
+expect 64 arming-empty
+rm "$T/bls/schema-good-20260901.conf"
 printf 'saved_entry=m-7.2.11\nboot_counter=2\n' > "$T/grubenv"
 v
 expect 1 good-armed

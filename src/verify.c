@@ -837,7 +837,18 @@ int verify_run(const verify_opts_t *o, FILE *out) {
         if (!c.cfg) unreadable(&c, "GRUB config", o->grubcfg, c.cfg_err);
         else if (dk) emit(&c, T_UNRES, "%s: which default= its header sets could not be told", o->grubcfg);
         else if (strcmp(dflt, "${saved_entry}")) emit(&c, T_NOTE, "%s sets default=\"%s\", not saved_entry", o->grubcfg, dflt);
-        nbrc = nextboot_resolve(c.env + c.ncfg, c.nenv - c.ncfg, c.ents, c.nents, dk ? NULL : dflt, c.cut || c.posbad, &nb);
+        grubenv_t *env = c.env + c.ncfg;
+        int nenv = c.nenv - c.ncfg;
+        /* the last one counts. nb may point into it, so it outlives this block */
+        static grubenv_t armenv[MAXENV + 1];
+        if (o->arming_id) {
+            memcpy(armenv, env, (size_t)nenv * sizeof *env);
+            snprintf(armenv[nenv][0], sizeof armenv[nenv][0], "schema_fallback_id");
+            snprintf(armenv[nenv][1], sizeof armenv[nenv][1], "%s", o->arming_id);
+            env = armenv;
+            nenv++;
+        }
+        nbrc = nextboot_resolve(env, nenv, c.ents, c.nents, dk ? NULL : dflt, c.cut || c.posbad, &nb);
         act = ent_index(&c, nb.actual);
         nor = ent_index(&c, nb.normal);
         int act_tied = tied(&c, "actual next boot", act, T_UNRES), nor_tied = nor != act && tied(&c, "normal default", nor, T_UNRES);

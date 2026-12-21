@@ -308,7 +308,7 @@ static void usage(FILE *out) {
         "                         pressure episodes, oldest first; <t> is an epoch\n"
         "                         or HH:MM today. Read from shared memory; root sees\n"
         "                         full command lines\n"
-        "  verify [--quiet] [--accept] [--arming]\n"
+        "  verify [--quiet] [--accept] [--arming[=ENTRY]]\n"
         "                         before a reboot: would the next boot come back, and\n"
         "                         would the way back work? Checks the boot entry GRUB\n"
         "                         picks next, its services against the last good\n"
@@ -318,7 +318,8 @@ static void usage(FILE *out) {
         "                         3 unresolved, 64 usage. --quiet: findings and the\n"
         "                         result only; --accept: accept the current CHANGE\n"
         "                         set (refused while anything FAILs); --arming:\n"
-        "                         judge the guard as if armed (schema-snapshot arm)\n"
+        "                         judge the guard as if armed (schema-snapshot arm),\n"
+        "                         with ENTRY as its fallback\n"
         "  verify --write-baseline [--wait-settled <secs>]\n"
         "                         save what this boot runs (the running binary's\n"
         "                         --check) as the baseline the next boot is diffed\n"
@@ -721,10 +722,11 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--quiet")) vo.quiet = 1;
             else if (!strcmp(argv[i], "--accept")) vo.accept = 1;
             else if (!strcmp(argv[i], "--arming")) vo.arming = 1;
+            else if (!strncmp(argv[i], "--arming=", 9) && argv[i][9]) vo.arming = 1, vo.arming_id = argv[i] + 9;
             else bad = 1;
         }
         if (bad) {
-            fprintf(stderr, "usage: schema-ctl verify [--quiet] [--accept] [--arming]\n"
+            fprintf(stderr, "usage: schema-ctl verify [--quiet] [--accept] [--arming[=ENTRY]]\n"
                             "       schema-ctl verify --write-baseline [--wait-settled <secs>]\n");
             /* not 1: a gate reads 1 as a FAIL */
             return EX_USAGE;

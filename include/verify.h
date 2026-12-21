@@ -8,6 +8,7 @@
  * inspect: a stand-in for root_inspect's mount+chroot child (tests only) */
 typedef struct {
     int quiet, accept, arming;
+    const char *arming_id; /* the entry about to be armed; NULL: what grubenv names, else the newest */
     const char *state_dir, *grubenv, *bls_dir, *grubcfg, *fstab, *kmsg_path, *devdir;
     const char *esp, *cmdline_txt, *pi_init, *inspect;
     const char *envblock_dev; /* NULL: the device holding grubenv */
