@@ -185,6 +185,13 @@ for r in "" "id=r1" "id=r1\nmanifest=$SUM" "id=r1\nmanifest=$SUM\nstate=sta" "st
     upg armed; printf "$r" > "$T/upg/result"; run
     ok "upgrade: a damaged result ($(printf "$r" | tr '\n' ' ' | cut -c1-9)...) is not a licence to run again" '! ran && nolink && ! boots && [ $rc = 0 ]'
 done
+# and it doesn't show that the upgrade had its turn, so another transaction isn't a repair yet
+for r in "" "id=r1" "id=r1\nmanifest=$OTHER\nstate=sta" "state=started" "id=r1\nstate=failed"; do
+    upg armed $OTHER; printf "$r" > "$T/upg/result"; run
+    ok "upgrade: a damaged result ($(printf "$r" | tr '\n' ' ' | cut -c1-9)...) doesn't let another transaction in" '! ran && nolink && ! boots && [ $rc = 0 ]'
+done
+upg armed $OTHER; : > "$T/upg/result"; run; dnf_link; run
+ok "upgrade: once that is recorded, a repair runs" 'ran && boots && grep -qx state=interrupted "$T/upg/result"'
 # nor is a damaged run: only what it names, whole, may be installed
 for k in phase id manifest; do
     upg armed; sed -i "/^$k=/d" "$T/upg/run"; run

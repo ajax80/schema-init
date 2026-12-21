@@ -107,7 +107,7 @@ case "${target%/}" in
             was=damaged
             case "$(val result state)" in
             started|interrupted|ok|failed|refused)
-                if [ -n "$(val result id)" ]; then
+                if [ -n "$(val result id)" ] && [ -n "$(val result manifest)" ]; then
                     was=
                     [ "$(val result id)" != "$(val run id)" ] || was=$(val result state)
                 fi ;;
@@ -121,8 +121,9 @@ case "${target%/}" in
             boot_on "$UPG/run is damaged; nothing installed. Without a pending upgrade, delete it"
         fi
         sum=$(sha256sum < "${target%/}/transaction.json" 2>/dev/null | cut -d' ' -f1)
-        # the upgrade had its turn: another transaction is the user's own, a repair say
-        [ -z "$was" ] || [ -z "$sum" ] || [ "$sum" = "$agreed" ] || upgrade=
+        # the upgrade had its turn: another transaction is the user's own, a repair say.
+        # A damaged result doesn't show that it had
+        [ -z "$was" ] || [ "$was" = damaged ] || [ -z "$sum" ] || [ "$sum" = "$agreed" ] || upgrade=
     fi
     if [ -n "$upgrade" ]; then
         case "$was" in
