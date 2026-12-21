@@ -66,8 +66,8 @@ unsplash() { [ -z "$shown" ] || timeout 10 "$P" quit; }
 # sh and key=value: python may be half replaced here
 val() { sed -n "s/^$2=//p" "$UPG/$1" 2>/dev/null | head -1; }
 record() {
-    { printf 'id=%s\nmanifest=%s\nstate=%s\n' "$(val run id)" "$(val run manifest)" "$1"
-      [ -z "$2" ] || echo "exit=$2"; } > "$UPG/result.new" &&
+    { printf 'id=%s\nmanifest=%s\nstate=%s\n' "$(val run id)" "$(val run manifest)" "$1" &&
+      { [ -z "$2" ] || echo "exit=$2"; }; } > "$UPG/result.new" &&
         sync "$UPG/result.new" && mv "$UPG/result.new" "$UPG/result" && sync "$UPG"
 } 2>/dev/null
 # the link goes and the boot carries on, without a reboot
@@ -97,14 +97,19 @@ case "${target%/}" in
     if [ -n "$upgrade" ]; then
         was=
         [ "$(val result id)" != "$(val run id)" ] || was=$(val result state)
+        sum=$(sha256sum < "${target%/}/transaction.json" 2>/dev/null | cut -d' ' -f1)
+        # the upgrade had its turn: another transaction is the user's own, a repair say
+        [ -z "$was" ] || [ -z "$sum" ] || [ "$sum" = "$(val run manifest)" ] || upgrade=
+    fi
+    if [ -n "$upgrade" ]; then
         case "$was" in
         started|interrupted)
             record interrupted
             boot_on "the upgrade was cut off while it installed; not running it again" ;;
         ok|failed)
+            say "the upgrade already ran ($was); not running it again"
             upgrade=skip ;;
         *)
-            sum=$(sha256sum < "${target%/}/transaction.json" 2>/dev/null | cut -d' ' -f1)
             if [ -z "$sum" ] || [ "$sum" != "$(val run manifest)" ]; then
                 record refused
                 upgrade=skip rc=1

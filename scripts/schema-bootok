@@ -55,7 +55,7 @@ desktop_up() {
 # A half-installed release can still reach the desktop. While one is pending (#701)
 # the boot is good only if its record says so; no answer is not a yes.
 upgrade_allows() {
-  local v
+  v=""
   v="$("$VERDICT" 2>/dev/null)"
   case "$v" in
     none|clean|good) ;;
@@ -69,27 +69,26 @@ upgrade_allows() {
       echo "schema-bootok: the upgrade is not confirmed: $(cat "$FLAG"); fallback stays armed" >&2
       exit 1 ;;
   esac
-  [ "$v" = good ]
 }
 
-# later boots, with later kernels, are no longer this upgrade's business
-close_run() {
-  sed 's/^phase=.*/phase=confirmed/' "$RUN" > "$RUN.new" && sync "$RUN.new" && mv "$RUN.new" "$RUN" ||
-    echo "schema-bootok: cannot close the upgrade's record $RUN" >&2
-}
+guard() { grub2-editenv "$GRUBENV" list 2>/dev/null | grep -E '^(boot_counter|schema_fallback_id)='; }
+guard_was="$(guard)"
 
 waited=0
 while [ "$waited" -lt "$TIMEOUT" ]; do
   if desktop_up; then
-    upgraded=0
-    upgrade_allows && [ -e "$RUN" ] && upgraded=1
+    upgrade_allows
     # not at the same time as schema-snapshot arm. Without the lock, write all the
     # same: a good boot left unmarked rolls back
     { exec 9>"$LOCK" && flock -w 60 9; } 2>/dev/null || echo "schema-bootok: no lock on $LOCK" >&2
-    grub2-editenv "$GRUBENV" set boot_success=1
-    grub2-editenv "$GRUBENV" unset boot_counter 2>/dev/null || true
+    if [ "$(guard)" = "$guard_was" ]; then
+      grub2-editenv "$GRUBENV" set boot_success=1
+      grub2-editenv "$GRUBENV" unset boot_counter 2>/dev/null || true
+    else
+      echo "schema-bootok: a guard was armed for the next boot meanwhile; left alone"
+    fi
     exec 9>&-
-    [ "$upgraded" = 0 ] || close_run
+    [ "$v" != good ] || "$VERDICT" --close >/dev/null
     # after the guard is disarmed: this has no timeout of its own, the unit's could kill it
     schema-ctl verify --write-baseline || echo "schema-bootok: baseline not written" >&2
     echo "schema-bootok: desktop confirmed after ${waited}s; boot marked good"

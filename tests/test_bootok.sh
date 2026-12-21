@@ -19,7 +19,7 @@ chmod 755 "$T/bin"
 for n in kwin_wayland gnome-shell cinnamon Xorg X kwin_x11 plasmashell lightdm-greeter; do
     printf '#!/bin/sh\n[ "$CARD" = 1 ] && exec 3</dev/dri/card0\nwhile :; do sleep 1; done\n' > "$T/bin/$n"
 done
-printf '#!/bin/sh\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" > "$T/bin/grub2-editenv"
+printf '#!/bin/sh\n[ "$2" = list ] && { cat "%s/envlist" 2>/dev/null; exit; }\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" "$T" > "$T/bin/grub2-editenv"
 # pinned, so the host's login.defs can't move 990/1000 across the line
 printf 'UID_MIN 1000\nUID_MIN 500\nUID_MAX 60000\n' > "$T/login.defs"
 printf '#!/bin/sh\necho "$@" >> "%s/ctl"\necho ctl >> "%s/order"\nexit "${CTL_RC:-0}"\n' "$T" "$T" > "$T/bin/schema-ctl"
@@ -92,18 +92,18 @@ CTL_RC=1 run kwin_wayland:1000:1
 
 # a release upgrade is pending (#701): its verdict decides, not the desktop alone
 mkdir "$T/upg"
-verdict() { printf 'id=r1\nphase=armed\ntarget=46\n' > "$T/upg/run"; printf '#!/bin/sh\necho "%s"\n' "$1" > "$T/verdict"; chmod 755 "$T/verdict"; }
+verdict() { printf 'id=r1\nphase=armed\ntarget=46\n' > "$T/upg/run"; printf '#!/bin/sh\n[ "$1" = --close ] && echo closed > "%s/closed"\necho "%s"\n' "$T" "$1" > "$T/verdict"; rm -f "$T/closed"; chmod 755 "$T/verdict"; }
 bad() { echo "FAIL: $*: rc=$(cat "$T/rc"), $(cat "$T/bootok.err")"; fail=1; }
 marked() { grep -q 'set boot_success=1' "$T/editenv" 2>/dev/null && grep -q 'unset boot_counter' "$T/editenv" && [ -e "$T/ctl" ] && [ "$(cat "$T/rc")" = 0 ]; }
 untouched() { [ ! -e "$T/editenv" ] && [ ! -e "$T/ctl" ]; }
 for v in none clean; do
     verdict $v; run kwin_wayland:1000:1
-    marked && grep -qx phase=armed "$T/upg/run" || bad "verdict $v"
+    marked && [ ! -e "$T/closed" ] || bad "verdict $v"
 done
 verdict good; run kwin_wayland:1000:1
-marked && [ "$(cat "$T/upg/run")" = "$(printf 'id=r1\nphase=confirmed\ntarget=46')" ] || bad "verdict good: run is $(cat "$T/upg/run")"
+marked && [ -e "$T/closed" ] || bad "verdict good"
 verdict good; run kwin_wayland:990:1
-untouched && [ "$(cat "$T/rc")" = 1 ] && grep -qx phase=armed "$T/upg/run" || bad "verdict good, no desktop"
+untouched && [ "$(cat "$T/rc")" = 1 ] && [ ! -e "$T/closed" ] || bad "verdict good, no desktop"
 verdict "unconfirmed the install was cut off"; run kwin_wayland:1000:1
 untouched && [ "$(cat "$T/rc")" = 1 ] && grep -qx "the install was cut off" "$T/unconfirmed" && grep -q "the install was cut off" "$T/bootok.err" || bad "verdict unconfirmed"
 verdict snapshot; run kwin_wayland:1000:1
@@ -120,6 +120,12 @@ marked || bad "no verdict script, no run"
 flock "$T/lock" sh -c 'sleep 2; echo released >> "$1"' x "$T/order.lock" &
 sleep 0.2; t0=$(date +%s%N); run kwin_wayland:1000:1; t1=$(date +%s%N)
 marked && [ $(((t1 - t0) / 1000000)) -ge 1500 ] || bad "did not wait for the lock"
+# a guard armed since bootok started is for the next boot
+printf 'boot_success=0\nboot_counter=1\nschema_fallback_id=a\n' > "$T/envlist"
+run kwin_wayland:1000:1; marked || bad "the guard this boot is under"
+flock "$T/lock" sh -c 'sleep 2; printf "boot_success=0\nboot_counter=3\nschema_fallback_id=b\n" > "$1"' x "$T/envlist" &
+sleep 0.2; run kwin_wayland:1000:1
+[ ! -e "$T/editenv" ] && [ -e "$T/ctl" ] && [ "$(cat "$T/rc")" = 0 ] || bad "disarmed a guard armed meanwhile"
 
 [ $fail -eq 0 ] && echo "PASS: schema-bootok counts only a login user's session (Wayland or X11)"
 exit $fail

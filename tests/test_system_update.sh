@@ -29,7 +29,7 @@ run() {
     SCHEMA_PK_OFFLINE="$T/pk" SCHEMA_PK_ACTION="$T/action" SCHEMA_PK_RESULTS="$T/results" SCHEMA_DNF5="$T/dnf5" \
     SCHEMA_DNF5_STATE="$T/libdnf5/offline/offline-transaction-state.toml" \
     SCHEMA_REBOOT="$T/reboot" SCHEMA_POWEROFF="$T/poweroff" SCHEMA_SYSUPD_HOLD="echo held >> $T/calls" \
-        sh scripts/schema-system-update > "$T/out" 2>&1 && rc=0 || rc=$?
+        ${WRAP:-} sh scripts/schema-system-update > "$T/out" 2>&1 && rc=0 || rc=$?
 }
 
 run
@@ -179,6 +179,17 @@ if [ "$(id -u)" != 0 ]; then
     upg armed; chmod 555 "$T/upg"; : > "$T/console"; run
     ok "upgrade: can't be recorded, so not installed; boots on" '! ran && nolink && ! boots && [ $rc = 0 ] && grep -q "record" "$T/console"'
 fi
+# a full disk: the file can be made, the write fails
+printf '#!/bin/sh\ncp "%s/upg/run" "%s/run.keep" && mount -t tmpfs -o size=4k full "%s/upg" && cp "%s/run.keep" "%s/upg/run" || exit 9\nexec "$@"\n' "$T" "$T" "$T" "$T" "$T" > "$T/fulldisk"
+if unshare -rm true 2>/dev/null; then
+    upg armed; WRAP="unshare -rm sh $T/fulldisk" run
+    ok "upgrade: the disk is full, so not installed; boots on" '! ran && nolink && ! boots && [ $rc = 0 ]'
+else echo "  SKIP upgrade: the disk is full (no user namespace)"; fi
+# once the run has its result, another transaction is the user's own (a repair, say)
+for s in started interrupted ok failed refused; do
+    upg armed 0000; old $s; run
+    ok "dnf update after the upgrade ended ($s): as always, record kept" 'ran && boots && grep -qx "state=$s" "$T/upg/result"'
+done
 upg armed; ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"; run
 ok "a Discover update during an upgrade: as always, no record" 'grep -q ^pk "$T/calls" && [ ! -e "$T/upg/result" ] && boots'
 for p in confirmed download; do

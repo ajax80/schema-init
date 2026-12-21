@@ -56,12 +56,20 @@ setup; result odd; want "unknown state" "unconfirmed nothing says how the instal
 setup; printf 'VERSION_ID="45"\n' > "$T/os"; want "old release" "unconfirmed this is still Fedora 45"
 setup; K=k45; want "old kernel" "unconfirmed kernel k45 is running, not k46"
 
+# --close: a good upgrade is over, so a later kernel is not judged by it
+setup; sum=$(grep -v ^phase= "$T/upg/run")
+got=$(PATH=$T/bin:$PATH sh scripts/schema-upgrade-verdict --close)
+[ "$got" = good ] && grep -qx phase=confirmed "$T/upg/run" && [ "$(grep -v ^phase= "$T/upg/run")" = "$sum" ] || { echo "FAIL: --close, good: '$got', $(cat "$T/upg/run")"; rc=1; }
+K=k47; want "closed, later kernel" none
+setup; result started; PATH=$T/bin:$PATH sh scripts/schema-upgrade-verdict --close > /dev/null
+grep -qx phase=armed "$T/upg/run" || { echo "FAIL: --close closed an unconfirmed run"; rc=1; }
+
 # services/schema-verify-baseline.svc: its sh -c line, with schema-ctl stubbed
 line=$(sed -n 's/^args=//p' services/schema-verify-baseline.svc | sed -n 2p)
 printf '#!/bin/sh\n[ "$1" = status ] && [ "$2" != "$RUNNING" ] && exit 1\n[ "$1" = verify ] && echo "$*" >> "%s/ctl"\nexit 0\n' "$T" > "$T/bin/schema-ctl"
 chmod 755 "$T/bin/schema-ctl"
 base() { # $1 verdict, $2 wrote or not
-    rm -f "$T/ctl"; printf '#!/bin/sh\necho "%s"\n' "$1" > "$T/verdict"; chmod 755 "$T/verdict"
+    rm -f "$T/ctl"; printf '#!/bin/sh\necho "$1" > "%s/how"\necho "%s"\n' "$T" "$1" > "$T/verdict"; chmod 755 "$T/verdict"
     PATH=$T/bin:$PATH SCHEMA_UPGRADE_VERDICT=${3:-$T/verdict} sh -c "$line"; r=$?
     got=not; [ "$(cat "$T/ctl" 2>/dev/null)" != "verify --write-baseline --wait-settled 60" ] || got=wrote
     [ $got = "$2" ] && [ $r = 0 ] || { echo "FAIL: baseline service, '$1': $got (exit $r), want $2"; rc=1; }
@@ -69,7 +77,10 @@ base() { # $1 verdict, $2 wrote or not
 for v in none clean good; do base $v wrote; done
 base snapshot not
 base "unconfirmed the install was cut off" not
-base none wrote /nonexistent
+[ "$(cat "$T/how")" = --close ] || { echo "FAIL: baseline service does not close the run"; rc=1; }
+# no answer is a yes only without a run
+base "" not; base nonsense not; base none not /nonexistent
+rm "$T/upg/run"; base none wrote /nonexistent
 RUNNING=schema-bootok; export RUNNING; base none not
 
 [ $rc = 0 ] && echo "upgrade_verdict: ok"

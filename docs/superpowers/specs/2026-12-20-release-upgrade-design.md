@@ -157,7 +157,8 @@ Anything saved after that is still on the disk, but not in that system.
   power cut, say). It never runs the transaction again: it records `interrupted`,
   removes the link and boots on, with the guard still armed.
 
-Updates that aren't part of a run go through as they do today.
+Updates that aren't part of a run go through as they do today. So does any other
+transaction once the run has its result, a repair for instance.
 
 ## When a boot counts as good
 

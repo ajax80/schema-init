@@ -5,6 +5,7 @@
 #   good                  it finished: right release, right kernel
 #   snapshot              this is the snapshot, after a fallback
 #   unconfirmed <reason>  anything else, missing evidence included
+# --close: after "good" it also ends the run, so later kernels are not judged by it.
 # schema-upgrade writes DIR/run, schema-system-update DIR/result. sh and sed only:
 # after a cut-off install python may not run.
 DIR=${SCHEMA_UPGRADE_DIR:-/var/lib/schema-upgrade}
@@ -61,4 +62,8 @@ release=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$OSREL" 2>/dev
 [ "$release" = "$target" ] || is "unconfirmed this is still Fedora ${release:-?}"
 running=$(uname -r)
 [ "$running" = "$kernel" ] || is "unconfirmed kernel $running is running, not $kernel"
+if [ "${1:-}" = --close ]; then
+    { sed 's/^phase=.*/phase=confirmed/' "$DIR/run" > "$DIR/run.new" && sync "$DIR/run.new" && mv "$DIR/run.new" "$DIR/run"; } ||
+        echo "schema-upgrade-verdict: cannot close $DIR/run" >&2
+fi
 is good
