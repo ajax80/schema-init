@@ -166,6 +166,7 @@ install: all fonts/schema-10x20.psfu.gz
 		install -m 0644 services/selinux-autorelabel-mark.svc $(SYSCONFDIR)/schema-init/services/selinux-autorelabel-mark.svc
 	install -m 0755 scripts/schema-snapshot $(DESTDIR)$(BINDIR)/schema-snapshot
 	install -m 0755 scripts/schema-upgrade $(DESTDIR)$(BINDIR)/schema-upgrade
+	install -D -m 0755 scripts/schema-upgrade-verdict $(DESTDIR)/usr/libexec/schema-init/schema-upgrade-verdict
 	install -D -m 0755 scripts/schema-recorder-earlyoom $(DESTDIR)/usr/local/bin/schema-recorder-earlyoom
 	install -D -m 0755 scripts/schema-bus-activate $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-bus-activate
 	install -D -m 0755 distros/fedora-installer/migrate/schema-import.py $(DESTDIR)$(PREFIX)/libexec/schema-init/schema-import
@@ -495,6 +496,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_zram_sizes.sh
 	sh tests/test_binfmt_apply.sh
 	sh tests/test_system_update.sh
+	sh tests/test_upgrade_verdict.sh
 	$(CC) $(CFLAGS) tests/test_group_key.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/groupkey && sh tests/test_group_key.sh $(TESTDIR)/groupkey
 	$(CC) $(CFLAGS) tests/test_cap_parse.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/cap-parse && $(TESTDIR)/cap-parse
 	$(CC) $(CFLAGS) tests/test_ambient_caps.c src/caps.c -o $(TESTDIR)/ambient-caps && $(TESTDIR)/ambient-caps

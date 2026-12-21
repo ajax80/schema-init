@@ -92,6 +92,15 @@ With `/boot` on btrfs, GRUB can only count in grubenv's `env_block`, which
 `grub2-editenv` adds at its first write on Fedora 44 and later. Without it
 (`grub2-editenv list | grep env_block`) the guard never fires.
 
+## While a release upgrade is pending
+
+A half-installed release can still show a desktop. So while `/var/lib/schema-upgrade/run`
+describes an open upgrade, `schema-bootok` also asks `schema-upgrade-verdict`. The boot
+is marked good only if the install is recorded as finished and the new release and
+kernel are running. Otherwise it writes nothing, the fallback stays armed, and the
+reason is in `/run/schema-upgrade-unconfirmed`. `schema-verify-baseline.svc` holds back
+its baseline the same way. Without a pending upgrade nothing changes.
+
 ## Tunables / defaults
 
 - `boot_counter` (arm's `N`): **2**. The new entry gets **N−1** boots: GRUB's stock

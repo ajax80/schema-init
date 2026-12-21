@@ -4,6 +4,10 @@ shopt -s nullglob
 
 TIMEOUT="${SCHEMA_BOOTOK_TIMEOUT:-90}"
 GRUBENV="${SCHEMA_GRUBENV:-/boot/grub2/grubenv}"
+RUN="${SCHEMA_UPGRADE_DIR:-/var/lib/schema-upgrade}/run"
+VERDICT="${SCHEMA_UPGRADE_VERDICT:-/usr/libexec/schema-init/schema-upgrade-verdict}"
+FLAG="${SCHEMA_UPGRADE_FLAG:-/run/schema-upgrade-unconfirmed}"
+LOCK="${SCHEMA_SNAP_LOCK:-/run/schema-snapshot.lock}"
 
 # First numeric UID_MIN wins: a duplicate or junk line must not make every
 # comparison below fail and roll back a good boot.
@@ -48,11 +52,44 @@ desktop_up() {
   return 1
 }
 
+# A half-installed release can still reach the desktop. While one is pending (#701)
+# the boot is good only if its record says so; no answer is not a yes.
+upgrade_allows() {
+  local v
+  v="$("$VERDICT" 2>/dev/null)"
+  case "$v" in
+    none|clean|good) ;;
+    snapshot)
+      echo "schema-bootok: running from the snapshot after a failed upgrade; guard left as it is"
+      exit 0 ;;
+    *)
+      [ -e "$RUN" ] || return 0
+      v="${v#unconfirmed}"; v="${v# }"
+      echo "${v:-the upgrade's record can't be judged}" > "$FLAG"
+      echo "schema-bootok: the upgrade is not confirmed: $(cat "$FLAG"); fallback stays armed" >&2
+      exit 1 ;;
+  esac
+  [ "$v" = good ]
+}
+
+# later boots, with later kernels, are no longer this upgrade's business
+close_run() {
+  sed 's/^phase=.*/phase=confirmed/' "$RUN" > "$RUN.new" && sync "$RUN.new" && mv "$RUN.new" "$RUN" ||
+    echo "schema-bootok: cannot close the upgrade's record $RUN" >&2
+}
+
 waited=0
 while [ "$waited" -lt "$TIMEOUT" ]; do
   if desktop_up; then
+    upgraded=0
+    upgrade_allows && [ -e "$RUN" ] && upgraded=1
+    # not at the same time as schema-snapshot arm. Without the lock, write all the
+    # same: a good boot left unmarked rolls back
+    { exec 9>"$LOCK" && flock -w 60 9; } 2>/dev/null || echo "schema-bootok: no lock on $LOCK" >&2
     grub2-editenv "$GRUBENV" set boot_success=1
     grub2-editenv "$GRUBENV" unset boot_counter 2>/dev/null || true
+    exec 9>&-
+    [ "$upgraded" = 0 ] || close_run
     # after the guard is disarmed: this has no timeout of its own, the unit's could kill it
     schema-ctl verify --write-baseline || echo "schema-bootok: baseline not written" >&2
     echo "schema-bootok: desktop confirmed after ${waited}s; boot marked good"
