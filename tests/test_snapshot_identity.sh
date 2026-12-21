@@ -217,6 +217,18 @@ done
 refused "arm --id path"
 for s in $A $B; do there $s || fail "path: $s went"; done
 
+# a pin holds even when grep doesn't work, and matches whole names only
+stub grep 'case "$1" in -*x*) exit 2 ;; esac; exec /bin/grep "$@"'
+setup; pin $A; snap delete $A && fail "grep fails: exited 0"
+there $A || fail "grep fails: pinned snapshot went"
+rm "$T/bin/grep"
+setup; pin $A-more; snap delete $A || fail "longer pin: exit $?: $(all)"
+# two names in one argument
+setup; printf '%s\n' $A $B > "$T/top/schema-snapshot-pins"
+snap unpin "$A
+$B" && fail "two lines: exited 0"
+[ "$(wc -l < "$T/top/schema-snapshot-pins")" = 2 ] || fail "two lines: list changed"
+
 # what is running, or armed, can't be told: nothing goes
 setup; for what in FAIL_FIND FAIL_LIST; do
     export $what=1

@@ -12,6 +12,7 @@ PREFIX_SNAP=schema-snap
 DEV=""
 TOP=""
 CREATING=""
+NL=$'\n'
 
 die() { echo "schema-snapshot: $*" >&2; exit 1; }
 
@@ -53,7 +54,8 @@ read_pins() {
   PINS=""
   [ ! -e "$TOP/schema-snapshot-pins" ] || PINS="$(cat "$TOP/schema-snapshot-pins")" || die "cannot read the pinned snapshots"
 }
-is_pinned() { read_pins; grep -qxF -- "$1" <<< "$PINS"; }
+# no grep: its failure would read as "not pinned"
+is_pinned() { read_pins; case "$NL$PINS$NL" in *"$NL$1$NL"*) return 0 ;; esac; return 1; }
 write_pins() {
   printf '%s\n' "$1" > "$TOP/schema-snapshot-pins.new" && sync "$TOP/schema-snapshot-pins.new" &&
     mv "$TOP/schema-snapshot-pins.new" "$TOP/schema-snapshot-pins" || die "cannot write the pinned snapshots"
@@ -62,18 +64,18 @@ pin() { read_pins; write_pins "${PINS:+$PINS
 }$1"; }
 
 # it ends up in paths handed to rm and btrfs
-check_name() { case "$1" in */*) die "not a snapshot name: $1" ;; "$PREFIX_SNAP-"?*) ;; *) die "not a snapshot: $1" ;; esac; }
+check_name() { case "$1" in */*|*"$NL"*) die "not a snapshot name: $1" ;; "$PREFIX_SNAP-"?*) ;; *) die "not a snapshot: $1" ;; esac; }
 
 cmd_unpin() {
   local name="${1:?usage: schema-snapshot unpin <name>}"
-  local rest rc=0
+  local rest
   check_name "$name"
   mount_top
   is_pinned "$name" || die "$name is not pinned"
-  # 1: it was the only one
-  rest="$(grep -vxF -- "$name" <<< "$PINS")" || rc=$?
-  [ "$rc" -le 1 ] || die "cannot read the pinned snapshots"
-  write_pins "$rest"
+  rest="$NL$PINS$NL"
+  while [[ "$rest" == *"$NL$name$NL"* ]]; do rest="${rest/"$NL$name$NL"/"$NL"}"; done
+  rest="${rest#"$NL"}"
+  write_pins "${rest%"$NL"}"
   umount_top
   echo "unpinned: $name"
 }
