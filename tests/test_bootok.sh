@@ -19,7 +19,7 @@ chmod 755 "$T/bin"
 for n in kwin_wayland gnome-shell cinnamon Xorg X kwin_x11 plasmashell lightdm-greeter; do
     printf '#!/bin/sh\n[ "$CARD" = 1 ] && exec 3</dev/dri/card0\nwhile :; do sleep 1; done\n' > "$T/bin/$n"
 done
-printf '#!/bin/sh\n[ "$2" = list ] && { cat "%s/envlist" 2>/dev/null; exit; }\n[ "$2" = "$(cat "%s/envfail" 2>/dev/null)" ] && exit 1\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" "$T" "$T" > "$T/bin/grub2-editenv"
+printf '#!/bin/sh\n[ "$2" = list ] && { cat "%s/envlist" 2>/dev/null; exit; }\ngrep -qxF -e "$2" -e "$2 $3" "%s/envfail" 2>/dev/null && exit 1\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" "$T" "$T" > "$T/bin/grub2-editenv"
 # pinned, so the host's login.defs can't move 990/1000 across the line
 printf 'UID_MIN 1000\nUID_MIN 500\nUID_MAX 60000\n' > "$T/login.defs"
 printf '#!/bin/sh\necho "$@" >> "%s/ctl"\necho ctl >> "%s/order"\nexit "${CTL_RC:-0}"\n' "$T" "$T" > "$T/bin/schema-ctl"
@@ -130,7 +130,11 @@ for what in set unset; do
     rm "$T/upg/run" "$T/verdict"; run kwin_wayland:1000:1
     [ "$(cat "$T/rc")" = 1 ] && [ -e "$T/ctl" ] && grep -q "could not mark" "$T/bootok.err" || bad "$what fails, no upgrade"
 done
-rm "$T/envfail"
+# neither cleared nor taken back: GRUB will not fall back, so don't say it will
+printf 'unset\nset boot_success=0\n' > "$T/envfail"
+verdict good; run kwin_wayland:1000:1
+[ "$(cat "$T/rc")" = 1 ] && [ ! -e "$T/closed" ] && grep -q "will not fall back" "$T/bootok.err" && ! grep -q "stays armed" "$T/bootok.err" || bad "half a mark that can't be taken back"
+rm "$T/upg/run" "$T/verdict" "$T/envfail"
 # no lock, no write
 mv "$T/lock" "$T/lock.keep"; mkdir "$T/lock"; run kwin_wayland:1000:1
 [ ! -e "$T/editenv" ] && [ "$(cat "$T/rc")" = 1 ] || bad "wrote without the lock"

@@ -82,21 +82,22 @@ while [ "$waited" -lt "$TIMEOUT" ]; do
     # writing over it would leave the next boot without a fallback
     { exec 9>"$LOCK"; } 2>/dev/null && flock 9 ||
       { echo "schema-bootok: could not mark the boot good: no lock on $LOCK" >&2; exit 1; }
-    marked=1
+    marked=1 left="an armed fallback stays armed"
     if [ "$(guard)" = "$guard_was" ]; then
       if ! grub2-editenv "$GRUBENV" set boot_success=1; then
         marked=0
       elif ! grub2-editenv "$GRUBENV" unset boot_counter; then
         marked=0
         # half a mark: GRUB would skip the fallback on it
-        grub2-editenv "$GRUBENV" set boot_success=0 || true
+        grub2-editenv "$GRUBENV" set boot_success=0 ||
+          left="boot_success=1 is still set, so GRUB will not fall back at the next boot"
       fi
     else
       echo "schema-bootok: a guard was armed for the next boot meanwhile; left alone"
     fi
     exec 9>&-
     if [ "$marked" = 0 ]; then
-      echo "schema-bootok: could not mark the boot good in $GRUBENV; an armed fallback stays armed" >&2
+      echo "schema-bootok: could not mark the boot good in $GRUBENV; $left" >&2
       [ ! -e "$RUN" ] || exit 1
     fi
     [ "$v" != good ] || "$VERDICT" --close >/dev/null

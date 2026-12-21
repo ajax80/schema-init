@@ -146,12 +146,13 @@ PLY=$T/nobin; export SCHEMA_UPGRADE_DIR=$T/upg
 echo '{"rpms":[]}' > "$T/libdnf5/offline/transaction.json"
 printf 'status = "ready"\n' > "$T/libdnf5/offline/offline-transaction-state.toml"
 SUM=$(sha256sum < "$T/libdnf5/offline/transaction.json" | cut -d' ' -f1)
+OTHER=$(echo other | sha256sum | cut -d' ' -f1)
 upg() {
     chmod -Rf u+w "$T/upg" || :; rm -rf "$T/upg" "$T/during"; mkdir "$T/upg"; dnf_link
     printf 'id=r1\nphase=%s\ntarget=46\nkernel=k\nmanifest=%s\nroot_uuid=u\n' "$1" "${2:-$SUM}" > "$T/upg/run"
 }
 res() { [ "$(cat "$T/upg/result" 2>/dev/null)" = "$(printf "id=r1\nmanifest=$SUM\nstate=$1${2:+\nexit=$2}")" ]; }
-old() { printf "id=${2:-r1}\nmanifest=$SUM\nstate=$1\n" > "$T/upg/result"; }
+old() { printf "id=${2:-r1}\nmanifest=${3:-$SUM}\nstate=$1\n" > "$T/upg/result"; }
 ran() { grep -q ^dnf5 "$T/calls"; }
 boots() { grep -q ^reboot "$T/calls"; }
 nolink() { [ ! -L "$T/system-update" ]; }
@@ -161,7 +162,7 @@ for p in arming armed; do
 done
 upg armed; STUB_RC=4 run
 ok "upgrade: a failed install is recorded with dnf's exit" 'res failed 4 && nolink && boots'
-upg armed 0000; run
+upg armed $OTHER; run
 ok "upgrade: another transaction than the one agreed to is refused" '! ran && grep -qx state=refused "$T/upg/result" && nolink && boots'
 upg armed; mv "$T/libdnf5/offline/transaction.json" "$T/tj"; run; mv "$T/tj" "$T/libdnf5/offline/transaction.json"
 ok "upgrade: no transaction to compare is refused" '! ran && grep -qx state=refused "$T/upg/result" && nolink && boots'
@@ -191,8 +192,19 @@ for k in phase id manifest; do
 done
 upg armed; : > "$T/upg/run"; run
 ok "upgrade: an empty run installs nothing, and says what to do" '! ran && nolink && grep -q "$T/upg/run" "$T/console"'
-upg nonsense 0000; run
+upg nonsense $OTHER; run
 ok "upgrade: an unknown phase doesn't skip the check" '! ran && nolink'
+# with a result there too: what can't be compared is not "another transaction", and
+# the result is the only good record left
+for s in started interrupted ok failed refused; do
+    for m in "" "$(echo "$SUM" | cut -c1-20)" "$OTHER"; do
+        upg armed; old $s; cp "$T/upg/result" "$T/result.was"
+        sed -i "s/^manifest=.*/manifest=$m/" "$T/upg/run"; [ -n "$m" ] || sed -i "/^manifest=/d" "$T/upg/run"
+        run
+        ok "upgrade: $s, and the run's manifest is '$(echo "$m" | cut -c1-6)': not again, result kept" \
+           '! ran && nolink && ! boots && [ $rc = 0 ] && cmp -s "$T/upg/result" "$T/result.was" && grep -q "$T/upg/run" "$T/out"'
+    done
+done
 # a full disk: the file can be made, the write fails
 printf '#!/bin/sh\ncp "%s/upg/run" "%s/run.keep" && mount -t tmpfs -o size=4k full "%s/upg" && cp "%s/run.keep" "%s/upg/run" || exit 9\nexec "$@"\n' "$T" "$T" "$T" "$T" "$T" > "$T/fulldisk"
 if unshare -rm true 2>/dev/null; then
@@ -201,13 +213,13 @@ if unshare -rm true 2>/dev/null; then
 else echo "  SKIP upgrade: the disk is full (no user namespace)"; fi
 # once the run has its result, another transaction is the user's own (a repair, say)
 for s in started interrupted ok failed refused; do
-    upg armed 0000; old $s; run
+    upg armed $OTHER; old $s r1 $OTHER; run
     ok "dnf update after the upgrade ended ($s): as always, record kept" 'ran && boots && grep -qx "state=$s" "$T/upg/result"'
 done
 upg armed; ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"; run
 ok "a Discover update during an upgrade: as always, no record" 'grep -q ^pk "$T/calls" && [ ! -e "$T/upg/result" ] && boots'
 for p in confirmed download; do
-    upg $p 0000; run
+    upg $p $OTHER; run
     ok "dnf update with a run in phase $p: as always, no record" 'ran && [ ! -e "$T/upg/result" ] && boots'
 done
 rm -rf "$T/upg"; dnf_link; run

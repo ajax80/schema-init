@@ -70,6 +70,8 @@ record() {
       { [ -z "$2" ] || echo "exit=$2"; }; } > "$UPG/result.new" &&
         sync "$UPG/result.new" && mv "$UPG/result.new" "$UPG/result" && sync "$UPG"
 } 2>/dev/null
+# a sha256, not cut short
+whole() { [ ${#1} = 64 ] && case "$1" in *[!0-9a-f]*) false ;; esac; }
 # the link goes and the boot carries on, without a reboot
 boot_on() {
     say "$1"
@@ -111,9 +113,16 @@ case "${target%/}" in
                 fi ;;
             esac
         fi
+        # with half a run, or two records that disagree, "another transaction" can't be
+        # told from the upgrade itself. Nothing is written: the result may be the good one
+        agreed=$(val run manifest) had=$(val result manifest)
+        if [ -z "$(val run id)" ] || [ -z "$(val run phase)" ] || ! whole "$agreed" ||
+            { [ -n "$was" ] && [ -n "$had" ] && [ "$had" != "$agreed" ]; }; then
+            boot_on "$UPG/run is damaged; nothing installed. Without a pending upgrade, delete it"
+        fi
         sum=$(sha256sum < "${target%/}/transaction.json" 2>/dev/null | cut -d' ' -f1)
         # the upgrade had its turn: another transaction is the user's own, a repair say
-        [ -z "$was" ] || [ -z "$sum" ] || [ "$sum" = "$(val run manifest)" ] || upgrade=
+        [ -z "$was" ] || [ -z "$sum" ] || [ "$sum" = "$agreed" ] || upgrade=
     fi
     if [ -n "$upgrade" ]; then
         case "$was" in
@@ -124,9 +133,7 @@ case "${target%/}" in
             say "the upgrade already ran ($was); not running it again"
             upgrade=skip ;;
         *)
-            if [ -z "$(val run id)" ] || [ -z "$(val run phase)" ]; then
-                boot_on "$UPG/run is damaged; nothing installed. Without a pending upgrade, delete it"
-            elif [ -z "$sum" ] || [ "$sum" != "$(val run manifest)" ]; then
+            if [ "$sum" != "$agreed" ]; then
                 record refused
                 upgrade=skip rc=1
                 say "the stored transaction is not the one that was agreed to; nothing installed"
