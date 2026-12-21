@@ -229,9 +229,14 @@ isn't a sandbox for hostile input, and this doesn't claim to be one.
 - `arm --id NAME [N]` arms that snapshot. It refuses if another guard is armed, or if
   GRUB couldn't save the counter.
 - Pinned snapshots survive `prune`, and `delete` refuses them until unpinned.
-- `delete --uuid ROOT HOME` deletes only when both match.
+- Pins live at the top of the btrfs volume, so every root sees the same list.
+- `delete --uuid ROOT HOME` deletes only when both match. Cut off halfway, the same
+  command finishes it.
+- `prune` and `delete` never touch the running root or home.
+- One lock covers every command that changes something.
 
-Behaviour without the new flags doesn't change, apart from pins being respected.
+Without the new flags nothing else changes, except that a label can no longer hold
+characters outside `[A-Za-z0-9._-]` or end in `-home`.
 
 ## Build order
 

@@ -57,14 +57,15 @@ if [ "$(arg ci_layout)" = sepboot ]; then mount -t ext4 /dev/vda2 /boot; else mo
 if [ "$entry" = setup ]; then
     grub2-editenv $E create
     while read -r kv; do grub2-editenv $E set "$kv" || echo "CI-ERROR set $kv"; done < /top/ci-env
-    [ "$(arg ci_layout)" = sepboot ] || cp $E /top/snap/boot/grub2/grubenv
+    # stale: the snapshot is older than the first write that added the env_block
+    [ "$(arg ci_layout)" = sepboot ] || [ -e /top/ci-stale ] || cp $E /top/snap/boot/grub2/grubenv
     echo "CI-SETUP $(grep -ac '^env_block=' $E)"
     fin poweroff
 fi
 if [ "$entry" = new ] && [ ! -e /top/ci-alive ]; then
     echo "CI-DEAD"; echo x >> /top/ci-dead
     # two dead boots are all the guard should need
-    [ "$(wc -l < /top/ci-dead)" -lt 4 ] || { echo "CI-STUCK"; fin poweroff; }
+    [ "$(wc -l < /top/ci-dead)" -lt 4 ] || { echo "CI-STUCK"; echo "CI-END counter=$(grub2-editenv $E list | sed -n 's/^boot_counter=//p')"; fin poweroff; }
     fin reboot
 fi
 touch /top/ci-alive
@@ -147,6 +148,10 @@ run() {
     F=$WORK/fs
     mkdir -p "$F/root/boot/grub2" "$F/snap/boot/grub2" "$WORK/bootfs/grub2" "$WORK/bootfs/snap"
     echo "$snapwrites" > "$F/ci-snapwrites"
+    if [ -n "${STALE:-}" ]; then
+        touch "$F/ci-stale"
+        { printf '# GRUB Environment Block\nsaved_entry=new\n'; head -c 1024 /dev/zero | tr '\0' '#'; } | head -c 1024 > "$F/snap/boot/grub2/grubenv"
+    fi
     [ "$alive" = no ] || touch "$F/ci-alive"
     if [ "$layout" = sepboot ]; then
         B=$WORK/bootfs part=2 prefix=/grub2 newdir= snapdir=/snap
@@ -199,25 +204,30 @@ run() {
         > "$WORK/boot.log" 2>&1 || rc=$?
     tr -d '\r' < "$WORK/boot.log" > "$WORK/boot.txt"
     boots=$(sed -n 's/^.*CI-BOOTED ci_entry=//p' "$WORK/boot.txt" | paste -sd, -)
+    dead=$(grep -c CI-DEAD "$WORK/boot.txt" || true)
     ! grep -q CI-STUCK "$WORK/boot.txt" || boots=stuck
     left=$(sed -n 's/^.*CI-END counter=//p' "$WORK/boot.txt")
 }
 
 pass=1
-# $1 case, $2 the wanted boots, or - to record only
+# $1 case, $2 the wanted live boots, $3 dead boots before them, $4 the counter at the end
 check() {
-    echo "LAYOUT $layout $1: boots=$boots counter=$left"
-    if [ "$2" = - ]; then [ -n "$boots" ] && return; elif [ "$boots" = "$2" ]; then return; fi
-    echo "  MISS: wanted $2 (qemu exit $rc)"; grep -aE 'CI-|error|panic' "$WORK/boot.txt" | head -20; pass=0
+    echo "LAYOUT $layout $1: boots=$boots dead=$dead counter=$left"
+    [ "$boots $dead $left" != "$2 $3 $4" ] || [ "$rc" != 0 ] || ! grep -q CI-END "$WORK/boot.txt" || grep -q CI-ERROR "$WORK/boot.txt" || return 0
+    echo "  MISS: wanted boots=$2 dead=$3 counter=$4 (qemu exit $rc)"; grep -aE 'CI-|error|panic' "$WORK/boot.txt" | head -20; pass=0
 }
 
-for l in $LAYOUTS; do
-    after=snap,new,new silent=snap,snap,snap
-    [ "$l" != inroot-file ] || after=stuck silent=stuck
-    set -- saved_entry=new schema_fallback_id=snap boot_success=0
-    run $l yes no "$@" boot_counter=2;                   check bootok $after
-    run $l no no "$@" boot_counter=2;                    check silent $silent
-    run $l no yes "$@" boot_counter=3 next_entry=snap;   check next-left -
-    run $l no yes "$@" boot_counter=0 next_entry=new;    check next-spent -
-done
+l=$LAYOUTS
+set -- saved_entry=new schema_fallback_id=snap boot_success=0
+if [ "$l" = inroot-file ]; then
+    run $l yes no "$@" boot_counter=2;                  check bootok stuck 4 2
+    run $l no yes "$@" boot_counter=3 next_entry=snap;  check next-left snap,snap,snap 0 3
+    run $l no yes "$@" boot_counter=0 next_entry=new;   check next-spent snap,snap,snap 0 0
+else
+    run $l yes no "$@" boot_counter=2;                  check bootok snap,new,new 1 ""
+    run $l no no "$@" boot_counter=2;                   check silent snap,snap,snap 1 -1
+    run $l no yes "$@" boot_counter=3 next_entry=snap;  check next-left snap,new,new 0 ""
+    run $l no yes "$@" boot_counter=0 next_entry=new;   check next-spent snap,snap,snap 0 -1
+    if [ "$l" = inroot-block ]; then STALE=1; run $l yes no "$@" boot_counter=2; check stale snap,new,new 1 ""; fi
+fi
 [ "$pass" = 1 ] && echo ">> PASS: $LAYOUTS" || { echo ">> FAIL: $LAYOUTS"; exit 1; }

@@ -3,6 +3,7 @@
 # schema_fallback_id names; delete refuses it.
 cd "$(dirname "$0")/.." || exit 1
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+export SCHEMA_SNAP_LOCK=$T/lock
 rc=0
 fail() { echo "FAIL: $*"; rc=1; }
 mkdir "$T/bin" "$T/top"

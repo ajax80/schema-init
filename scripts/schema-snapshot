@@ -6,7 +6,7 @@ ENTRIES="${SCHEMA_SNAP_ENTRIES:-/boot/loader/entries}"
 GRUBENV="${SCHEMA_GRUBENV:-/boot/grub2/grubenv}"
 GRUBCFG="${SCHEMA_GRUBCFG:-/boot/grub2/grub.cfg}"
 RAIL="${SCHEMA_SNAP_RAIL:-/etc/schema-init/services}"
-PINS="${SCHEMA_SNAP_PINS:-/var/lib/schema-init/snapshot-pins}"
+LOCK="${SCHEMA_SNAP_LOCK:-/run/schema-snapshot.lock}"
 KEEP="${SCHEMA_SNAP_KEEP:-3}"
 PREFIX_SNAP=schema-snap
 DEV=""
@@ -45,18 +45,33 @@ trap cleanup EXIT
 
 subvol_uuid() { btrfs subvolume show "$1" 2>/dev/null | awk '$1 == "UUID:" { print $2; exit }'; }
 
-is_pinned() { grep -qxF -- "$1" "$PINS" 2>/dev/null; }
-write_pins() { cat > "$PINS.new" && sync "$PINS.new" && mv "$PINS.new" "$PINS"; }
-pin() {
-  mkdir -p "$(dirname "$PINS")"
-  { cat "$PINS" 2>/dev/null || true; echo "$1"; } | write_pins
+lock() { exec 9>"$LOCK"; flock -w 30 9 || die "another schema-snapshot is running"; }
+
+# at the top of the btrfs volume: a snapshot would carry an old copy of a list kept in the root.
+# These need the top mounted
+is_pinned() {
+  [ -e "$TOP/schema-snapshot-pins" ] || return 1
+  local pins
+  pins="$(cat "$TOP/schema-snapshot-pins")" || die "cannot read the pinned snapshots"
+  grep -qxF -- "$1" <<< "$pins"
 }
+write_pins() { cat > "$TOP/schema-snapshot-pins.new" && sync "$TOP/schema-snapshot-pins.new" && mv "$TOP/schema-snapshot-pins.new" "$TOP/schema-snapshot-pins"; }
+pin() { { [ ! -e "$TOP/schema-snapshot-pins" ] || cat "$TOP/schema-snapshot-pins"; echo "$1"; } | write_pins; }
 
 cmd_unpin() {
   local name="${1:?usage: schema-snapshot unpin <name>}"
+  mount_top
   is_pinned "$name" || die "$name is not pinned"
-  { grep -vxF -- "$name" "$PINS" || true; } | write_pins
+  { grep -vxF -- "$name" "$TOP/schema-snapshot-pins" || true; } | write_pins
+  umount_top
   echo "unpinned: $name"
+}
+
+# after a fallback the snapshot is the running system
+is_running() {
+  case "$(findmnt -no SOURCE /)" in *"[/$1]") return 0 ;; esac
+  case "$(findmnt -no SOURCE /home)" in *"[/$1-home]") return 0 ;; esac
+  return 1
 }
 
 info_field() { grubby --info=DEFAULT | sed -n "s/^$1=\"\\(.*\\)\"/\\1/p"; }
@@ -75,11 +90,10 @@ cmd_create() {
     esac
   done
   label="${label:-manual}"
-  if [ "$json" = 1 ]; then
-    case "$label" in *[!A-Za-z0-9._-]*) die "create --json: only letters, digits, '.', '_' and '-' in a label" ;; esac
-    # only the JSON line on stdout
-    exec 3>&1 1>&2
-  fi
+  # it becomes a directory, a boot entry and JSON; NAME-home is NAME's second half
+  case "$label" in *[!A-Za-z0-9._-]*|*-home) die "a label has only letters, digits, '.', '_' and '-', and doesn't end in -home" ;; esac
+  # only the JSON line on stdout
+  [ "$json" = 0 ] || exec 3>&1 1>&2
   local ts base rootsnap homesnap homesub kbase ibase args rootdev newargs fstab title kdir initrd_line=""
   ts="$(date +%Y%m%d-%H%M%S)"
   base="$PREFIX_SNAP-$ts-$label"
@@ -93,13 +107,18 @@ cmd_create() {
   [ -n "$kbase" ] && [ -n "$rootdev" ] || die "could not read default boot entry via grubby"
 
   mount_top
-  [ -e "$TOP/$rootsnap" ] && { umount_top; die "$rootsnap already exists"; }
+  for a in "$TOP/$rootsnap" "$TOP/$homesnap" "$ENTRIES/$base.conf" "$BOOT/$base"; do
+    [ ! -e "$a" ] && [ ! -L "$a" ] || die "${a##*/} already exists"
+  done
+  # from here on all four are ours, and cleanup may remove them
   CREATING="$base"
   btrfs subvolume snapshot / "$TOP/$rootsnap" >/dev/null
   btrfs subvolume snapshot /home "$TOP/$homesnap" >/dev/null
-  root_uuid="$(subvol_uuid "$TOP/$rootsnap")"
-  home_uuid="$(subvol_uuid "$TOP/$homesnap")"
-  [ "$json" = 0 ] || { [ -n "$root_uuid" ] && [ -n "$home_uuid" ]; } || die "cannot read the new subvolumes' UUIDs"
+  if [ "$json" = 1 ]; then
+    root_uuid="$(subvol_uuid "$TOP/$rootsnap")" || true
+    home_uuid="$(subvol_uuid "$TOP/$homesnap")" || true
+    [ -n "$root_uuid" ] && [ -n "$home_uuid" ] || die "cannot read the new subvolumes' UUIDs"
+  fi
   fstab="$TOP/$rootsnap/etc/fstab"
   awk -v r="$rootsnap" -v h="$homesnap" '
     $2=="/"     && $3=="btrfs" { sub(/subvol=[^, ]+/, "subvol=" r) }
@@ -131,12 +150,13 @@ cmd_create() {
     printf 'title %s\nversion %s\nlinux %s/%s\n%s' "$title" "${kbase#vmlinuz-}" "$kdir" "$kbase" "$initrd_line"
     printf 'options root=%s %s\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n' "$rootdev" "$newargs"
   } > "$ENTRIES/$base.conf"
-  [ "$pin" = 0 ] || pin "$base"
+  if [ "$pin" = 1 ]; then mount_top; pin "$base"; umount_top; fi
   CREATING=""
   echo "created: $rootsnap (+ $homesnap) -> $ENTRIES/$base.conf"
-  [ "$prune" = 0 ] || cmd_prune
+  # before the prune: if that fails, the caller still knows what it has
   [ "$json" = 0 ] || printf '{"name":"%s","root_uuid":"%s","home_name":"%s","home_uuid":"%s"}\n' \
     "$rootsnap" "$root_uuid" "$homesnap" "$home_uuid" >&3
+  [ "$prune" = 0 ] || cmd_prune
 }
 
 # the armed guard boots schema_fallback_id on a failed boot; deleting that
@@ -149,20 +169,19 @@ cmd_prune() {
   pinned="$(fallback_id)"
   mount_top
   mapfile -t snaps < <(ls -1 "$TOP" 2>/dev/null | grep -E "^$PREFIX_SNAP-[0-9]{8}-[0-9]{6}-" | grep -v -- '-home$' | sort)
-  umount_top
   n=${#snaps[@]}
-  [ "$n" -gt "$KEEP" ] || return 0
+  [ "$n" -gt "$KEEP" ] || { umount_top; return 0; }
   for old in "${snaps[@]:0:$((n-KEEP))}"; do
     [ "$old" != "$pinned" ] || { echo "kept: $old (armed fallback)"; continue; }
     ! is_pinned "$old" || { echo "kept: $old (pinned)"; continue; }
-    mount_top
+    ! is_running "$old" || { echo "kept: $old (running)"; continue; }
     btrfs subvolume delete "$TOP/$old" >/dev/null 2>&1 || true
     btrfs subvolume delete "$TOP/$old-home" >/dev/null 2>&1 || true
-    umount_top
     rm -f "$ENTRIES/$old.conf"
     rm -rf "${BOOT:?}/$old"
     echo "pruned: $old"
   done
+  umount_top
 }
 
 cmd_delete() {
@@ -174,15 +193,21 @@ cmd_delete() {
   fi
   name="${1:?usage: schema-snapshot delete [--uuid <root> <home>] <name>}"
   case "$name" in "$PREFIX_SNAP-"*) ;; *) die "refusing to delete non-snapshot subvol: $name" ;; esac
+  # list shows it, but it goes with its snapshot, or not at all
+  case "$name" in *-home) die "$name is the home of ${name%-home}; delete that" ;; esac
   [ "$name" != "$(fallback_id)" ] || die "$name is the armed fallback; 'schema-snapshot disarm' first"
-  ! is_pinned "$name" || die "$name is pinned; 'schema-snapshot unpin $name' first"
   mount_top
+  ! is_pinned "$name" || die "$name is pinned; 'schema-snapshot unpin $name' first"
+  ! is_running "$name" || die "$name is the running system"
   if [ -n "$root_uuid" ]; then
-    u="$(subvol_uuid "$TOP/$name")" || true
-    [ "$u" = "$root_uuid" ] || die "$name is not subvolume $root_uuid (${u:-missing}); nothing deleted"
     u="$(subvol_uuid "$TOP/$name-home")" || true
     [ "$u" = "$home_uuid" ] || die "$name-home is not subvolume $home_uuid (${u:-missing}); nothing deleted"
-    btrfs subvolume delete "$TOP/$name" >/dev/null || die "could not delete $name; nothing deleted"
+    # no root at all: a delete that was cut off, and the home proves whose it is
+    if [ -e "$TOP/$name" ]; then
+      u="$(subvol_uuid "$TOP/$name")" || true
+      [ "$u" = "$root_uuid" ] || die "$name is not subvolume $root_uuid (${u:-unknown}); nothing deleted"
+      btrfs subvolume delete "$TOP/$name" >/dev/null || die "could not delete $name; nothing deleted"
+    fi
   else
     btrfs subvolume delete "$TOP/$name" >/dev/null 2>&1 || true
   fi
@@ -190,7 +215,7 @@ cmd_delete() {
   rm -f "$ENTRIES/$name.conf"
   rm -rf "${BOOT:?}/$name"
   if ! btrfs subvolume delete "$TOP/$name-home" >/dev/null 2>&1 && [ -n "$root_uuid" ]; then
-    die "$name is gone, but $name-home could not be deleted"
+    die "$name is gone, but $name-home could not be deleted; run the same command again"
   fi
   umount_top
   echo "deleted: $name"
@@ -241,12 +266,15 @@ check_armable() {
 
 # the entry has to boot the snapshot itself, not whatever root the default entry names
 entry_boots_snapshot() {
-  awk -v n="$1" '$1 == "options" { for (i = 2; i <= NF; i++) if ($i == "rootflags=subvol=" n) ok = 1 }
-    END { exit !ok }' "$ENTRIES/$1.conf" 2>/dev/null
+  awk -v n="$1" '$1 == "options" { for (i = 2; i <= NF; i++) if ($i ~ /^rootflags=/) { if ($i == "rootflags=subvol=" n) ok = 1; else bad = 1 } }
+    END { exit !ok || bad }' "$ENTRIES/$1.conf" 2>/dev/null
 }
 
+# list prints the file's variables, then the env_block's: the last one counts
+env_value() { sed -n "s/^$1=//p" <<< "$2" | tail -1; }
+
 cmd_arm() {
-  local force=0 n=2 id="" named=0 rc=0 usage="usage: schema-snapshot arm [--force] [--id NAME] [N]"
+  local force=0 n=2 id="" named=0 env="" fs="" rc=0 usage="usage: schema-snapshot arm [--force] [--id NAME] [N]"
   while [ $# -gt 0 ]; do
     # a stray word would land in grubenv as boot_counter and break the guard's GRUB arithmetic
     case "$1" in
@@ -265,13 +293,17 @@ cmd_arm() {
   if [ -n "$id" ]; then
     named=1
     # a finished guard leaves schema_fallback_id behind; the counter is what arms it
-    ! grub2-editenv "$GRUBENV" list | grep -q '^boot_counter=.' ||
+    env="$(grub2-editenv "$GRUBENV" list)" || die "cannot read $GRUBENV"
+    [ -z "$(env_value boot_counter "$env")" ] ||
       die "a guard is already armed (fallback=$(fallback_id)); 'schema-snapshot disarm' first"
+    [ -z "$(env_value next_entry "$env")" ] ||
+      die "the next boot is already set to $(env_value next_entry "$env"); clear it with 'grub2-editenv - unset next_entry' first"
+    fs="$(findmnt -no FSTYPE -T "$GRUBENV")" || die "cannot tell which filesystem $GRUBENV is on"
     entry_boots_snapshot "$id" || die "no boot entry $id that boots the snapshot of that name"
   fi
   # arming bets the next boot on this box coming back: verify first, as reboot does
   if [ "$force" = 0 ]; then
-    schema-ctl verify --quiet --arming >&2 || rc=$?
+    schema-ctl verify --quiet "--arming${id:+=$id}" >&2 || rc=$?
     case "$rc" in
       0) ;;
       1) die "not armed — fix the above; 'schema-snapshot arm --force' to override" ;;
@@ -284,12 +316,18 @@ cmd_arm() {
   [ -n "$id" ] || id="$(newest_fallback_id)"
   [ -n "$id" ] || die "no snapshot boot entry to arm against; run 'schema-snapshot create' first"
   grub2-editenv "$GRUBENV" set schema_fallback_id="$id"
+  # the first write adds the env_block, if this grub2-editenv knows it
+  if [ "$fs" = btrfs ] && ! grep -aq '^env_block=.' "$GRUBENV"; then
+    grub2-editenv "$GRUBENV" unset schema_fallback_id
+    die "not armed: GRUB can't save its counter to a file on btrfs, and this grub2-editenv adds no env_block; update grub2-tools"
+  fi
   grub2-editenv "$GRUBENV" set boot_success=0
   # last: this is what arms it
   grub2-editenv "$GRUBENV" set boot_counter="$n"
-  if [ "$named" = 1 ] && [ "$(findmnt -no FSTYPE -T "$GRUBENV")" = btrfs ] && ! grep -aq '^env_block=' "$GRUBENV"; then
-    cmd_disarm >/dev/null
-    die "not armed: GRUB can't save its counter to a file on btrfs, and this grub2-editenv adds no env_block; update grub2-tools"
+  if [ "$named" = 1 ]; then
+    env="$(grub2-editenv "$GRUBENV" list)" &&
+      [ "$(env_value schema_fallback_id "$env") $(env_value boot_success "$env") $(env_value boot_counter "$env")" = "$id 0 $n" ] ||
+      die "$GRUBENV doesn't hold what was written; 'schema-snapshot disarm', then check it"
   fi
   echo "armed: fallback=$id boot_counter=$n"
 }
@@ -303,6 +341,7 @@ cmd_disarm() {
 need_root
 need_btrfs
 resolve_dev
+case "${1:-}" in create|prune|delete|unpin|arm|disarm) lock ;; esac
 
 case "${1:-}" in
   create) shift; cmd_create "$@" ;;

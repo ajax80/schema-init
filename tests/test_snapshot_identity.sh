@@ -7,7 +7,7 @@ fail() { echo "FAIL: $*"; rc=1; }
 mkdir "$T/bin"
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod 755 "$T/bin/$1"; }
 stub id 'echo 0'
-stub findmnt 'case "$*" in *FSTYPE*) echo btrfs ;; *"SOURCE /home") echo "/dev/fake[/home]" ;; *SOURCE*) echo "/dev/fake[/root]" ;; *) exit 1 ;; esac'
+stub findmnt 'case "$*" in *FSTYPE*) echo btrfs ;; *"SOURCE /home") echo "/dev/fake[/${ON:-}${ON:+-}home]" ;; *SOURCE*) echo "/dev/fake[/${ON:-root}]" ;; *) exit 1 ;; esac'
 stub mktemp 'echo '"$T"'/top'
 stub mount 'exit 0'
 stub umount 'exit 0'
@@ -15,19 +15,19 @@ stub rmdir 'exit 0'
 stub schema-bootok 'exit 0'
 stub schema-ctl 'echo "$*" >> '"$T"'/ctl'
 stub grubby 'printf "%s\n" "kernel=\"/boot/vmlinuz-1\"" "initrd=\"/boot/initramfs-1.img\"" "args=\"ro rootflags=subvol=root quiet\"" "root=\"UUID=x\""'
-stub grub2-editenv 'case "$2" in list) cat '"$T"'/grubenv 2>/dev/null ;; *) shift; echo "$*" >> '"$T"'/editenv; [ -e '"$T"'/no_block ] || echo env_block=512+1 >> '"$T"'/grubenv ;; esac'
+stub grub2-editenv 'case "$2" in list) [ -z "$FAIL_LIST" ] && cat '"$T"'/grubenv 2>/dev/null ;; *) shift; echo "$*" >> '"$T"'/editenv; [ "$1" = unset ] || [ -n "$LOSE_WRITES" ] || echo "$2" >> '"$T"'/grubenv; [ -e '"$T"'/no_block ] || echo env_block=512+1 >> '"$T"'/grubenv ;; esac'
 # show prints the other UUIDs as the real one does
 stub btrfs 'case "$2" in
 snapshot) [ "$3" = "$FAIL_SNAP" ] && exit 1; mkdir -p "$4/etc" && printf "x / btrfs subvol=root 0 0\n" > "$4/etc/fstab" ;;
 delete) case "$3" in *"${FAIL_DEL:-//}") exit 1 ;; esac; rm -r "$3" ;;
-show) [ -d "$3" ] || exit 1; printf "%s\n\tName: \t\tx\n\tUUID: \t\t\taaaa-%s\n\tParent UUID: \t\tpppp\n\tReceived UUID: \t\t-\n" x "$(basename "$3")" ;;
+show) [ -z "$FAIL_SHOW" ] || exit 1; [ -d "$3" ] || exit 1; printf "%s\n\tName: \t\tx\n\tUUID: \t\t\taaaa-%s\n\tParent UUID: \t\tpppp\n\tReceived UUID: \t\t-\n" x "$(basename "$3")" ;;
 esac'
 
-export SCHEMA_SNAP_ENTRIES=$T/entries SCHEMA_GRUBENV=$T/grubenv SCHEMA_SNAP_PINS=$T/lib/pins SCHEMA_SNAP_BOOT=$T/boot
+export SCHEMA_SNAP_ENTRIES=$T/entries SCHEMA_GRUBENV=$T/grubenv SCHEMA_SNAP_LOCK=$T/lock SCHEMA_SNAP_BOOT=$T/boot
 export SCHEMA_GRUBCFG=$T/grub.cfg SCHEMA_SNAP_RAIL=$T/rail
 A=schema-snap-20261101-000000-a B=schema-snap-20261102-000000-b C=schema-snap-20261103-000000-c D=schema-snap-20261104-000000-d
 setup() {
-    rm -rf "$T/top" "$T/entries" "$T/lib" "$T/boot" "$T/rail" "$T/ctl" "$T/editenv" "$T/grubenv"
+    rm -rf "$T/top" "$T/entries" "$T/boot" "$T/rail" "$T/ctl" "$T/editenv" "$T/grubenv"
     mkdir "$T/top" "$T/entries" "$T/boot" "$T/rail"
     for s in $A $B $C $D; do
         mkdir "$T/top/$s" "$T/top/$s-home" "$T/boot/$s"
@@ -35,6 +35,7 @@ setup() {
     done
     echo 'set default="${schema_fallback_id}"' > "$T/grub.cfg"
     : > "$T/rail/schema-bootok.svc"
+    : > "$T/grubenv"
 }
 snap() { PATH=$T/bin:$PATH bash scripts/schema-snapshot "$@" > "$T/out" 2> "$T/err"; }
 there() { [ -d "$T/top/$1" ] && [ -d "$T/top/$1-home" ] && [ -e "$T/entries/$1.conf" ]; }
@@ -50,7 +51,7 @@ case "$N" in schema-snap-*-t) ;; *) fail "json: name $N" ;; esac
 [ "$(get root_uuid)" = "aaaa-$N" ] || fail "json: root_uuid $(get root_uuid)"
 [ "$(get home_name)" = "$N-home" ] || fail "json: home_name $(get home_name)"
 [ "$(get home_uuid)" = "aaaa-$N-home" ] || fail "json: home_uuid $(get home_uuid)"
-grep -qxF "$N" "$T/lib/pins" 2>/dev/null || fail "json: not pinned"
+grep -qxF "$N" "$T/top/schema-snapshot-pins" 2>/dev/null || fail "json: not pinned"
 there "$N" || fail "json: snapshot or entry missing"
 for s in $A $B $C $D; do there $s || fail "--no-prune: $s gone"; done
 
@@ -59,7 +60,7 @@ setup; snap create t || fail "plain: exit $?: $(all)"
 grep -q '^created: schema-snap-.*-t (+ schema-snap-.*-t-home) -> ' "$T/out" || fail "plain: $(cat "$T/out")"
 gone $A || fail "plain: oldest kept"
 there $D || fail "plain: newest old one pruned"
-[ ! -e "$T/lib/pins" ] || fail "plain: pinned"
+[ ! -e "$T/top/schema-snapshot-pins" ] || fail "plain: pinned"
 
 # a label the JSON can't hold as is
 setup; snap create --json 'a"b' && fail "bad label: exited 0"
@@ -69,12 +70,12 @@ snap create --prune-not t && fail "unknown option: exited 0"
 # /home can't be snapshotted: no half-made snapshot, no JSON, no pin
 setup; FAIL_SNAP=/home snap create --no-prune --pin --json t && fail "home fails: exited 0"
 [ ! -s "$T/out" ] || fail "home fails: wrote stdout"
-[ ! -e "$T/lib/pins" ] || fail "home fails: pinned"
+[ ! -e "$T/top/schema-snapshot-pins" ] || fail "home fails: pinned"
 ls -d "$T"/top/*-t "$T"/entries/*-t.conf 2>/dev/null | grep -q . && fail "home fails: left $(ls "$T/top")"
 there $A || fail "home fails: another snapshot went"
 
 # a pin outlives prune and delete, until unpin
-pin() { mkdir -p "$T/lib"; echo "$1" > "$T/lib/pins"; }
+pin() { echo "$1" > "$T/top/schema-snapshot-pins"; }
 setup; pin $A; SCHEMA_SNAP_KEEP=1 snap create x || fail "pin: exit $?: $(all)"
 there $A || fail "pin: pruned"
 grep -qxF "kept: $A (pinned)" "$T/out" || fail "pin: not reported: $(cat "$T/out")"
@@ -97,7 +98,7 @@ grep -qx "set schema_fallback_id=$D" "$T/editenv" || fail "arm: not the newest: 
 # on btrfs GRUB counts only in the env_block, which an older grub2-editenv doesn't add
 setup; : > "$T/no_block"; snap arm --id $B 3 && fail "no env_block: exited 0"
 all | grep -q 'not armed: GRUB' || fail "no env_block: $(all)"
-grep -qx 'unset boot_counter' "$T/editenv" || fail "no env_block: left armed"
+grep -q boot_counter "$T/editenv" && fail "no env_block: counter written"
 rm "$T/no_block"
 
 refused() {
@@ -127,7 +128,7 @@ for bad in "nope aaaa-$C-home" "aaaa-$C nope"; do
     setup; snap delete --uuid $bad $C && fail "delete --uuid $bad: exited 0"
     there $C || fail "delete --uuid $bad: something went"
 done
-setup; rmdir "$T/top/$C-home"; snap delete --uuid aaaa-$C aaaa-$C-home $C && fail "home missing: exited 0"
+setup; rm -r "$T/top/$C-home"; snap delete --uuid aaaa-$C aaaa-$C-home $C && fail "home missing: exited 0"
 [ -d "$T/top/$C" ] && [ -e "$T/entries/$C.conf" ] || fail "home missing: something went"
 setup; pin $C; snap delete --uuid aaaa-$C aaaa-$C-home $C && fail "uuid pinned: exited 0"
 there $C || fail "uuid pinned: went"
@@ -141,6 +142,56 @@ there $C || fail "root stays: something went"
 setup; FAIL_DEL=$C-home snap delete --uuid aaaa-$C aaaa-$C-home $C && fail "home stays: exited 0"
 all | grep -q "$C-home" || fail "home stays: not named: $(all)"
 [ ! -e "$T/entries/$C.conf" ] || fail "home stays: entry without a root kept"
+
+# run again, it finishes what is left, and only that
+snap delete --uuid aaaa-$C nope $C && fail "resume, wrong home: exited 0"
+[ -d "$T/top/$C-home" ] || fail "resume, wrong home: went"
+snap delete --uuid aaaa-$C aaaa-$C-home $C || fail "resume: exit $?: $(all)"
+gone $C || fail "resume: something left"
+
+# a failed create never touches what was there before, whichever part of the name is taken
+stub date 'echo 20261101-000000'
+for left in "$T/top/$A-home" "$T/entries/$A.conf" "$T/boot/$A"; do
+    setup; mv "$left" "$T/keep"; rm -rf "$T/top/$A" "$T/top/$A-home" "$T/entries/$A.conf" "$T/boot/$A"; mv "$T/keep" "$left"
+    FAIL_SNAP=/home snap create --no-prune a && fail "taken $left: exited 0"
+    [ -e "$left" ] || fail "taken: $left deleted"
+    [ ! -e "$T/top/$A" ] || fail "taken $left: snapshot made"
+done
+rm "$T/bin/date"
+for bad in a/b 'a b' x-home; do setup; snap create "$bad" && fail "label '$bad': exited 0"; done
+
+# a half can't be deleted on its own
+setup; pin $A; snap delete $A-home && fail "delete -home: exited 0"
+there $A || fail "delete -home: went"
+
+# only --json needs the UUIDs
+setup; FAIL_SHOW=1 snap create --no-prune t || fail "no uuid, plain: exit $?: $(all)"
+setup; FAIL_SHOW=1 snap create --no-prune --json t && fail "no uuid, json: exited 0"
+all | grep -q UUIDs || fail "no uuid, json: no reason: $(all)"
+# the prune can't remove an old boot directory: the identity is printed all the same
+setup; mkdir "$T/boot/$A/x"; : > "$T/boot/$A/x/y"; chmod 500 "$T/boot/$A/x"
+snap create --json t; chmod 700 "$T/boot/$A/x"
+[ "$(wc -l < "$T/out")" = 1 ] || fail "prune fails: no identity: $(all)"
+
+# the system that is running, and its home, stay
+setup; export ON=$A; SCHEMA_SNAP_KEEP=1 snap prune || fail "running: exit $?: $(all)"
+there $A || fail "running: pruned"
+snap delete $A && fail "running: delete exited 0"
+there $A || fail "running: deleted"
+unset ON
+
+# verify judges the one it arms
+setup; snap arm --id $B 3; grep -qx -- "verify --quiet --arming=$B" "$T/ctl" || fail "arm --id: verify judged $(cat "$T/ctl")"
+
+# arm --id: unreadable grubenv, lost writes, a pending one-shot boot, a second rootflags
+setup; FAIL_LIST=1 snap arm --id $B 3 && fail "list fails: exited 0"; refused "list fails"
+setup; LOSE_WRITES=1 snap arm --id $B 3 && fail "lost writes: exited 0"
+setup; echo next_entry=other > "$T/grubenv"; snap arm --id $B 3 && fail "next_entry: exited 0"; refused "next_entry"
+# the file's stale copy comes first in the list, the block's value last
+setup; printf 'next_entry=old\nenv_block=512+1\nnext_entry=\n' > "$T/grubenv"
+snap arm --id $B 3 || fail "stale next_entry: exit $?: $(all)"
+setup; sed -i 's/^options .*/& rootflags=subvol=root/' "$T/entries/$B.conf"
+snap arm --id $B 3 && fail "two rootflags: exited 0"; refused "two rootflags"
 
 [ $rc = 0 ] && echo "snapshot_identity: ok"
 exit $rc
