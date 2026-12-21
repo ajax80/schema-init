@@ -23,10 +23,17 @@ hardware.
     `schema_fallback_id` names is never pruned or deleted (`delete` refuses
     until `disarm`); if it is older than the newest `SCHEMA_SNAP_KEEP` it is
     kept on top of them.
+    `--no-prune` skips the pruning, `--json` prints the snapshot's name and both
+    subvolume UUIDs, and `--pin` keeps `prune` and `delete` off it until
+    `schema-snapshot unpin <name>`.
   - `schema-snapshot list | delete <name> | prune`
+  - `schema-snapshot delete --uuid <root> <home> <name>` — deletes only if both
+    subvolumes have those UUIDs.
   - `schema-snapshot arm [--force] [N] | disarm` — see below. `arm` runs
     `schema-ctl verify --quiet` first and arms nothing unless it exits 0
     (`--force` skips it): an armed guard bets the next boot on coming back.
+    `--id <name>` arms that snapshot instead of the newest, and refuses if a guard
+    is already armed.
 
 - **`schema-bootok`** — a root oneshot run late in the rail. Waits up to
   `SCHEMA_BOOTOK_TIMEOUT` (default 90s) for a login user's live session:

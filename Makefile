@@ -490,6 +490,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_gate_callers.sh
 	sh tests/test_snapshot_arm_gate.sh
 	sh tests/test_snapshot_prune.sh
+	sh tests/test_snapshot_identity.sh
 	$(CC) $(CFLAGS) tests/test_svc_audit0.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/audit0 && $(TESTDIR)/audit0
 	sh tests/test_zram_sizes.sh
 	sh tests/test_binfmt_apply.sh
