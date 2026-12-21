@@ -31,3 +31,49 @@ The upgrade itself is still by hand:
    default 2: the boot that installs the packages uses one up without reaching
    the desktop, and the first boot of Fedora N would fall back to the snapshot.
 5. `dnf5 offline reboot`
+
+## Staged upgrades and recovery in test VMs
+
+Only the dry run is enabled by default. The following commands require root and
+`SCHEMA_UPGRADE_TEST=1` in a disposable VM. They can change what boots and
+delete snapshots. Keep an independent backup and a rescue boot available.
+
+Run `schema-upgrade release N` with the same repository and removal options as
+the dry run. It checks the system, offers to install the boot confirmation
+service if needed, updates the current release and may ask for a restart. Repeat
+the same command after that restart or an interruption in preparation. It
+downloads the transaction, checks module builds, pins a snapshot of the root and
+home, then asks before arming the fallback and rebooting. A successful module
+build checks compilation and vermagic only. Loading, signing and signed modules
+under Secure Boot are outside this test.
+
+Before installation, `schema-upgrade release --cancel` removes the matching
+staged transaction and snapshot. Use it if the installer refused a changed
+transaction or a restart spent a boot without installing. A replacement
+transaction stays on disk. If the offline state file is empty, check
+`dnf5 offline status` and restore the state before retrying.
+
+## After a restart
+
+Run `schema-upgrade status` to check the evidence again. It cannot confirm the
+upgrade. Automatic confirmation requires the expected transaction, release,
+kernel and a working desktop. Check tty1 or the desktop notice if confirmation
+fails. On the fallback snapshot, /home shows the earlier files. Newer files
+remain on the original home subvolume. Save changes from both before deleting
+either copy.
+
+| Where you are | Command | Effect |
+|---|---|---|
+| Original root | `schema-upgrade release --keep` | Accept this system as unconfirmed. Keep the snapshot pinned. |
+| Original root | `schema-upgrade release --rollback` | Use the snapshot on every restart until you decide. |
+| Snapshot | `schema-upgrade release --retry` | Give the upgraded system one more boot with the fallback armed. |
+| Snapshot | `schema-upgrade release --rollback --for-good` | Save the snapshot as the default and keep its root, home and boot files pinned. |
+| Confirmed or kept original root | `schema-upgrade release --finish` | Delete this run's snapshot and its home. |
+
+Restart manually after choosing the next boot. Repeat an interrupted decision
+on the same root. A pending one-shot boot blocks recovery. If GRUB's active
+environment is unclear, leave both systems intact. Check `btrfs subvolume list -u /`,
+the ESP's Fedora grub.cfg and its prefix. Inspect that prefix's grubenv with
+`grub2-editenv PATH list`. With /boot inside the root, GRUB may still use the
+original root's copy while the snapshot is running. Keep that root until GRUB
+and its boot entries have been moved and tested independently.

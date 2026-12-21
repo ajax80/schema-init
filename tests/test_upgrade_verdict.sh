@@ -22,6 +22,27 @@ want() {
     [ "$got" = "$2" ] && [ $r = 0 ] || { echo "FAIL: $1: '$got' (exit $r), want '$2'"; rc=1; }
 }
 bad="unconfirmed the upgrade's record can't be read"
+setup
+echo intent=rollback >> "$T/upg/run"
+want "rollback interrupted" "unconfirmed finish the pending recovery decision"
+export SCHEMA_UPGRADE_FLAG="$T/notice" SCHEMA_UPGRADE_TTY="$T/tty" SCHEMA_BOOTOK_TIMEOUT=0
+export SCHEMA_UPGRADE_VERDICT="$PWD/scripts/schema-upgrade-verdict" SCHEMA_GRUBENV="$T/env"
+printf '#!/bin/sh\necho boot_counter=1\necho boot_success=0\necho schema_fallback_id=snapshot\n' > "$T/bin/grub2-editenv"
+printf '#!/bin/sh\necho "$*" > "%s/desktop"\n' "$T" > "$T/bin/notify-send"
+chmod 755 "$T/bin/"*
+for role in orig snap; do
+    setup
+    result failed 7
+    U=$role PU=orig
+    rm -f "$T/desktop" "$T/notice" "$T/tty"
+    PATH=$T/bin:$PATH bash scripts/schema-bootok >/dev/null 2>&1
+    PATH=$T/bin:$PATH sh scripts/schema-upgrade-verdict --notify
+    for file in tty desktop; do
+        grep -q -- '--rollback' "$T/$file" && grep -q -- "$(if [ "$role" = orig ]; then echo --keep; else echo --retry; fi)" "$T/$file" ||
+            { echo "FAIL: $role notice on $file"; rc=1; }
+    done
+done
+setup
 
 setup; want "installed, right release and kernel" good
 setup; rm "$T/upg/run"; want "no run" none

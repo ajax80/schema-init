@@ -255,5 +255,12 @@ snap disarm --id "$B" && fail "wrong guard disarmed"
 [ ! -s "$T/editenv" ] || fail "wrote to another guard"
 snap disarm --id "$A" || fail "matching guard refused"
 grep -qx 'unset boot_counter' "$T/editenv" || fail "counter not cleared"
+setup
+printf 'schema_fallback_id=%s\nboot_counter=2\n' "$A" > "$T/grubenv"
+snap disarm --id "$A" && fail "unexpected counter accepted"
+snap disarm --id "$A" 1 && fail "counter mismatch accepted"
+snap disarm --id "$B" 2 && fail "foreign spent guard accepted"
+[ ! -s "$T/editenv" ] || fail "changed a mismatched guard"
+snap disarm --id "$A" 2 || fail "matching spent guard refused"
 [ $rc = 0 ] && echo "snapshot_identity: ok"
 exit $rc

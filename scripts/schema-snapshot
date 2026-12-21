@@ -368,11 +368,12 @@ cmd_arm() {
 cmd_disarm() {
   if [ "$#" -gt 0 ]; then
     local env
-    [ "$#" = 2 ] && [ "$1" = --id ] || die "usage: schema-snapshot disarm [--id NAME]"
+    { [ "$#" = 2 ] || [ "$#" = 3 ]; } && [ "$1" = --id ] || die "usage: schema-snapshot disarm [--id NAME]"
     check_name "$2"
     env="$(grub2-editenv "$GRUBENV" list)" || die "cannot read $GRUBENV"
     [ "$(env_value schema_fallback_id "$env")" = "$2" ] || die "fallback changed"
-    case "$(env_value boot_counter "$env")" in ""|3) ;; *) die "upgrade counter changed" ;; esac
+    [ -z "$(env_value next_entry "$env")" ] || die "one-shot boot pending"
+    case "${3-}:$(env_value boot_counter "$env")" in :|:3|2:2|1:1|0:0|-1:-1) ;; *) die "upgrade counter changed" ;; esac
     grub2-editenv "$GRUBENV" unset boot_counter
     grub2-editenv "$GRUBENV" unset schema_fallback_id
     return

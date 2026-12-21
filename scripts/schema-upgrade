@@ -2,7 +2,7 @@
 import fcntl, hashlib, json, tempfile, tomllib, uuid
 from contextlib import contextmanager
 from pathlib import Path
-import argparse, configparser, glob, os, re, shutil, subprocess, sys
+import argparse, configparser, glob, os, re, shlex, shutil, subprocess, sys
 
 ROOT = os.environ.get("SCHEMA_UPGRADE_ROOT", "")
 G = 1 << 30
@@ -357,9 +357,10 @@ def top():
         os.rmdir(path)
 
 
-def guard():
+def guard(protect=None):
     env = dict(line.split("=", 1) for line in command("grub2-editenv", str(grubenv), "list").splitlines() if "=" in line)
     require(not env.get("next_entry"), "another one-shot boot is pending")
+    require(not protect or env.get("saved_entry") != protect, "snapshot is the saved default")
     return env.get("schema_fallback_id"), env.get("boot_counter")
 
 
@@ -412,7 +413,9 @@ def offline_state():
         data = (offline / "offline-transaction-state.toml").read_text()
     except FileNotFoundError:
         return None
-    state = tomllib.loads(data)["offline-transaction-state"]
+    state = tomllib.loads(data).get("offline-transaction-state")
+    require(isinstance(state, dict) and state.get("status"),
+            "offline-transaction-state.toml is incomplete. Check dnf5 offline status and restore the state file before retrying.")
     require(state["status"] in ("download-incomplete", "download-complete", "ready"),
             "offline install may already have started")
     return state
@@ -506,11 +509,12 @@ def cancel(s):
                 require(identity(root) == s["snap_uuid"] and (home.exists() or s["home_uuid"] == "-"), "snapshot changed")
             if home.exists():
                 require(identity(home) == s["home_uuid"], "snapshot home changed")
+            fallback, counter = guard(name)
+            require(not counter or fallback == name, "another guard is armed")
             save(s, cancelling="1")
-            fallback, counter = guard()
             if fallback == name:
-                require(s["phase"] in ("arming", "armed") and counter in (None, "3"), "guard changed")
-                command("schema-snapshot", "disarm", "--id", name)
+                require(s["phase"] in ("arming", "armed") and counter in (None, "3", "2", "1", "0", "-1"), "guard changed")
+                command("schema-snapshot", "disarm", "--id", name, *([counter] if counter and counter != "3" else []))
                 require(guard() == (None, None), "cannot disarm")
             if root.exists() or home.exists():
                 if pinned(volume, name):
@@ -524,6 +528,13 @@ def cancel(s):
     save(s, phase="cancelled")
 
 
+def record(path):
+    lines = path.read_text().splitlines()
+    values = dict(line.split("=", 1) for line in lines)
+    require(len(values) == len(lines), f"duplicate field in {path}")
+    return values
+
+
 def stage(a):
     require(fstype(str(base)) == "btrfs", "requires btrfs")
     root = identity(base)
@@ -532,7 +543,8 @@ def stage(a):
     flags = json.dumps([a.yes, sorted(a.enablerepo)])
     path = directory / "run"
     if path.exists():
-        s = dict(line.split("=", 1) for line in path.read_text().splitlines())
+        s = record(path)
+        require(not s.get("intent"), "finish the pending recovery decision first")
         require(root == s["root_uuid"], "running on a different root; use upgrade recovery")
         require(re.fullmatch("[0-9a-f]{32}", s["id"]), "invalid run id")
         if s["phase"] == "cancelled" and a.cancel:
@@ -553,7 +565,10 @@ def stage(a):
         remember_download(s)
     result = directory / "result"
     if result.exists():
-        prior = dict(line.split("=", 1) for line in result.read_text().splitlines())
+        prior = record(result)
+        if a.cancel and s["phase"] == "armed" and prior == dict(id=s["id"], manifest=s["manifest"], state="refused"):
+            cancel(s)
+            return
         require(prior["id"] != s["id"] and s["phase"] not in ("arming", "armed"), "installation may have started")
         os.replace(result, directory / ("previous-" + s["id"]))
     if a.cancel:
@@ -622,31 +637,236 @@ def stage(a):
     subprocess.run(["dnf5", "offline", "reboot"], check=True)
 
 
+def original_root(volume, uuid):
+    listing = command("btrfs", "subvolume", "list", "-u", str(volume))
+    matches = re.findall(r"\buuid " + re.escape(uuid) + r" path (.+)$", listing, re.M)
+    require(len(matches) == 1, "cannot locate the original root")
+    original = volume / matches[0]
+    require(original.is_relative_to(volume) and original.resolve() == original and identity(original) == uuid,
+            "original root changed")
+    return original
+
+
+def boot_environment(volume, original, snapshot):
+    separate = is_mount("/boot")
+    boot = (base if separate or not snapshot else original) / "boot"
+    prefix = "/grub2" if separate else f"/{original.relative_to(volume)}/boot/grub2"
+    require(is_mount("/boot/efi"), "mount the ESP first")
+    configs = list((base / "boot/efi/EFI").glob("*/grub.cfg"))
+    require(configs, "cannot find the ESP GRUB stub")
+    disk = command("findmnt", "-nro", "UUID", "-T", str(boot))
+    for cfg in configs:
+        lines = [line.strip() for line in cfg.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        require(disk and lines and lines[-1] == "configfile $prefix/grub.cfg"
+                and [line for line in lines if line.startswith("set prefix=")] == ["set prefix=($dev)" + prefix]
+                and [line for line in lines if line.startswith("search ")] == ["search --no-floppy --fs-uuid --set=dev " + disk]
+                and all(line.startswith(("search ", "set prefix=", "export ", "set root=")) for line in lines[:-1]),
+                f"cannot verify GRUB location from {cfg}")
+    path = boot / "grub2/grubenv"
+    cfg = path.with_name("grub.cfg").read_text()
+    require(path.resolve() == path and path.is_file() and "schema_fallback_id" in cfg and "saved_entry" in cfg,
+            "cannot verify the boot guard or saved default")
+    return path
+
+
+def environment(path):
+    env = dict(line.split("=", 1) for line in command("grub2-editenv", str(path), "list").splitlines() if "=" in line)
+    require(not env.get("next_entry"), "another one-shot boot is pending")
+    require(env.get("saved_entry") and (is_mount("/boot") or env.get("env_block")), "unknown GRUB layout")
+    return env
+
+
+def change(path, key, value=None):
+    args = ("unset", key) if value is None else ("set", key + "=" + value)
+    command("grub2-editenv", str(path), *args)
+    require(environment(path).get(key) == value, f"GRUB did not persist {key}")
+
+
+def inspect_boot(s, path, finishing):
+    env = environment(path)
+    name = s["name"]
+    fallback = env.get("schema_fallback_id")
+    counter = env.get("boot_counter")
+    require(fallback in (None, name) and (fallback or counter is None)
+            and counter in (None, "-1", "0", "1", "2", "3"), "guard changed")
+    if not finishing:
+        entry = path.parent.parent / "loader/entries" / (name + ".conf")
+        require(re.findall(r"\brootflags=\S+", entry.read_text()) == ["rootflags=subvol=" + name],
+                "wrong snapshot boot entry")
+    return env
+
+
+def report(s, snapshot, env):
+    print("Running on", "the snapshot" if snapshot else "the original root")
+    if env:
+        spent = env.get("boot_counter") in ("-1", "0", "1") and env.get("boot_success") == "0"
+        print("Next boot:", s["name"] if spent else env["saved_entry"])
+    if s["phase"] == "armed":
+        print("schema-upgrade release", "--retry or --rollback --for-good" if snapshot else "--keep or --rollback")
+
+
+def recovery_pair(volume, s, finishing):
+    name = s["name"]
+    root, home = volume / name, volume / (name + "-home")
+    for path, key in ((root, "snap_uuid"), (home, "home_uuid")):
+        if finishing and not os.path.lexists(path) and (path == root or not os.path.lexists(root)):
+            continue
+        require(path.is_dir() and not path.is_symlink() and identity(path) == s[key], "snapshot UUID mismatch")
+    require(finishing or pinned(volume, name), "snapshot is not pinned")
+    return root, home
+
+
+def recover(a, volume):
+    local = record(directory / "run")
+    status = a.cmd == "status"
+    if status:
+        print("Fedora", local["target"], local["phase"])
+        if local["phase"] == "kept":
+            print("Accepted without confirmation.")
+        verdict = Path(__file__).with_name("schema-upgrade-verdict") if ROOT else "/usr/libexec/schema-init/schema-upgrade-verdict"
+        settings = dict(os.environ, SCHEMA_UPGRADE_DIR=str(directory), SCHEMA_OS_RELEASE=str(base / "etc/os-release"),
+                        SCHEMA_DNF5_STATE=str(offline / "offline-transaction-state.toml"))
+        print(subprocess.check_output([verdict], env=settings, text=True).strip())
+    if local["phase"] in ("finished", "rolled-back", "cancelled"):
+        require(status or (local["phase"] == "finished" and a.finish) or
+                (local["phase"] == "rolled-back" and a.for_good), "run already closed")
+        return
+    current = identity(base)
+    snapshot = current != local["root_uuid"]
+    if status and not snapshot and local["phase"] not in ("armed", "confirmed", "kept"):
+        return
+    original = original_root(volume, local["root_uuid"])
+    s = record(original / "var/lib/schema-upgrade/run") if snapshot else local
+    require(all(local[k] == s[k] for k in ("id", "target", "root_uuid", "manifest", "kernel"))
+            and re.fullmatch("[0-9a-f]{32}", s["id"]), "different upgrade records")
+    name = s["name"]
+    require(re.fullmatch("schema-snap-[0-9]{8}-[0-9]{6}-stage-" + s["id"], name), "invalid snapshot name")
+    require(not snapshot or current == s["snap_uuid"], "wrong running snapshot")
+    require(not s.get("cancelling") and not os.path.lexists(link), "installation or cancellation pending")
+    if not status:
+        require(snapshot == (a.retry or a.for_good), "wrong running root for this decision")
+        require(s["phase"] in (("confirmed", "kept") if a.finish else ("armed",)), "wrong upgrade phase")
+    action = None if status else ("finish" if a.finish else "permanent" if a.for_good else
+                                   "retry" if a.retry else "keep" if a.keep else "rollback")
+    intent = local.get("intent")
+    require(status or not intent or intent == action, "resume the previous decision: " + str(intent))
+    finishing = intent == "finish"
+    root, home = recovery_pair(volume, s, finishing)
+    path = boot_environment(volume, original, snapshot)
+    env = inspect_boot(s, path, finishing)
+    report(s, snapshot, env)
+    if status:
+        if snapshot:
+            result = original / "var/lib/schema-upgrade/result"
+            if result.exists():
+                evidence = record(result)
+                require(all(evidence[k] == s[k] for k in ("id", "manifest")), "unrelated result")
+                print("Original install:", evidence["state"])
+        return
+    if a.retry or (a.rollback and not a.for_good):
+        require(env.get("schema_fallback_id") == name, "missing fallback")
+    if not a.for_good:
+        saved = env["saved_entry"]
+        require(re.fullmatch(r"[a-zA-Z0-9._+-]+", saved) and saved != name, "unexpected GRUB default")
+        entry = path.parent.parent / "loader/entries" / (saved + ".conf")
+        roots = re.findall(r"\brootflags=subvol=/?([^,\s]+)", entry.read_text())
+        require(roots == [str(original.relative_to(volume))], "default does not boot the original root")
+    if action == "permanent":
+        require(env.get("schema_fallback_id") == name or (intent and env["saved_entry"] == name),
+                "missing fallback")
+    print({"finish": "Delete the snapshot and its home", "permanent": "Keep the snapshot as the default",
+           "retry": "Try the upgraded root once", "keep": "Accept this unconfirmed system",
+           "rollback": "Boot the snapshot with its earlier /home on every restart"}[action])
+    ask("Continue?")
+    with (base / "run/schema-snapshot.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        require(record(directory / "run") == local and inspect_boot(s, path, finishing) == env
+                and (not snapshot or record(original / "var/lib/schema-upgrade/run") == s),
+                "boot or run changed during confirmation")
+        recovery_pair(volume, s, finishing)
+        if not intent:
+            save(local, intent=action)
+        require(environment(path) == env, "GRUB changed before writing")
+        if a.for_good and env["saved_entry"] != name:
+            change(path, "saved_entry", name)
+        if action in ("rollback", "retry"):
+            change(path, "boot_success", "0")
+            change(path, "boot_counter", "2" if a.retry else "0")
+            if action == "rollback":
+                local["rollback_boot"] = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
+            local.pop("intent")
+            save(local)
+            print("Restart when ready.")
+            return
+        if env.get("boot_counter") is not None:
+            change(path, "boot_counter")
+        if env.get("schema_fallback_id"):
+            change(path, "schema_fallback_id")
+        final = environment(path)
+        require("boot_counter" not in final and "schema_fallback_id" not in final
+                and (not a.for_good or final["saved_entry"] == name), "guard readback failed")
+    if a.finish:
+        if pinned(volume, name):
+            command("schema-snapshot", "unpin", name)
+        if root.exists() or home.exists():
+            command("schema-snapshot", "delete", "--uuid", s["snap_uuid"], s["home_uuid"], name)
+        require(not root.exists() and not home.exists(), "snapshot deletion incomplete")
+    local.pop("intent")
+    save(local, phase={"permanent": "rolled-back", "finish": "finished", "keep": "kept"}[action])
+    (base / "run/schema-upgrade-unconfirmed").unlink(missing_ok=True)
+    if a.for_good:
+        print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot,")
+        print("mount subvolid=5 on /mnt, verify UUID", s["root_uuid"], "then run btrfs subvolume delete",
+              shlex.quote("/mnt/" + str(original.relative_to(volume))))
+
+
 def main():
     ap = argparse.ArgumentParser(prog="schema-upgrade", description="Fedora release upgrade on a schema-init box")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
     r = sub.add_parser("release", help="upgrade to Fedora N")
     r.add_argument("n", type=int, nargs="?", metavar="N")
     r.add_argument("--dry-run", action="store_true", help="check only")
     r.add_argument("--yes", action="store_true", help="accept the package removals")
     r.add_argument("--enablerepo", action="append", default=[], metavar="ID")
-    r.add_argument("--cancel", action="store_true")
+    choices = r.add_mutually_exclusive_group()
+    for option in ("cancel", "keep", "rollback", "retry", "finish"):
+        choices.add_argument("--" + option, action="store_true")
+    r.add_argument("--for-good", action="store_true")
     a = ap.parse_args()
-    if a.cancel and (a.n or a.dry_run or a.yes or a.enablerepo):
-        ap.error("--cancel takes no other arguments")
-    if not a.cancel and not a.n:
-        ap.error("specify the target release")
-    if not a.dry_run and os.getenv("SCHEMA_UPGRADE_TEST") == "1":
+    recovery = a.cmd == "status"
+    if not recovery:
+        recovery = a.keep or a.rollback or a.retry or a.finish
+        if a.for_good and not a.rollback:
+            ap.error("--for-good requires --rollback")
+        if (recovery or a.cancel) and (a.n is not None or a.dry_run or a.yes or a.enablerepo):
+            ap.error("use a recovery option or --cancel alone")
+        if not (recovery or a.cancel or a.n):
+            ap.error("specify the target release")
+    if (recovery or not a.dry_run) and os.getenv("SCHEMA_UPGRADE_TEST") == "1":
         try:
             require(ROOT or os.geteuid() == 0, "must run as root")
+            if a.cmd == "status":
+                if not (directory / "run").exists():
+                    print("No release upgrade recorded.")
+                    return
+                with top() as volume:
+                    recover(a, volume)
+                return
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             with (directory / "lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                stage(a)
+                if recovery:
+                    with top() as volume:
+                        recover(a, volume)
+                else:
+                    stage(a)
             return
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError, EOFError) as e:
+            if recovery:
+                print("Check btrfs subvolume list -u and the ESP grub.cfg. Verify the original grubenv with grub2-editenv PATH list. Select the intended system at the GRUB menu and leave both roots intact.")
             sys.exit("schema-upgrade: " + str(e))
-    if not a.dry_run:
+    if recovery or not a.dry_run:
         ap.error("only --dry-run is there yet; see docs/release-upgrade.md for the steps by hand")
     if os.geteuid() != 0 and not ROOT:
         sys.exit("schema-upgrade: must run as root")

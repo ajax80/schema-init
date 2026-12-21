@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Fedora upgrade recovery
+TryExec=notify-send
+Exec=/usr/libexec/schema-init/schema-upgrade-verdict --notify
+NoDisplay=true

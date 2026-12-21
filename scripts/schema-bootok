@@ -54,6 +54,31 @@ desktop_up() {
 
 # A half-installed release can still reach the desktop. While one is pending (#701)
 # the boot is good only if its record says so; no answer is not a yes.
+notice() {
+  local reason="$1" choices next="Next boot unknown. Check schema-upgrade status." env
+  case "$reason" in
+    snapshot)
+      reason="Running the fallback snapshot with the earlier /home."
+      choices="schema-upgrade release --retry or schema-upgrade release --rollback --for-good" ;;
+    unconfirmed*)
+      reason="${reason#unconfirmed }"
+      choices="schema-upgrade release --keep or schema-upgrade release --rollback"
+      env="$(grub2-editenv "$GRUBENV" list 2>/dev/null)" &&
+        ! grep -q '^next_entry=.' <<< "$env" &&
+        grep -qx 'boot_success=0' <<< "$env" &&
+        grep -Eq '^boot_counter=(-1|0|1)$' <<< "$env" &&
+        grep -q '^schema_fallback_id=.' <<< "$env" && next="Next boot is the fallback snapshot." ;;
+    *) return ;;
+  esac
+  printf '%s\n%s\n%s\n' "$reason" "$next" "$choices" > "$FLAG"
+  chmod 644 "$FLAG"
+  cat "$FLAG" > "${SCHEMA_UPGRADE_TTY:-/dev/tty1}" 2>/dev/null || :
+}
+
+if [ -e "$RUN" ]; then
+  notice "$("$VERDICT" 2>/dev/null)"
+fi
+
 upgrade_allows() {
   v=""
   v="$("$VERDICT" 2>/dev/null)"
@@ -65,7 +90,7 @@ upgrade_allows() {
     *)
       [ -e "$RUN" ] || return 0
       v="${v#unconfirmed}"; v="${v# }"
-      echo "${v:-the upgrade's record can't be judged}" > "$FLAG"
+      notice "unconfirmed ${v:-the upgrade's record can't be judged}"
       echo "schema-bootok: the upgrade is not confirmed: $(cat "$FLAG"); fallback stays armed" >&2
       exit 1 ;;
   esac
@@ -77,11 +102,11 @@ guard_was="$(guard)"
 waited=0
 while [ "$waited" -lt "$TIMEOUT" ]; do
   if desktop_up; then
-    upgrade_allows
     # not while schema-snapshot arms a guard. No time limit: it always ends, and
     # writing over it would leave the next boot without a fallback
     { exec 9>"$LOCK"; } 2>/dev/null && flock 9 ||
       { echo "schema-bootok: could not mark the boot good: no lock on $LOCK" >&2; exit 1; }
+    upgrade_allows
     marked=1 left="an armed fallback stays armed"
     if [ "$(guard)" = "$guard_was" ]; then
       if ! grub2-editenv "$GRUBENV" set boot_success=1; then
@@ -93,14 +118,17 @@ while [ "$waited" -lt "$TIMEOUT" ]; do
           left="boot_success=1 is still set, so GRUB will not fall back at the next boot"
       fi
     else
+      [ "$v" != good ] || exit 1
       echo "schema-bootok: a guard was armed for the next boot meanwhile; left alone"
+    fi
+    if [ "$marked" = 1 ] && [ "$v" = good ]; then
+      "$VERDICT" --close >/dev/null
     fi
     exec 9>&-
     if [ "$marked" = 0 ]; then
       echo "schema-bootok: could not mark the boot good in $GRUBENV; $left" >&2
       [ ! -e "$RUN" ] || exit 1
     fi
-    [ "$v" != good ] || "$VERDICT" --close >/dev/null
     # after the guard is disarmed: this has no timeout of its own, the unit's could kill it
     schema-ctl verify --write-baseline || echo "schema-bootok: baseline not written" >&2
     [ "$marked" = 1 ] || exit 1
@@ -111,5 +139,8 @@ while [ "$waited" -lt "$TIMEOUT" ]; do
   waited=$((waited + 2))
 done
 
+if [ -e "$RUN" ] && [ "$("$VERDICT" 2>/dev/null)" = good ]; then
+  notice "unconfirmed the install finished but the desktop did not start"
+fi
 echo "schema-bootok: no login user's session (their compositor, or an X server plus their session shell) holding the GPU after ${TIMEOUT}s; boot_success left 0 (fallback stays armed)" >&2
 exit 1
