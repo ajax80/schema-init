@@ -233,11 +233,19 @@ try:
     b.put("/cut-download", "")
     stage("46", answers="y\n")
     assert "phase=download" in state.read_text()
+    cut = Path(b.d) / "cut"
+    shutil.copytree(root, cut)
+    partial = offline / "offline-transaction-state.toml"
+    partial.write_text(partial.read_text().replace("download-complete", "download-incomplete"))
+    assert "--cancel" in stage("46")
+    stage("--cancel", success=True)
+    assert "offline clean" in (root / "calls").read_text()
+    shutil.rmtree(root)
+    cut.rename(root)
     (root / "cut-download").unlink()
     toml = offline / "offline-transaction-state.toml"
     ours = toml.read_text()
     toml.write_text(ours.replace("schema-upgrade-", "foreign-"))
-    stage("--cancel")
     stage("46")
     assert "offline clean" not in (root / "calls").read_text()
     toml.write_text(ours)
@@ -276,10 +284,55 @@ try:
     stage("--cancel")
     assert "boot_counter=3" in (root / "env").read_text()
     (root / "wrong").unlink()
-    original = (offline / "transaction.json").read_bytes()
-    b.put("/usr/lib/sysimage/libdnf5/offline/transaction.json", "{}")
+    fixture = Path(b.d) / "fixture"
+    shutil.copytree(root, fixture)
+    problems = []
+    for case in ("partial", "root-only", "gone", "replaced", "incomplete", "empty-service", "no-esp", "dry"):
+        try:
+            record = dict(line.split("=", 1) for line in state.read_text().splitlines())
+            snap = root / "top" / record["name"]
+            if case in ("partial", "root-only"):
+                state.write_bytes((snap / "var/lib/schema-upgrade/run").read_bytes())
+                (root / "top/schema-snapshot-pins").unlink()
+                (root / "env").unlink()
+                (root / "boot/loader/entries" / (snap.name + ".conf")).unlink()
+                if case == "root-only":
+                    Path(str(snap) + "-home").rmdir()
+                assert "--cancel" in stage("46")
+                stage("--cancel", success=True)
+                assert "delete --uuid snap " in (root / "calls").read_text()
+            elif case in ("gone", "replaced", "incomplete"):
+                if case == "gone":
+                    shutil.rmtree(offline)
+                elif case == "replaced":
+                    (offline / "transaction.json").write_text("{}")
+                else:
+                    toml.write_text(ours.replace("download-complete", "download-incomplete"))
+                stage("--cancel", success=True)
+                assert "phase=cancelled" in state.read_text() and not (root / "env").read_text()
+                assert ("offline clean" in (root / "calls").read_text()) == (case == "incomplete")
+            elif case == "dry":
+                stage("46", "--dry-run", success=True)
+            else:
+                state.unlink()
+                shutil.rmtree(offline)
+                (root / "calls").unlink()
+                if case == "empty-service":
+                    b.put("/etc/schema-init/services/schema-bootok.svc", "")
+                    assert "Install the boot" in stage("46", answers="n\n")
+                else:
+                    b.put("/mounts", "")
+                    assert "ESP" in stage("46", answers="y\n")
+                assert "upgrade --refresh" not in (root / "calls").read_text()
+        except AssertionError:
+            problems.append(case)
+        finally:
+            shutil.rmtree(root)
+            shutil.copytree(fixture, root)
+    assert not problems, problems
+    toml.write_text(ours.replace("download-complete", "running"))
     stage("--cancel")
-    (offline / "transaction.json").write_bytes(original)
+    toml.write_text(ours)
     b.put("/var/lib/schema-upgrade/result", "state=started\n")
     stage("--cancel")
     (state.parent / "result").unlink()

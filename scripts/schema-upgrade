@@ -63,10 +63,18 @@ def check_system(n):
             *lines)
 
 
-def check_staged():
+def check_staged(target=None):
     if os.path.lexists(ROOT + "/system-update"):
         say("FAIL", "another offline update is staged (/system-update); let it run, or remove the link")
         return
+    if target and (directory / "run").exists():
+        try:
+            s = dict(line.split("=", 1) for line in (directory / "run").read_text().splitlines())
+            if s["target"] == str(target) and s["root_uuid"] == identity(base) and can_clean(s):
+                say("PASS", "this upgrade owns the staged download")
+                return
+        except (KeyError, ValueError, OSError):
+            pass
     st = read("/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml") or ""
     m = re.search(r'^status *= *"([^"]+)"', st, re.M)
     if m:
@@ -304,9 +312,11 @@ def command(*args):
     return out.strip()
 
 
-def write(path, data):
+def write(path, data, mode=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         f.write(data)
+        if mode is not None:
+            os.fchmod(f.fileno(), mode)
         f.flush()
         os.fsync(f.fileno())
     os.replace(f.name, path)
@@ -365,13 +375,12 @@ def check(a):
     check_python(t)
     require(not counts["FAIL"], "preflight failed")
     service = base / "etc/schema-init/services/schema-bootok.svc"
-    if not service.exists():
+    require(is_mount("/boot/efi"), "mount the ESP first")
+    if not service.exists() or not service.read_bytes().strip():
         ask("Install the boot confirmation service?")
         service.parent.mkdir(parents=True, exist_ok=True)
         data = (base / "usr/share/schema-init/schema-bootok.svc.example").read_bytes()
-        with service.open("xb") as f:
-            f.write(data)
-        service.chmod(0o644)
+        write(service, data, 0o644)
     return size, sorted([kind, name, arch, version] for key in t
                         for kind in ("Removing", "Downgrading") if key.startswith(kind)
                         for name, arch, version in t[key])
@@ -398,13 +407,41 @@ def marker(s):
     return "--comment=schema-upgrade-" + s["id"]
 
 
+def offline_state():
+    try:
+        data = (offline / "offline-transaction-state.toml").read_text()
+    except FileNotFoundError:
+        return None
+    state = tomllib.loads(data)["offline-transaction-state"]
+    require(state["status"] in ("download-incomplete", "download-complete", "ready"),
+            "offline install may already have started")
+    return state
+
+
+def belongs(s, state):
+    return (state and state.get("verb") == "system-upgrade download"
+            and marker(s) in state.get("cmd_line", "").split()
+            and state.get("target_releasever") == s["target"])
+
+
 def staged(s):
-    state = tomllib.loads((offline / "offline-transaction-state.toml").read_text())["offline-transaction-state"]
-    require(state["status"] in ("download-complete", "ready"), "offline install may already have started")
-    require(state["verb"] == "system-upgrade download" and marker(s) in state["cmd_line"].split()
-            and state["target_releasever"] == s["target"],
-            "another offline transaction is stored")
+    state = offline_state()
+    require(belongs(s, state), "offline transaction missing or replaced; use release --cancel")
+    require(state["status"] != "download-incomplete", "download interrupted; use release --cancel")
     return transaction.read_bytes()
+
+
+def can_clean(s):
+    if not belongs(s, offline_state()):
+        return False
+    if not s.get("manifest"):
+        return s["phase"] == "download"
+    return transaction.exists() and hashlib.sha256(transaction.read_bytes()).hexdigest() == s["manifest"]
+
+
+def pinned(volume, name):
+    pins = volume / "schema-snapshot-pins"
+    return pins.exists() and name in pins.read_text().splitlines()
 
 
 def verify(s):
@@ -434,9 +471,10 @@ def snapshot(s, cancelling=False):
     with top() as volume:
         name = s.get("name") or matches[0].name
         require(name.endswith("-" + label) and "/" not in name, "invalid snapshot name")
-        require(name in (volume / "schema-snapshot-pins").read_text().splitlines(), "snapshot is not pinned")
         path = volume / name
-        pair = identity(path), identity(volume / (name + "-home"))
+        home = volume / (name + "-home")
+        require(cancelling or (pinned(volume, name) and home.exists()), "incomplete snapshot; use release --cancel")
+        pair = identity(path), identity(home) if home.exists() else "-"
         if not s.get("name"):
             require((path / (directory / "run").relative_to(base)).read_bytes() == (directory / "run").read_bytes(),
                     "cannot identify interrupted snapshot")
@@ -455,10 +493,8 @@ def snapshot(s, cancelling=False):
 
 
 def cancel(s):
-    require(not os.path.lexists(link), "offline reboot already scheduled")
-    if s.get("manifest"):
-        if transaction.exists() or not s.get("cleaning"):
-            verify(s)
+    require(not os.path.lexists(link), "offline reboot already scheduled; let the update finish before resuming")
+    clean = can_clean(s)
     if s["phase"] == "snapshot" and not s.get("name"):
         snapshot(s, cancelling=True)
     if s.get("name"):
@@ -467,7 +503,7 @@ def cancel(s):
         with top() as volume:
             root, home = volume / name, volume / (name + "-home")
             if root.exists():
-                require(identity(root) == s["snap_uuid"] and home.exists(), "snapshot changed")
+                require(identity(root) == s["snap_uuid"] and (home.exists() or s["home_uuid"] == "-"), "snapshot changed")
             if home.exists():
                 require(identity(home) == s["home_uuid"], "snapshot home changed")
             save(s, cancelling="1")
@@ -476,14 +512,15 @@ def cancel(s):
                 require(s["phase"] in ("arming", "armed") and counter in (None, "3"), "guard changed")
                 command("schema-snapshot", "disarm", "--id", name)
                 require(guard() == (None, None), "cannot disarm")
-            if home.exists():
-                if name in (volume / "schema-snapshot-pins").read_text().splitlines():
+            if root.exists() or home.exists():
+                if pinned(volume, name):
                     command("schema-snapshot", "unpin", name)
                 command("schema-snapshot", "delete", "--uuid", s["snap_uuid"], s["home_uuid"], name)
-    if s.get("manifest") and transaction.exists():
-        verify(s)
-        save(s, cancelling="1", cleaning="1")
+    if clean and can_clean(s):
+        save(s, cancelling="1")
         command("dnf5", "offline", "clean")
+    else:
+        print("No matching DNF transaction. Left the offline store untouched.")
     save(s, phase="cancelled")
 
 
@@ -512,7 +549,7 @@ def stage(a):
     if not a.cancel:
         require(not s.get("cancelling"), "resume --cancel")
         require((str(a.n), flags) == (s["target"], s["flags"]), "target or flags changed")
-    if s["phase"] == "download" and not s.get("manifest") and transaction.exists():
+    if not a.cancel and s["phase"] == "download" and not s.get("manifest") and transaction.exists():
         remember_download(s)
     result = directory / "result"
     if result.exists():
@@ -520,7 +557,6 @@ def stage(a):
         require(prior["id"] != s["id"] and s["phase"] not in ("arming", "armed"), "installation may have started")
         os.replace(result, directory / ("previous-" + s["id"]))
     if a.cancel:
-        require(s.get("manifest") or not transaction.exists(), "cannot establish ownership of the stored transaction")
         cancel(s)
         return
     if s["phase"] == "check":
@@ -564,7 +600,7 @@ def stage(a):
         snapshot(s)
         save(s, phase="arming")
     name = s["name"]
-    require(not os.path.lexists(link), "offline reboot already scheduled")
+    require(not os.path.lexists(link), "offline reboot already scheduled; let the update finish before resuming")
     fallback, counter = guard()
     require(not counter or (fallback, counter) == (name, "3"), "another guard is armed")
     require(is_mount("/boot/efi"), "mount the ESP first")
@@ -615,7 +651,7 @@ def main():
     if os.geteuid() != 0 and not ROOT:
         sys.exit("schema-upgrade: must run as root")
     check_system(a.n)
-    check_staged()
+    check_staged(a.n)
     check_repos(a.enablerepo)
     got = check_transaction(a.n, a.enablerepo, a.yes)
     t, download = got or ({}, None)

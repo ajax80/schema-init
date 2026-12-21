@@ -122,6 +122,14 @@ all | grep -q usage || fail "--id alone: $(all)"
 refused "--id alone"
 
 # delete --uuid: both must match before either goes
+setup
+snap delete --uuid aaaa-$B - $B && fail "partial delete accepted unexpected home"
+there $B || fail "partial delete removed an existing pair"
+rmdir "$T/top/$B-home"
+snap delete --uuid wrong - $B && fail "partial delete accepted wrong root"
+[ -d "$T/top/$B" ] || fail "partial delete removed wrong root"
+snap delete --uuid aaaa-$B - $B || fail "partial root delete refused"
+gone $B || fail "partial root delete left files"
 setup; snap delete --uuid aaaa-$B aaaa-$B-home $B || fail "delete --uuid: exit $?: $(all)"
 gone $B || fail "delete --uuid: something left"
 for bad in "nope aaaa-$C-home" "aaaa-$C nope"; do

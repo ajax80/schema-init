@@ -226,7 +226,13 @@ cmd_delete() {
   ! is_pinned "$name" || die "$name is pinned; 'schema-snapshot unpin $name' first"
   ! is_running "$name" || die "$name is the running system"
   if [ -n "$root_uuid" ]; then
-    u="$(subvol_uuid "$TOP/$name-home")" || true
+    if [ "$home_uuid" = - ]; then
+      [ -e "$TOP/$name" ] || die "missing partial root"
+      [ ! -e "$TOP/$name-home" ] && [ ! -L "$TOP/$name-home" ] || die "unexpected home subvolume"
+      u=-
+    else
+      u="$(subvol_uuid "$TOP/$name-home")" || true
+    fi
     [ "$u" = "$home_uuid" ] || die "$name-home is not subvolume $home_uuid (${u:-missing}); nothing deleted"
     # no root at all: a delete that was cut off, and the home proves whose it is
     if [ -e "$TOP/$name" ]; then
@@ -240,7 +246,7 @@ cmd_delete() {
   # with the root gone the entry can't boot, whatever happens to the home
   rm -f "$ENTRIES/$name.conf"
   rm -rf "${BOOT:?}/$name"
-  if ! btrfs subvolume delete "$TOP/$name-home" >/dev/null 2>&1 && [ -n "$root_uuid" ]; then
+  if [ "$home_uuid" != - ] && ! btrfs subvolume delete "$TOP/$name-home" >/dev/null 2>&1 && [ -n "$root_uuid" ]; then
     die "$name is gone, but $name-home could not be deleted; run the same command again"
   fi
   umount_top
