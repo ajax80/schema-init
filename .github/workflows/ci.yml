@@ -92,10 +92,11 @@ jobs:
         run: |
           docker run --rm --device /dev/kvm -v "$PWD:/src" -w /src registry.fedoraproject.org/fedora:44 sh -ec '
             dnf -y -q --disablerepo=fedora-cisco-openh264 install gcc make glibc-static file cpio busybox \
-              grub2-efi-x64-modules grub2-tools-extra edk2-ovmf mtools dosfstools util-linux \
+              grub2-efi-x64-modules grub2-tools-extra grub2-tools-minimal edk2-ovmf mtools dosfstools btrfs-progs util-linux \
               qemu-system-x86-core kernel-core e2fsprogs fakeroot zstd xz
             export KERNEL=$(ls /lib/modules/*/vmlinuz | head -1)
             sh tests/qemu-ci/grub-fallback.sh
+            sh tests/qemu-ci/grub-layouts.sh
             sh tests/qemu-ci/verify-guest.sh'
 
   # The C unit tests under ASan + UBSan; leaks off (PID 1's tables live

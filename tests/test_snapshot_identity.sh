@@ -15,7 +15,7 @@ stub rmdir 'exit 0'
 stub schema-bootok 'exit 0'
 stub schema-ctl 'echo "$*" >> '"$T"'/ctl'
 stub grubby 'printf "%s\n" "kernel=\"/boot/vmlinuz-1\"" "initrd=\"/boot/initramfs-1.img\"" "args=\"ro rootflags=subvol=root quiet\"" "root=\"UUID=x\""'
-stub grub2-editenv 'case "$2" in list) cat '"$T"'/grubenv 2>/dev/null ;; *) shift; echo "$*" >> '"$T"'/editenv ;; esac'
+stub grub2-editenv 'case "$2" in list) cat '"$T"'/grubenv 2>/dev/null ;; *) shift; echo "$*" >> '"$T"'/editenv; [ -e '"$T"'/no_block ] || echo env_block=512+1 >> '"$T"'/grubenv ;; esac'
 # show prints the other UUIDs as the real one does
 stub btrfs 'case "$2" in
 snapshot) [ "$3" = "$FAIL_SNAP" ] && exit 1; mkdir -p "$4/etc" && printf "x / btrfs subvol=root 0 0\n" > "$4/etc/fstab" ;;
@@ -93,6 +93,12 @@ set boot_success=0
 set boot_counter=3" ] || fail "arm --id: wrote $(cat "$T/editenv")"
 setup; snap arm 3 || fail "arm: exit $?: $(all)"
 grep -qx "set schema_fallback_id=$D" "$T/editenv" || fail "arm: not the newest: $(cat "$T/editenv")"
+
+# on btrfs GRUB counts only in the env_block, which an older grub2-editenv doesn't add
+setup; : > "$T/no_block"; snap arm --id $B 3 && fail "no env_block: exited 0"
+all | grep -q 'not armed: GRUB' || fail "no env_block: $(all)"
+grep -qx 'unset boot_counter' "$T/editenv" || fail "no env_block: left armed"
+rm "$T/no_block"
 
 refused() {
     [ ! -e "$T/editenv" ] || fail "$1: wrote $(cat "$T/editenv")"

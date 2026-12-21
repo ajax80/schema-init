@@ -133,7 +133,7 @@ The grub.cfg header is the F45 one, including its `next_entry` and `env_block` h
 
 | Case | `sepboot` | `inroot-block` | `inroot-file` |
 |---|---|---|---|
-| `bootok`: snapshot runs bootok's writes, two more reboots | `snap,new,new` | `snap,new,new` | `snap,snap,snap` |
+| `bootok`: snapshot runs bootok's writes, two more reboots | `snap,new,new` | `snap,new,new` | `snap,snap,snap` (seen: no fallback) |
 | `silent`: snapshot writes nothing, two more reboots | `snap,snap,snap` | `snap,snap,snap` | `snap,snap,snap` |
 
   Two cases record what happens without a prediction, and only fail if no entry boots: `next-left` (`next_entry=new`, `boot_counter=3`) and `next-spent` (`next_entry=new`, `boot_counter=0`).

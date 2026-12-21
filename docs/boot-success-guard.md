@@ -82,6 +82,16 @@ after every mkconfig.
 Validate the counting logic under vmtest (boot, withhold `boot_success`, reboot,
 assert the fallback id is chosen) before trusting it on hardware.
 
+## After a fallback
+
+The snapshot's own `schema-bootok` marks that boot good and clears the counter, so the
+next reboot goes back to the default entry, broken or not. To stay on the snapshot,
+pick its entry again. `tests/qemu-ci/grub-layouts.sh` shows this under real GRUB.
+
+With `/boot` on btrfs, GRUB can only count in grubenv's `env_block`, which
+`grub2-editenv` adds at its first write on Fedora 44 and later. Without it
+(`grub2-editenv list | grep env_block`) the guard never fires.
+
 ## Tunables / defaults
 
 - `boot_counter` (arm's `N`): **2**. The new entry gets **N−1** boots: GRUB's stock

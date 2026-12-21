@@ -246,7 +246,7 @@ entry_boots_snapshot() {
 }
 
 cmd_arm() {
-  local force=0 n=2 id="" rc=0 usage="usage: schema-snapshot arm [--force] [--id NAME] [N]"
+  local force=0 n=2 id="" named=0 rc=0 usage="usage: schema-snapshot arm [--force] [--id NAME] [N]"
   while [ $# -gt 0 ]; do
     # a stray word would land in grubenv as boot_counter and break the guard's GRUB arithmetic
     case "$1" in
@@ -263,6 +263,7 @@ cmd_arm() {
   case "$n" in 0*|????*) n=0 ;; esac
   [ "$n" -ge 2 ] || die "arm: N must be 2 to 999, no leading zero (N-1 boots of the new entry before the fallback)"
   if [ -n "$id" ]; then
+    named=1
     # a finished guard leaves schema_fallback_id behind; the counter is what arms it
     ! grub2-editenv "$GRUBENV" list | grep -q '^boot_counter=.' ||
       die "a guard is already armed (fallback=$(fallback_id)); 'schema-snapshot disarm' first"
@@ -286,6 +287,10 @@ cmd_arm() {
   grub2-editenv "$GRUBENV" set boot_success=0
   # last: this is what arms it
   grub2-editenv "$GRUBENV" set boot_counter="$n"
+  if [ "$named" = 1 ] && [ "$(findmnt -no FSTYPE -T "$GRUBENV")" = btrfs ] && ! grep -aq '^env_block=' "$GRUBENV"; then
+    cmd_disarm >/dev/null
+    die "not armed: GRUB can't save its counter to a file on btrfs, and this grub2-editenv adds no env_block; update grub2-tools"
+  fi
   echo "armed: fallback=$id boot_counter=$n"
 }
 

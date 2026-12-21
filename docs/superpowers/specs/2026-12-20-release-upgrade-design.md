@@ -54,16 +54,21 @@ noted.
 - The ESP's grub.cfg names the original root's `/boot/grub2` by path. With `/boot`
   inside the root, booting a snapshot doesn't change which grubenv file GRUB
   reads, but the snapshot's `/boot/grub2/grubenv` is a different file.
-- So `schema-bootok` on a fallback root behaves differently per layout:
+- So what happens after a fallback depends on the layout. Seen under real GRUB
+  (`tests/qemu-ci/grub-layouts.sh`):
 
-  | Layout | What its writes do | Next reboot |
+  | Layout | The snapshot runs `schema-bootok` as today | It writes nothing |
   |---|---|---|
-  | separate `/boot` | clear the real guard | `saved_entry`: the broken root |
-  | `/boot` in root, with `env_block` | clear the shared counter | `saved_entry`: the broken root |
-  | `/boot` in root, no `env_block` | change a file GRUB doesn't read | the snapshot again (seen 2026-09-17) |
+  | separate `/boot` | next reboot: the broken root | stays on the snapshot |
+  | `/boot` in root, with `env_block` | next reboot: the broken root | stays on the snapshot |
+  | `/boot` in root, no `env_block` | no fallback at all | no fallback at all |
 
-  The first two rows come from reading the code and the disk. PR 1 proves or
-  corrects them in QEMU before anything is built on them.
+- In the last layout GRUB can't save to the file ("sparse file not allowed"), so the
+  counter never moves and the guard never fires. The current `grub2-editenv` adds the
+  block at its first write, so arming converts such a box. An older one doesn't:
+  `arm --id` then disarms and refuses.
+- With the counter used up, `09_schema_fallback` picks the snapshot even when
+  `next_entry` names another entry.
 - `schema-bootok` looks only for a login user's session holding the GPU.
 - `schema-system-update` removes `/system-update` and reboots after a failed
   transaction too. The exit code only reaches the log.
@@ -221,7 +226,8 @@ isn't a sandbox for hostile input, and this doesn't claim to be one.
 ## Changes to `schema-snapshot`
 
 - `create --no-prune --pin --json` prints the name and both subvolume UUIDs.
-- `arm --id NAME [N]` arms that snapshot and refuses if another guard is armed.
+- `arm --id NAME [N]` arms that snapshot. It refuses if another guard is armed, or if
+  GRUB couldn't save the counter.
 - Pinned snapshots survive `prune`, and `delete` refuses them until unpinned.
 - `delete --uuid ROOT HOME` deletes only when both match.
 
@@ -242,8 +248,7 @@ variable. `--dry-run` keeps working throughout.
 5. **Recovery:** `status`, the notices, `--keep`, `--rollback`, `--finish`, docs. This
    PR turns the command on, after the VM runs below pass.
 
-If PR 1 shows the layouts behave differently from the table, the recovery section
-is corrected before PR 2.
+PR 1's runs matched what the recovery section assumes, so it stands.
 
 ## Tests
 
