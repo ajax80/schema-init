@@ -7,7 +7,7 @@ fail() { echo "FAIL: $*"; rc=1; }
 mkdir "$T/bin"
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod 755 "$T/bin/$1"; }
 stub id 'echo 0'
-stub findmnt 'case "$*" in *FSTYPE*) echo btrfs ;; *"SOURCE /home") echo "/dev/fake[/${ON:-}${ON:+-}home]" ;; *SOURCE*) echo "/dev/fake[/${ON:-root}]" ;; *) exit 1 ;; esac'
+stub findmnt 'case "$*" in *FSTYPE*) echo btrfs ;; *"-T "*) [ -z "$FAIL_FIND" ] || exit 1; case "$*" in *"/home") echo "/dev/fake[/${ON_HOME:-home}]" ;; *) echo "/dev/fake[/${ON:-root}]" ;; esac ;; *"SOURCE /home") echo "/dev/fake[/${ON:-}${ON:+-}home]" ;; *SOURCE*) echo "/dev/fake[/${ON:-root}]" ;; *) exit 1 ;; esac'
 stub mktemp 'echo '"$T"'/top'
 stub mount 'exit 0'
 stub umount 'exit 0'
@@ -192,6 +192,42 @@ setup; printf 'next_entry=old\nenv_block=512+1\nnext_entry=\n' > "$T/grubenv"
 snap arm --id $B 3 || fail "stale next_entry: exit $?: $(all)"
 setup; sed -i 's/^options .*/& rootflags=subvol=root/' "$T/entries/$B.conf"
 snap arm --id $B 3 && fail "two rootflags: exited 0"; refused "two rootflags"
+
+# a pin list that can't be read stays as it is, and nothing is taken for unpinned
+stub cat 'case "$*" in *schema-snapshot-pins) exit 1 ;; esac; exec /bin/cat "$@"'
+setup; pin $A; snap create --no-prune --pin --json t && fail "pins unreadable, create: exited 0"
+[ "$(/bin/cat "$T/top/schema-snapshot-pins")" = $A ] || fail "pins unreadable, create: list changed"
+snap unpin $A && fail "pins unreadable, unpin: exited 0"
+[ "$(/bin/cat "$T/top/schema-snapshot-pins")" = $A ] || fail "pins unreadable, unpin: list changed"
+snap delete $A && fail "pins unreadable, delete: exited 0"
+SCHEMA_SNAP_KEEP=1 snap prune && fail "pins unreadable, prune: exited 0"
+for s in $A $B $C $D; do there $s || fail "pins unreadable: $s went"; done
+rm "$T/bin/cat"
+setup; printf '%s\n' $A $B > "$T/top/schema-snapshot-pins"; snap unpin $A || fail "unpin one: $(all)"
+[ "$(cat "$T/top/schema-snapshot-pins")" = $B ] || fail "unpin one: left $(cat "$T/top/schema-snapshot-pins")"
+
+# a path is not a name
+setup; pin $A
+for bad in "$B/../$A" "$B/" "schema-snap-/../$A"; do
+    snap delete "$bad" && fail "delete '$bad': exited 0"
+    snap delete --uuid aaaa-$A aaaa-$A-home "$bad" && fail "delete --uuid '$bad': exited 0"
+    snap unpin "$bad" && fail "unpin '$bad': exited 0"
+    snap arm --id "$bad" 3 && fail "arm --id '$bad': exited 0"
+done
+refused "arm --id path"
+for s in $A $B; do there $s || fail "path: $s went"; done
+
+# what is running, or armed, can't be told: nothing goes
+setup; for what in FAIL_FIND FAIL_LIST; do
+    export $what=1
+    snap delete $A && fail "$what: delete exited 0"
+    SCHEMA_SNAP_KEEP=1 snap prune && fail "$what: prune exited 0"
+    unset $what
+    for s in $A $B $C $D; do there $s || fail "$what: $s went"; done
+done
+# only the snapshot's home is mounted
+setup; ON_HOME=$A-home snap delete $A && fail "home running: exited 0"
+there $A || fail "home running: went"
 
 [ $rc = 0 ] && echo "snapshot_identity: ok"
 exit $rc

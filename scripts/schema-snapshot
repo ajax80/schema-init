@@ -49,30 +49,45 @@ lock() { exec 9>"$LOCK"; flock -w 30 9 || die "another schema-snapshot is runnin
 
 # at the top of the btrfs volume: a snapshot would carry an old copy of a list kept in the root.
 # These need the top mounted
-is_pinned() {
-  [ -e "$TOP/schema-snapshot-pins" ] || return 1
-  local pins
-  pins="$(cat "$TOP/schema-snapshot-pins")" || die "cannot read the pinned snapshots"
-  grep -qxF -- "$1" <<< "$pins"
+read_pins() {
+  PINS=""
+  [ ! -e "$TOP/schema-snapshot-pins" ] || PINS="$(cat "$TOP/schema-snapshot-pins")" || die "cannot read the pinned snapshots"
 }
-write_pins() { cat > "$TOP/schema-snapshot-pins.new" && sync "$TOP/schema-snapshot-pins.new" && mv "$TOP/schema-snapshot-pins.new" "$TOP/schema-snapshot-pins"; }
-pin() { { [ ! -e "$TOP/schema-snapshot-pins" ] || cat "$TOP/schema-snapshot-pins"; echo "$1"; } | write_pins; }
+is_pinned() { read_pins; grep -qxF -- "$1" <<< "$PINS"; }
+write_pins() {
+  printf '%s\n' "$1" > "$TOP/schema-snapshot-pins.new" && sync "$TOP/schema-snapshot-pins.new" &&
+    mv "$TOP/schema-snapshot-pins.new" "$TOP/schema-snapshot-pins" || die "cannot write the pinned snapshots"
+}
+pin() { read_pins; write_pins "${PINS:+$PINS
+}$1"; }
+
+# it ends up in paths handed to rm and btrfs
+check_name() { case "$1" in */*) die "not a snapshot name: $1" ;; "$PREFIX_SNAP-"?*) ;; *) die "not a snapshot: $1" ;; esac; }
 
 cmd_unpin() {
   local name="${1:?usage: schema-snapshot unpin <name>}"
+  local rest rc=0
+  check_name "$name"
   mount_top
   is_pinned "$name" || die "$name is not pinned"
-  { grep -vxF -- "$name" "$TOP/schema-snapshot-pins" || true; } | write_pins
+  # 1: it was the only one
+  rest="$(grep -vxF -- "$name" <<< "$PINS")" || rc=$?
+  [ "$rc" -le 1 ] || die "cannot read the pinned snapshots"
+  write_pins "$rest"
   umount_top
   echo "unpinned: $name"
 }
 
 # after a fallback the snapshot is the running system
-is_running() {
-  case "$(findmnt -no SOURCE /)" in *"[/$1]") return 0 ;; esac
-  case "$(findmnt -no SOURCE /home)" in *"[/$1-home]") return 0 ;; esac
-  return 1
+RUNNING=""
+read_running() {
+  local r h
+  r="$(findmnt -nro SOURCE -T /)" && [ -n "$r" ] && h="$(findmnt -nro SOURCE -T /home)" && [ -n "$h" ] ||
+    die "cannot tell which system is running; nothing deleted"
+  RUNNING="$r
+$h"
 }
+is_running() { case "$RUNNING" in *"[/$1]"*|*"[/$1-home]"*) return 0 ;; esac; return 1; }
 
 info_field() { grubby --info=DEFAULT | sed -n "s/^$1=\"\\(.*\\)\"/\\1/p"; }
 
@@ -162,11 +177,17 @@ cmd_create() {
 # the armed guard boots schema_fallback_id on a failed boot; deleting that
 # snapshot leaves the guard pointing at nothing (11-21: create's prune deleted
 # post-bootfix, verify caught it)
-fallback_id() { grub2-editenv "$GRUBENV" list 2>/dev/null | sed -n 's/^schema_fallback_id=//p' || true; }
+fallback_id() {
+  local env
+  [ -e "$GRUBENV" ] || return 0
+  env="$(grub2-editenv "$GRUBENV" list)" || die "cannot read $GRUBENV, so not which snapshot is armed"
+  sed -n 's/^schema_fallback_id=//p' <<< "$env" | tail -1
+}
 
 cmd_prune() {
   local snaps old n pinned
   pinned="$(fallback_id)"
+  read_running
   mount_top
   mapfile -t snaps < <(ls -1 "$TOP" 2>/dev/null | grep -E "^$PREFIX_SNAP-[0-9]{8}-[0-9]{6}-" | grep -v -- '-home$' | sort)
   n=${#snaps[@]}
@@ -193,9 +214,12 @@ cmd_delete() {
   fi
   name="${1:?usage: schema-snapshot delete [--uuid <root> <home>] <name>}"
   case "$name" in "$PREFIX_SNAP-"*) ;; *) die "refusing to delete non-snapshot subvol: $name" ;; esac
+  check_name "$name"
   # list shows it, but it goes with its snapshot, or not at all
   case "$name" in *-home) die "$name is the home of ${name%-home}; delete that" ;; esac
-  [ "$name" != "$(fallback_id)" ] || die "$name is the armed fallback; 'schema-snapshot disarm' first"
+  u="$(fallback_id)"
+  [ "$name" != "$u" ] || die "$name is the armed fallback; 'schema-snapshot disarm' first"
+  read_running
   mount_top
   ! is_pinned "$name" || die "$name is pinned; 'schema-snapshot unpin $name' first"
   ! is_running "$name" || die "$name is the running system"
@@ -292,6 +316,7 @@ cmd_arm() {
   [ "$n" -ge 2 ] || die "arm: N must be 2 to 999, no leading zero (N-1 boots of the new entry before the fallback)"
   if [ -n "$id" ]; then
     named=1
+    check_name "$id"
     # a finished guard leaves schema_fallback_id behind; the counter is what arms it
     env="$(grub2-editenv "$GRUBENV" list)" || die "cannot read $GRUBENV"
     [ -z "$(env_value boot_counter "$env")" ] ||
