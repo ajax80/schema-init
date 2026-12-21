@@ -86,7 +86,9 @@ noted.
 schema-upgrade release N [--dry-run] [--yes] [--enablerepo ID]
 schema-upgrade status
 schema-upgrade release --keep       accept this system although the upgrade is unconfirmed
-schema-upgrade release --rollback   go back to the snapshot: for one boot, or for good
+schema-upgrade release --rollback   boot the snapshot from now on, until you decide
+             --rollback --for-good  make the snapshot the system
+schema-upgrade release --retry      from the snapshot: boot the upgraded system once more
 schema-upgrade release --finish     delete this upgrade's snapshot
 schema-upgrade release --cancel     before the install only: drop what this run staged
 ```
@@ -141,6 +143,9 @@ Anything saved after that is still on the disk, but not in that system.
   they differ it doesn't install, records `refused`, removes the link and reboots.
 - It records `started` with the run ID and manifest hash, fsynced, before `_execute`.
 - It records `ok` or `failed` with the exit code before it removes the link.
+- If it finds `started` already recorded for this run, the install was cut off (a
+  power cut, say). It never runs the transaction again: it records `interrupted`,
+  removes the link and boots on, with the guard still armed.
 
 Updates that aren't part of a run go through as they do today.
 
@@ -151,14 +156,16 @@ Updates that aren't part of a run go through as they do today.
 | Root | Recorded result | What bootok does |
 |---|---|---|
 | any | no run pending | as today |
-| original | nothing, or `refused` | as today: nothing was installed |
+| original | `refused`, or the phase shows the install boot was never reached | as today: nothing was installed |
 | original | `ok`, os-release is N, target kernel running | mark good |
-| original | `started`, `failed`, or `ok` with the wrong release or kernel | leave the guard, report |
+| original | `started`, `interrupted`, `failed`, or `ok` with the wrong release or kernel | leave guard and baseline, report |
+| original | missing, unreadable, or another run's ID or hash, once the install could have started | leave guard and baseline, report |
+| neither the original nor the snapshot | any | leave guard and baseline, report |
 | snapshot | any | write nothing: no guard change, no new baseline |
 
 A snapshot knows what it is because the run was recorded before the snapshot was
-taken and its own root UUID isn't the original's. A state file it can't read counts
-as unconfirmed.
+taken and its own root UUID isn't the original's. "Never reached" needs proof: the
+phase is before arming, or it is armed and `/system-update` was never created.
 
 Failed kernel modules, services that hit a start limit, and `verify` findings are
 reported but don't hold the boot back. They must not roll back a complete upgrade.
@@ -173,16 +180,30 @@ which system the next restart boots if that can be determined, and the two comma
 
 - **`--keep`** runs only on the original root. It clears this run's guard and keeps
   the snapshot pinned. The record still says unconfirmed.
-- **`--rollback`** asks: one boot, or for good. For one boot it uses `next_entry`.
-  For good, it finds the grubenv GRUB reads, writes the snapshot as the default
-  there, reads it back, and only then clears the guard. The snapshot's root, home
-  and boot files stay protected from prune and delete.
-- If it can't tell which grubenv GRUB reads, `--rollback` changes nothing and prints
-  the steps by hand.
+- **`--rollback`** leaves the guard armed and uses up its counter, so every restart
+  boots the snapshot until the user decides. A one-boot visit isn't offered:
+  `09_schema_fallback` overrides `next_entry` once the counter is used up, so it
+  couldn't be promised.
+- **`--retry`**, from the snapshot, gives the upgraded system one more boot. The
+  guard stays armed behind it.
+- **`--rollback --for-good`** finds the grubenv GRUB reads, writes the snapshot as the
+  default there, reads it back, and only then clears the guard. It then records the
+  run as rolled back in the snapshot's own state, which ends the pending run:
+  `schema-bootok` works as today from the next boot. The snapshot's root, home and
+  boot files stay protected from prune and delete. The upgraded root stays on disk,
+  and the command prints how to delete it.
+- All of these refuse a `next_entry` that somebody else set. If they can't tell which
+  grubenv GRUB reads, they change nothing and print the steps by hand.
+
+The snapshot's own run file is older than the snapshot's UUIDs and the result. From
+the snapshot, the command mounts the top of the btrfs volume, finds the original root
+by its recorded UUID, and reads the run file there. The run ID, target and original
+UUID must match the snapshot's copy, and the snapshot's UUID must match the mounted
+root. If any of that fails, it changes nothing and prints the steps by hand.
 
 `--finish` runs only after a confirmed or kept upgrade, on the original root. It
-deletes the snapshot pair when both UUIDs match the record, and clears the guard
-only if it names that snapshot.
+checks both UUIDs against the record, clears the guard if it names that snapshot,
+reads it back, and only then deletes the pair.
 
 ## Testing the kernel modules
 
@@ -212,7 +233,8 @@ The upgrading path refuses to run until PR 5; tests enable it with an environmen
 variable. `--dry-run` keeps working throughout.
 
 1. **Snapshot identity and boot facts.** The `schema-snapshot` changes, and QEMU runs
-   with real GRUB for all three layouts: fallback, then two more reboots.
+   with real GRUB for all three layouts: fallback, then two more reboots, with boots
+   left on the counter and with none, and with `next_entry` set.
 2. **State and verdict.** The run file, the `schema-system-update` hook, and
    `schema-bootok` reading it. They ship together.
 3. **Kernel module test build.**
@@ -230,8 +252,8 @@ is corrected before PR 2.
   writes and between arming and the reboot.
 - **VM, F44 to F45, before the command is turned on:** a successful upgrade; a disk
   too small; an akmod that doesn't build; power cut during the install; a first boot
-  with no desktop; fallback followed by two reboots with no choice made; `--rollback`
-  interrupted halfway. Separate `/boot` and `/boot` inside the root.
+  with no desktop; fallback followed by two reboots with no choice made; `--rollback`,
+  `--retry` and `--rollback --for-good`, the last also interrupted halfway. Separate `/boot` and `/boot` inside the root.
 - **Loading a module** is tested in a VM on its own. Signed modules under Secure Boot
   are not covered, and the docs say so.
 
