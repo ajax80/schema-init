@@ -69,6 +69,9 @@ noted.
   `arm --id` then disarms and refuses.
 - With the counter used up, `09_schema_fallback` picks the snapshot even when
   `next_entry` names another entry.
+- The package ships `schema-bootok` but not its service, so a box set up from COPR
+  can't arm a guard (Eli, 2026-12-20). There `schema-verify-baseline.svc` writes the
+  baseline instead.
 - `schema-bootok` looks only for a login user's session holding the GPU.
 - `schema-system-update` removes `/system-update` and reboots after a failed
   transaction too. The exit code only reaches the log.
@@ -102,8 +105,9 @@ schema-upgrade release --cancel     before the install only: drop what this run 
 
 ## The run
 
-A run has an ID and a state file, `/var/lib/schema-upgrade/run.json`, written to a
-temporary file, fsynced and renamed. It records the phase, the target release, the
+A run has an ID and a state file, `/var/lib/schema-upgrade/run`, written to a
+temporary file, fsynced and renamed. It holds `key=value` lines, not JSON: the
+installer step reads it in plain sh, while the upgrade is replacing Python. It records the phase, the target release, the
 flags, the boot ID, the original root's subvolume UUID, the transaction manifest
 and its hash, the target kernel, and the snapshot's name and both UUIDs. Every
 action is recorded as intended before it happens. On resume the command compares
@@ -115,7 +119,8 @@ stops.
 
 1. **Check.** The preflight as it is today, with two changes: a staged offline
    update that belongs to this run is not a failure, and schema-init's own
-   repository not loading for Fedora N is a FAIL instead of a warning.
+   repository not loading for Fedora N is a FAIL instead of a warning. If the box has
+   no guard service, the command offers to install it, and stops if that's declined.
 2. **Update N-1.** `dnf upgrade --refresh`, shown and confirmed. If the kernel or
    schema-init changed, ask for a reboot, and require a new boot ID on resume.
    Then repeat step 1 even if no reboot was needed.
@@ -152,7 +157,8 @@ Anything saved after that is still on the disk, but not in that system.
   power cut, say). It never runs the transaction again: it records `interrupted`,
   removes the link and boots on, with the guard still armed.
 
-Updates that aren't part of a run go through as they do today.
+Updates that aren't part of a run go through as they do today. So does any other
+transaction once the run has its result, a repair for instance.
 
 ## When a boot counts as good
 
@@ -170,7 +176,9 @@ Updates that aren't part of a run go through as they do today.
 
 A snapshot knows what it is because the run was recorded before the snapshot was
 taken and its own root UUID isn't the original's. "Never reached" needs proof: the
-phase is before arming, or it is armed and `/system-update` was never created.
+phase is before arming, or it is armed, no result was recorded, and dnf's own state
+still says `download-complete` or `ready`. The installer step records `started`
+before it runs dnf, and doesn't run it if it can't.
 
 Failed kernel modules, services that hit a start limit, and `verify` findings are
 reported but don't hold the boot back. They must not roll back a complete upgrade.

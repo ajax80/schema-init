@@ -19,7 +19,7 @@ chmod 755 "$T/bin"
 for n in kwin_wayland gnome-shell cinnamon Xorg X kwin_x11 plasmashell lightdm-greeter; do
     printf '#!/bin/sh\n[ "$CARD" = 1 ] && exec 3</dev/dri/card0\nwhile :; do sleep 1; done\n' > "$T/bin/$n"
 done
-printf '#!/bin/sh\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" > "$T/bin/grub2-editenv"
+printf '#!/bin/sh\n[ "$2" = list ] && { cat "%s/envlist" 2>/dev/null; exit; }\ngrep -qxF -e "$2" -e "$2 $3" "%s/envfail" 2>/dev/null && exit 1\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" "$T" "$T" > "$T/bin/grub2-editenv"
 # pinned, so the host's login.defs can't move 990/1000 across the line
 printf 'UID_MIN 1000\nUID_MIN 500\nUID_MAX 60000\n' > "$T/login.defs"
 printf '#!/bin/sh\necho "$@" >> "%s/ctl"\necho ctl >> "%s/order"\nexit "${CTL_RC:-0}"\n' "$T" "$T" > "$T/bin/schema-ctl"
@@ -28,8 +28,9 @@ chmod 755 "$T/bin/"*
 # $@: name:uid:card for each process, started in order. Writes bootok's exit
 # code to $T/rc.
 run() {
-    rm -f "$T/editenv" "$T/rc" "$T/err" "$T/ctl" "$T/order"
+    rm -f "$T/editenv" "$T/rc" "$T/err" "$T/ctl" "$T/order" "$T/unconfirmed" "$T/bootok.err"
     unshare -r --map-auto -p -f -m --mount-proc env -i PATH="$T/bin:$PATH" T="$T" BOOTOK="$BOOTOK" PROCS="$*" CTL_RC="${CTL_RC:-0}" \
+        SCHEMA_UPGRADE_DIR="$T/upg" SCHEMA_UPGRADE_VERDICT="$T/verdict" SCHEMA_UPGRADE_FLAG="$T/unconfirmed" SCHEMA_SNAP_LOCK="$T/lock" \
         SCHEMA_BOOTOK_TIMEOUT=4 SCHEMA_GRUBENV="$T/grubenv" SCHEMA_LOGIN_DEFS="$T/login.defs" sh -c '
         mount -t tmpfs tmpfs /dev/dri || exit 1
         : > /dev/dri/card0
@@ -44,7 +45,7 @@ run() {
                 sleep 0.1; i=$((i+1))
             done
         done
-        rc=0; "$BOOTOK" >/dev/null 2>&1 || rc=$?
+        rc=0; "$BOOTOK" >/dev/null 2>"$T/bootok.err" || rc=$?
         echo "$rc" > "$T/rc"
     ' || { echo "FAIL: $(cat "$T/err" 2>/dev/null || echo "namespace setup ($*)")"; exit 1; }
 }
@@ -88,6 +89,62 @@ run kwin_wayland:990:1
 [ ! -e "$T/ctl" ] || { echo "FAIL: timed-out boot wrote the baseline"; fail=1; }
 CTL_RC=1 run kwin_wayland:1000:1
 [ "$(cat "$T/rc")" = 0 ] || { echo "FAIL: a failed baseline write failed the boot"; fail=1; }
+
+# a release upgrade is pending (#701): its verdict decides, not the desktop alone
+mkdir "$T/upg"
+verdict() { printf 'id=r1\nphase=armed\ntarget=46\n' > "$T/upg/run"; printf '#!/bin/sh\n[ "$1" = --close ] && echo closed > "%s/closed"\necho "%s"\n' "$T" "$1" > "$T/verdict"; rm -f "$T/closed"; chmod 755 "$T/verdict"; }
+bad() { echo "FAIL: $*: rc=$(cat "$T/rc"), $(cat "$T/bootok.err")"; fail=1; }
+marked() { grep -q 'set boot_success=1' "$T/editenv" 2>/dev/null && grep -q 'unset boot_counter' "$T/editenv" && [ -e "$T/ctl" ] && [ "$(cat "$T/rc")" = 0 ]; }
+untouched() { [ ! -e "$T/editenv" ] && [ ! -e "$T/ctl" ]; }
+for v in none clean; do
+    verdict $v; run kwin_wayland:1000:1
+    marked && [ ! -e "$T/closed" ] || bad "verdict $v"
+done
+verdict good; run kwin_wayland:1000:1
+marked && [ -e "$T/closed" ] || bad "verdict good"
+verdict good; run kwin_wayland:990:1
+untouched && [ "$(cat "$T/rc")" = 1 ] && [ ! -e "$T/closed" ] || bad "verdict good, no desktop"
+verdict "unconfirmed the install was cut off"; run kwin_wayland:1000:1
+untouched && [ "$(cat "$T/rc")" = 1 ] && grep -qx "the install was cut off" "$T/unconfirmed" && grep -q "the install was cut off" "$T/bootok.err" || bad "verdict unconfirmed"
+verdict snapshot; run kwin_wayland:1000:1
+untouched && [ "$(cat "$T/rc")" = 0 ] || bad "verdict snapshot"
+for v in "" nonsense; do
+    verdict "$v"; run kwin_wayland:1000:1
+    untouched && [ "$(cat "$T/rc")" = 1 ] || bad "verdict '$v' with a run"
+done
+rm "$T/verdict"; run kwin_wayland:1000:1
+untouched && [ "$(cat "$T/rc")" = 1 ] || bad "no verdict script, with a run"
+rm "$T/upg/run"; run kwin_wayland:1000:1
+marked || bad "no verdict script, no run"
+# schema-snapshot is at the grubenv: wait for it
+flock "$T/lock" sh -c 'sleep 2; echo released >> "$1"' x "$T/order.lock" &
+sleep 0.2; t0=$(date +%s%N); run kwin_wayland:1000:1; t1=$(date +%s%N)
+marked && [ $(((t1 - t0) / 1000000)) -ge 1500 ] || bad "did not wait for the lock"
+# the guard could not be cleared: this boot is not marked, whatever the desktop says
+for what in set unset; do
+    echo $what > "$T/envfail"
+    verdict good; run kwin_wayland:1000:1
+    [ "$(cat "$T/rc")" = 1 ] && [ ! -e "$T/closed" ] && [ ! -e "$T/ctl" ] && grep -q "could not mark" "$T/bootok.err" || bad "$what fails, upgrade pending"
+    # GRUB skips the fallback on boot_success=1, whatever the counter says
+    [ $what = set ] || [ "$(tail -1 "$T/editenv")" = "$(sed -n 's/boot_success=1$/boot_success=0/p' "$T/editenv" | head -1)" ] || bad "half a mark left behind: $(cat "$T/editenv")"
+    rm "$T/upg/run" "$T/verdict"; run kwin_wayland:1000:1
+    [ "$(cat "$T/rc")" = 1 ] && [ -e "$T/ctl" ] && grep -q "could not mark" "$T/bootok.err" || bad "$what fails, no upgrade"
+done
+# neither cleared nor taken back: GRUB will not fall back, so don't say it will
+printf 'unset\nset boot_success=0\n' > "$T/envfail"
+verdict good; run kwin_wayland:1000:1
+[ "$(cat "$T/rc")" = 1 ] && [ ! -e "$T/closed" ] && grep -q "will not fall back" "$T/bootok.err" && ! grep -q "stays armed" "$T/bootok.err" || bad "half a mark that can't be taken back"
+rm "$T/upg/run" "$T/verdict" "$T/envfail"
+# no lock, no write
+mv "$T/lock" "$T/lock.keep"; mkdir "$T/lock"; run kwin_wayland:1000:1
+[ ! -e "$T/editenv" ] && [ "$(cat "$T/rc")" = 1 ] || bad "wrote without the lock"
+rmdir "$T/lock"; mv "$T/lock.keep" "$T/lock"
+# a guard armed since bootok started is for the next boot
+printf 'boot_success=0\nboot_counter=1\nschema_fallback_id=a\n' > "$T/envlist"
+run kwin_wayland:1000:1; marked || bad "the guard this boot is under"
+flock "$T/lock" sh -c 'sleep 2; printf "boot_success=0\nboot_counter=3\nschema_fallback_id=b\n" > "$1"' x "$T/envlist" &
+sleep 0.2; run kwin_wayland:1000:1
+[ ! -e "$T/editenv" ] && [ -e "$T/ctl" ] && [ "$(cat "$T/rc")" = 0 ] || bad "disarmed a guard armed meanwhile"
 
 [ $fail -eq 0 ] && echo "PASS: schema-bootok counts only a login user's session (Wayland or X11)"
 exit $fail
