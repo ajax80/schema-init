@@ -68,6 +68,7 @@ exit=<dnf's exit code, with ok and failed>
   - dnf exits 1: `state=failed`, `exit=1`; it reboots.
   - `transaction.json` doesn't match `manifest`, or is missing: dnf isn't called, `state=refused`, link gone, reboot.
   - `result` already says `started` for this ID: dnf isn't called, `state=interrupted`, link gone, no reboot, exit 0.
+  - `result` already says `ok` or `failed` for this ID (cut off before the link went): dnf isn't called, the result stays, reboot.
   - The directory isn't writable: dnf isn't called, link gone, no reboot, exit 0, the console says why.
   - `started` for another run's ID: treated as no result.
   - PackageKit link with a run pending: runs as today, no `result` written.
@@ -96,10 +97,10 @@ exit=<dnf's exit code, with ok and failed>
 | no run file | `none` |
 | run file empty, unreadable, or missing `id`, `phase`, `target`, `kernel`, `manifest` or `root_uuid` at `arming` or later | `unconfirmed the upgrade's record can't be read` |
 | a closed phase | `none` |
-| a phase before `arming` | `clean` |
 | the root's UUID can't be read | `unconfirmed can't tell which system this is` |
 | the root's UUID isn't `root_uuid`, and its `Parent UUID` is | `snapshot` |
 | neither | `unconfirmed this isn't the system the upgrade ran on` |
+| a phase before `arming` (after the identity: a snapshot's own copy says `snapshot`) | `clean` |
 | `result` is this run's `refused` | `clean` |
 | no `result`, dnf's status is `download-complete` or `ready` | `clean` |
 | no `result`, any other or no dnf status | `unconfirmed nothing says how the install ended` |
@@ -137,7 +138,7 @@ exit=<dnf's exit code, with ok and failed>
 
   And for the baseline service: it writes with `none`, `clean` and `good`, not otherwise.
 - [ ] **Step 2:** Run both tests. Expected: FAIL on `unconfirmed`.
-- [ ] **Step 3: Implement.** Ask for the verdict after the desktop is up. Take the lock only around the writes, for at most 30 s; without it, write nothing and exit 1. If the phase can't be written after a `good` boot, say so but leave the boot marked good.
+- [ ] **Step 3: Implement.** Ask for the verdict after the desktop is up. Take the lock only around the writes, for at most 60 s. If it can't be had, say so and write anyway: a good boot left unmarked would roll back. If the phase can't be written after a `good` boot, say so but leave the boot marked good.
 - [ ] **Step 4:** Run both tests, then `make test`. Expected: all pass.
 - [ ] **Step 5: Boot it.** Use the schema-vmtest skill: a VM with no run file reaches the desktop and `schema-bootok` marks it good; the same VM with a run file whose result is `started` reaches the desktop, and `boot_counter` and `boot_success=0` are still there.
 - [ ] **Step 6:** Commit: `schema-bootok: an unfinished upgrade isn't a good boot (#701)`

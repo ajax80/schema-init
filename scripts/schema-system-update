@@ -10,6 +10,7 @@ PK_ACTION=${SCHEMA_PK_ACTION:-/var/lib/PackageKit/offline-update-action}
 PK_RESULTS=${SCHEMA_PK_RESULTS:-/var/lib/PackageKit/offline-update-competed}
 DNF5_STATE=${SCHEMA_DNF5_STATE:-/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml}
 
+UPG=${SCHEMA_UPGRADE_DIR:-/var/lib/schema-upgrade}
 TTY=${SCHEMA_SYSUPD_TTY:-/dev/tty1}
 CMDLINE=${SCHEMA_SYSUPD_CMDLINE:-/proc/cmdline}
 
@@ -61,9 +62,26 @@ shown=
 # booting on after all: nothing else would take the splash down
 unsplash() { [ -z "$shown" ] || timeout 10 "$P" quit; }
 
+# a release upgrade by schema-upgrade (#701) reads this record at the next boots. In
+# sh and key=value: python may be half replaced here
+val() { sed -n "s/^$2=//p" "$UPG/$1" 2>/dev/null | head -1; }
+record() {
+    { printf 'id=%s\nmanifest=%s\nstate=%s\n' "$(val run id)" "$(val run manifest)" "$1"
+      [ -z "$2" ] || echo "exit=$2"; } > "$UPG/result.new" &&
+        sync "$UPG/result.new" && mv "$UPG/result.new" "$UPG/result" && sync "$UPG"
+} 2>/dev/null
+# the link goes and the boot carries on, without a reboot
+boot_on() {
+    say "$1"
+    rm -f "$LINK"
+    [ -L "$LINK" ] && exit 1
+    exit 0
+}
+
 # read before running: both updaters may delete their state when done
 after=reboot
 rc=0
+upgrade=
 case "${target%/}" in
 */PackageKit/prepared-update|*/PackageKit/prepared-upgrade)
     [ "$(cat "$PK_ACTION" 2>/dev/null)" = power-off ] && after=poweroff
@@ -75,10 +93,37 @@ case "${target%/}" in
     grep -qx 'Success=true' "$PK_RESULTS" 2>/dev/null && rc=0 ;;
 */libdnf5/offline)
     grep -qE '^poweroff_after *= *true' "$DNF5_STATE" 2>/dev/null && after=poweroff
+    case "$(val run phase)" in arming|armed) upgrade=1 ;; esac
+    if [ -n "$upgrade" ]; then
+        was=
+        [ "$(val result id)" != "$(val run id)" ] || was=$(val result state)
+        case "$was" in
+        started|interrupted)
+            record interrupted
+            boot_on "the upgrade was cut off while it installed; not running it again" ;;
+        ok|failed)
+            upgrade=skip ;;
+        *)
+            sum=$(sha256sum < "${target%/}/transaction.json" 2>/dev/null | cut -d' ' -f1)
+            if [ -z "$sum" ] || [ "$sum" != "$(val run manifest)" ]; then
+                record refused
+                upgrade=skip rc=1
+                say "the stored transaction is not the one that was agreed to; nothing installed"
+            else
+                record started || boot_on "cannot record the upgrade in $UPG; nothing installed"
+            fi ;;
+        esac
+    fi
+    [ "$upgrade" = skip ] || {
     say "installing updates (dnf5 offline); do not power off"
     # its own D-Bus reboot request fails here and would make it exit nonzero
     # after a good transaction; we reboot below
-    run_updater env DNF_SYSTEM_UPGRADE_NO_REBOOT=1 ${SCHEMA_DNF5:-dnf5} offline _execute || rc=$? ;;
+    run_updater env DNF_SYSTEM_UPGRADE_NO_REBOOT=1 ${SCHEMA_DNF5:-dnf5} offline _execute || rc=$?
+    }
+    if [ "$upgrade" = 1 ]; then
+        s=ok; [ "$rc" = 0 ] || s=failed
+        record $s "$rc" || say "cannot record how the upgrade ended"
+    fi ;;
 *)
     say "/system-update -> $target is no updater we know; removed, booting on"
     rm -f "$LINK"
@@ -94,7 +139,9 @@ if [ -L "$LINK" ]; then
     unsplash
     exit 1
 fi
-[ "$rc" = 0 ] && say "updates installed; ${after}ing" || say "update failed (exit $rc); ${after}ing"
+if [ "$upgrade" = skip ]; then say "${after}ing"
+elif [ "$rc" = 0 ]; then say "updates installed; ${after}ing"
+else say "update failed (exit $rc); ${after}ing"; fi
 if [ "$after" = poweroff ]; then ${SCHEMA_POWEROFF:-poweroff}; else ${SCHEMA_REBOOT:-reboot}; fi ||
     { say "could not $after; booting on"; unsplash; exit 1; }
 # that only asks PID 1 and returns: exiting now would finish this oneshot and
