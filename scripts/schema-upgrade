@@ -1,7 +1,7 @@
 #!/usr/bin/python3
-# Fedora release upgrade on a schema-init box (#701). So far only the preflight:
-# `schema-upgrade release N --dry-run` checks and reports, and changes nothing
-# but dnf's own metadata cache.
+import fcntl, hashlib, json, tempfile, tomllib, uuid
+from contextlib import contextmanager
+from pathlib import Path
 import argparse, configparser, glob, os, re, shutil, subprocess, sys
 
 ROOT = os.environ.get("SCHEMA_UPGRADE_ROOT", "")
@@ -134,6 +134,8 @@ def check_transaction(n, extra, yes):
             dead.setdefault(name, ln[4:])
         elif re.search(r"\d+% \|", ln):
             name = re.sub(r"\s+\d+% \|.*", "", ln).strip()
+    if any("schema-init" in (repo + error).lower() for repo, error in dead.items()):
+        say("FAIL", "schema-init repository unavailable for Fedora %d" % n)
     if dead:
         say("WARN", "repos dnf could not load for Fedora %d; their packages stay as they are:" % n,
             *["%s: %s" % (r, re.sub(r" for https?://.*", "", w)) for r, w in sorted(dead.items())])
@@ -181,7 +183,7 @@ def is_mount(mnt):
     return os.path.ismount(mnt)
 
 
-def check_space(download):
+def check_space(download, factor=SPACE_FACTOR):
     root = ROOT or "/"
     free, unalloc = shutil.disk_usage(root).free, None
     if fstype(root) == "btrfs":
@@ -196,7 +198,7 @@ def check_space(download):
         # unallocated is raw: RAID1 and DUP write everything twice
         free = int(unalloc / float(ratio.group(1))) + int(d.group(1)) - int(d.group(2))
     if download is not None:
-        need = SPACE_FACTOR * download + SPACE_EXTRA
+        need = factor * download + SPACE_EXTRA
         say("PASS" if free >= need else "FAIL", "space on /: %s free, %s needed (up to %s to download)"
             % (gib(free), gib(need), gib(download)))
         cache = existing("/usr/lib/sysimage/libdnf5/offline")
@@ -278,15 +280,336 @@ def check_python(t):
             "to list them: find /home /opt -name pyvenv.cfg -not -path '*/.snapshots/*'")
 
 
+base = Path(ROOT or "/")
+directory = base / "var/lib/schema-upgrade"
+offline = base / "usr/lib/sysimage/libdnf5/offline"
+transaction = offline / "transaction.json"
+packages = base / "var/lib/dnf/offline/packages"
+link = base / "system-update"
+grubenv = base / "boot/grub2/grubenv"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def ask(question):
+    require(input(question + " [y/N] ").strip().lower() in ("y", "yes"), "stopped")
+
+
+def command(*args):
+    rc, out, err = run(*args)
+    require(not rc, err.strip() or out.strip() or f"{args[0]} failed ({rc})")
+    return out.strip()
+
+
+def write(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(s, **values):
+    s.update(values)
+    require(all("\n" not in v and "\r" not in v for v in s.values()), "invalid run record")
+    write(directory / "run", "".join(f"{k}={v}\n" for k, v in s.items()).encode())
+
+
+def identity(path):
+    out = command("btrfs", "subvolume", "show", str(path))
+    match = re.search(r"^\s*UUID:\s*(\S+)", out, re.M)
+    require(match and match[1] != "-", f"unknown subvolume identity for {path}")
+    return match[1]
+
+
+@contextmanager
+def top():
+    if ROOT:
+        yield base / "top"
+        return
+    dev = command("findmnt", "-nro", "SOURCE", "-T", "/").split("[")[0]
+    path = tempfile.mkdtemp(dir="/run")
+    try:
+        command("mount", "-o", "subvolid=5", dev, path)
+        try:
+            yield Path(path)
+        finally:
+            command("umount", path)
+    finally:
+        os.rmdir(path)
+
+
+def guard():
+    env = dict(line.split("=", 1) for line in command("grub2-editenv", str(grubenv), "list").splitlines() if "=" in line)
+    require(not env.get("next_entry"), "another one-shot boot is pending")
+    return env.get("schema_fallback_id"), env.get("boot_counter")
+
+
+def check(a):
+    check_system(a.n)
+    check_staged()
+    require(not transaction.exists(), "another transaction is stored")
+    check_repos(a.enablerepo)
+    t, size = check_transaction(a.n, a.enablerepo, a.yes) or ({}, None)
+    check_space(size)
+    check_services()
+    check_boot()
+    check_python(t)
+    require(not counts["FAIL"], "preflight failed")
+    service = base / "etc/schema-init/services/schema-bootok.svc"
+    if not service.exists():
+        ask("Install the boot confirmation service?")
+        service.parent.mkdir(parents=True, exist_ok=True)
+        data = (base / "usr/share/schema-init/schema-bootok.svc.example").read_bytes()
+        with service.open("xb") as f:
+            f.write(data)
+        service.chmod(0o644)
+    return size, sorted([kind, name, arch, version] for key in t
+                        for kind in ("Removing", "Downgrading") if key.startswith(kind)
+                        for name, arch, version in t[key])
+
+
+def inspect_transaction(data):
+    kernels, changes = [], []
+    for item in json.loads(data)["rpms"]:
+        action = item["action"].lower()
+        package, arch = item["nevra"].rsplit(".", 1)
+        name, version, release = package.rsplit("-", 2)
+        version = version.split(":")[-1] + "-" + release
+        if action in ("install", "upgrade", "downgrade", "reinstall") and name == "kernel-core":
+            kernels.append(version + "." + arch)
+        if action in ("remove", "downgrade"):
+            changes.append(["Removing" if action == "remove" else "Downgrading", name, arch, version])
+    if not kernels:
+        kernels.append((base / "proc/sys/kernel/osrelease").read_text().strip())
+    require(len(kernels) == 1 and kernels[0], "cannot determine a unique target kernel")
+    return kernels[0], sorted(changes)
+
+
+def marker(s):
+    return "--comment=schema-upgrade-" + s["id"]
+
+
+def staged(s):
+    state = tomllib.loads((offline / "offline-transaction-state.toml").read_text())["offline-transaction-state"]
+    require(state["status"] in ("download-complete", "ready"), "offline install may already have started")
+    require(state["verb"] == "system-upgrade download" and marker(s) in state["cmd_line"].split()
+            and state["target_releasever"] == s["target"],
+            "another offline transaction is stored")
+    return transaction.read_bytes()
+
+
+def verify(s):
+    data = staged(s)
+    require(hashlib.sha256(data).hexdigest() == s["manifest"], "staged transaction changed")
+    return data
+
+
+def remember_download(s):
+    data = staged(s)
+    write(directory / (s["id"] + ".json"), data)
+    save(s, manifest=hashlib.sha256(data).hexdigest())
+
+
+def snapshot(s, cancelling=False):
+    label = "stage-" + s["id"]
+    with top() as volume:
+        matches = list(volume.glob("schema-snap-*-" + label))
+    if not matches:
+        if cancelling:
+            return
+        require(s["phase"] == "snapshot" and not s.get("name"), "recorded snapshot is gone")
+        info = json.loads(command("schema-snapshot", "create", "--no-prune", "--pin", "--json", label))
+        save(s, name=info["name"], snap_uuid=info["root_uuid"], home_uuid=info["home_uuid"])
+    else:
+        require(len(matches) == 1, "ambiguous snapshot")
+    with top() as volume:
+        name = s.get("name") or matches[0].name
+        require(name.endswith("-" + label) and "/" not in name, "invalid snapshot name")
+        require(name in (volume / "schema-snapshot-pins").read_text().splitlines(), "snapshot is not pinned")
+        path = volume / name
+        pair = identity(path), identity(volume / (name + "-home"))
+        if not s.get("name"):
+            require((path / (directory / "run").relative_to(base)).read_bytes() == (directory / "run").read_bytes(),
+                    "cannot identify interrupted snapshot")
+            save(s, name=name, snap_uuid=pair[0], home_uuid=pair[1])
+        require(pair == (s["snap_uuid"], s["home_uuid"]), "snapshot UUID mismatch")
+        if cancelling:
+            return
+        if s["phase"] == "snapshot":
+            for source in (offline, packages):
+                copy = path / source.relative_to(base)
+                require(copy.resolve() == copy and path != base, "unsafe snapshot path")
+                if copy.exists():
+                    shutil.rmtree(copy)
+    entry = (base / "boot/loader/entries" / (name + ".conf")).read_text()
+    require(re.findall(r"\brootflags=\S+", entry) == ["rootflags=subvol=" + name], "wrong snapshot boot entry")
+
+
+def cancel(s):
+    require(not os.path.lexists(link), "offline reboot already scheduled")
+    if s.get("manifest"):
+        if transaction.exists() or not s.get("cleaning"):
+            verify(s)
+    if s["phase"] == "snapshot" and not s.get("name"):
+        snapshot(s, cancelling=True)
+    if s.get("name"):
+        name = s["name"]
+        require(re.fullmatch("schema-snap-[0-9]{8}-[0-9]{6}-stage-" + s["id"], name), "wrong snapshot name")
+        with top() as volume:
+            root, home = volume / name, volume / (name + "-home")
+            if root.exists():
+                require(identity(root) == s["snap_uuid"] and home.exists(), "snapshot changed")
+            if home.exists():
+                require(identity(home) == s["home_uuid"], "snapshot home changed")
+            save(s, cancelling="1")
+            fallback, counter = guard()
+            if fallback == name:
+                require(s["phase"] in ("arming", "armed") and counter in (None, "3"), "guard changed")
+                command("schema-snapshot", "disarm", "--id", name)
+                require(guard() == (None, None), "cannot disarm")
+            if home.exists():
+                if name in (volume / "schema-snapshot-pins").read_text().splitlines():
+                    command("schema-snapshot", "unpin", name)
+                command("schema-snapshot", "delete", "--uuid", s["snap_uuid"], s["home_uuid"], name)
+    if s.get("manifest") and transaction.exists():
+        verify(s)
+        save(s, cancelling="1", cleaning="1")
+        command("dnf5", "offline", "clean")
+    save(s, phase="cancelled")
+
+
+def stage(a):
+    require(fstype(str(base)) == "btrfs", "requires btrfs")
+    root = identity(base)
+    boot = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
+    require(boot, "no boot ID")
+    flags = json.dumps([a.yes, sorted(a.enablerepo)])
+    path = directory / "run"
+    if path.exists():
+        s = dict(line.split("=", 1) for line in path.read_text().splitlines())
+        require(root == s["root_uuid"], "running on a different root; use upgrade recovery")
+        require(re.fullmatch("[0-9a-f]{32}", s["id"]), "invalid run id")
+        if s["phase"] == "cancelled" and a.cancel:
+            return
+    else:
+        s = {}
+    if not s or s["phase"] in ("cancelled", "finished"):
+        require(not a.cancel, "no pending upgrade")
+        check_staged()
+        require(not counts["FAIL"] and not transaction.exists(), "another update is staged")
+        s = dict(id=uuid.uuid4().hex, target=str(a.n), flags=flags, boot_id=boot, root_uuid=root)
+        save(s, phase="check")
+    require(s["phase"] in "check update download modules snapshot arming armed".split(), "run already closed")
+    if not a.cancel:
+        require(not s.get("cancelling"), "resume --cancel")
+        require((str(a.n), flags) == (s["target"], s["flags"]), "target or flags changed")
+    if s["phase"] == "download" and not s.get("manifest") and transaction.exists():
+        remember_download(s)
+    result = directory / "result"
+    if result.exists():
+        prior = dict(line.split("=", 1) for line in result.read_text().splitlines())
+        require(prior["id"] != s["id"] and s["phase"] not in ("arming", "armed"), "installation may have started")
+        os.replace(result, directory / ("previous-" + s["id"]))
+    if a.cancel:
+        require(s.get("manifest") or not transaction.exists(), "cannot establish ownership of the stored transaction")
+        cancel(s)
+        return
+    if s["phase"] == "check":
+        check(a)
+        before = command("rpm", "-qa", "--qf", "%{NEVRA}\\n", "kernel*", "schema-init*")
+        save(s, phase="update", before=json.dumps(sorted(before.splitlines())))
+    if s["phase"] == "update":
+        if not s.get("updated"):
+            ask("Update the current release now?")
+            subprocess.run(["dnf5", "upgrade", "--refresh"], check=True)
+            after = command("rpm", "-qa", "--qf", "%{NEVRA}\\n", "kernel*", "schema-init*")
+            changed = sorted(after.splitlines()) != json.loads(s["before"])
+            save(s, updated="1", restart=str(int(changed)), boot_id=boot)
+        if s["restart"] == "1" and boot == s["boot_id"]:
+            ask("Reboot now, then run this command again?")
+            subprocess.run(["reboot"], check=True)
+            return
+        size, changes = check(a)
+        save(s, phase="download", size=str(size), changes=json.dumps(changes))
+    if s["phase"] == "download":
+        if not s.get("manifest"):
+            check_staged()
+            require(not counts["FAIL"] and not transaction.exists(), "foreign download")
+            subprocess.run(["dnf5", "system-upgrade", "download", "--releasever=" + s["target"],
+                            "--allowerasing", marker(s), *["--enablerepo=" + r for r in a.enablerepo]], check=True)
+            remember_download(s)
+        kernel, changes = inspect_transaction(verify(s))
+        if changes != json.loads(s["changes"]):
+            print("Changed removals and downgrades:", changes)
+            ask("Accept the changed transaction?")
+        save(s, phase="modules", kernel=kernel)
+    verify(s)
+    if s["phase"] == "modules":
+        helper = "schema-akmod-test" if ROOT else "/usr/libexec/schema-init/schema-akmod-test"
+        subprocess.run([helper, str(packages), s["target"], s["kernel"],
+                        *["--enablerepo=" + r for r in a.enablerepo]], check=True)
+        save(s, phase="snapshot")
+    if s["phase"] == "snapshot":
+        check_space(int(s["size"]), 2)
+        require(not counts["FAIL"], "insufficient snapshot space")
+        snapshot(s)
+        save(s, phase="arming")
+    name = s["name"]
+    require(not os.path.lexists(link), "offline reboot already scheduled")
+    fallback, counter = guard()
+    require(not counter or (fallback, counter) == (name, "3"), "another guard is armed")
+    require(is_mount("/boot/efi"), "mount the ESP first")
+    backup = base / "boot/efi/EFI" / ("grubenv-" + s["id"])
+    if not backup.exists():
+        write(backup, grubenv.read_bytes())
+    print(f"The next boot installs Fedora {a.n}. Don't power off.")
+    stamp = name.split("-")[3]
+    print(f"If confirmation fails, a restart can boot {name}. /home returns to its contents at {stamp[:2]}:{stamp[2:4]}.")
+    print("Later files remain on disk but will not appear there.")
+    ask("Arm the fallback and reboot now?")
+    verify(s)
+    snapshot(s)
+    require(not os.path.lexists(link) and not result.exists(), "offline state changed")
+    if not counter:
+        command("schema-snapshot", "arm", "--id", name, "3")
+    require(guard() == (name, "3"), "guard readback failed")
+    save(s, phase="armed")
+    subprocess.run(["dnf5", "offline", "reboot"], check=True)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="schema-upgrade", description="Fedora release upgrade on a schema-init box")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("release", help="upgrade to Fedora N")
-    r.add_argument("n", type=int, metavar="N")
-    r.add_argument("--dry-run", action="store_true", help="check only (for now the only mode)")
+    r.add_argument("n", type=int, nargs="?", metavar="N")
+    r.add_argument("--dry-run", action="store_true", help="check only")
     r.add_argument("--yes", action="store_true", help="accept the package removals")
     r.add_argument("--enablerepo", action="append", default=[], metavar="ID")
+    r.add_argument("--cancel", action="store_true")
     a = ap.parse_args()
+    if a.cancel and (a.n or a.dry_run or a.yes or a.enablerepo):
+        ap.error("--cancel takes no other arguments")
+    if not a.cancel and not a.n:
+        ap.error("specify the target release")
+    if not a.dry_run and os.getenv("SCHEMA_UPGRADE_TEST") == "1":
+        try:
+            require(ROOT or os.geteuid() == 0, "must run as root")
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with (directory / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                stage(a)
+            return
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError, EOFError) as e:
+            sys.exit("schema-upgrade: " + str(e))
     if not a.dry_run:
         ap.error("only --dry-run is there yet; see docs/release-upgrade.md for the steps by hand")
     if os.geteuid() != 0 and not ROOT:
@@ -305,4 +628,5 @@ def main():
     sys.exit(1 if counts["FAIL"] else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -8,6 +8,7 @@ with exit 0 if nothing stands in the way, 1 otherwise.
 |---|---|
 | System | not on Fedora N-1, PID 1 isn't schema-init, or `schema-ctl verify` isn't clean |
 | Offline updates | another one is staged or stored |
+| Repository | DNF cannot load the schema-init repository for Fedora N |
 | Transaction | dnf finds no solution, or it removes packages (`--yes` accepts that) |
 | Space | less than 3× the download + 25 GB on `/`, under 4 GB unallocated on btrfs, or a full or unmounted `/boot` or ESP |
 | akmods | `akmods.svc` has no `start_timeout_sec=`, so the module build would be killed after 90 s |

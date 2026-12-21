@@ -95,6 +95,7 @@ check("verify only unresolved: arm would refuse", lambda b: b.stub("schema-ctl",
 check("another update staged", lambda b: os.symlink("/x", b.root + "/system-update"), 1, "another offline update is staged")
 check("stored dnf transaction", lambda b: b.put("/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml",
       'status = "download-complete"\n'), 1, "download-complete")
+check("schema repo unavailable", lambda b: b.dnf(err=" Copr repo for schema-init 100% | failed\n>>> Status code: 404\n" + SIZE), 1, "schema-init repository unavailable")
 off = lambda b: b.put("/etc/dnf/repos.override.d/99.repo", "[fusion]\nenabled=0\n")
 check("repo off by override", off, 0, "switched off by an override: fusion")
 check("--enablerepo settles it", off, 0, "no repo is switched off", "--enablerepo", "fusion")
@@ -150,4 +151,152 @@ a = open(b.d + "/dnf.args").read()
 ok = a == "distro-sync --releasever=46 --allowerasing --assumeno --enablerepo=fusion\n"
 print("  %s  dnf only ever gets --assumeno" % ("ok  " if ok else "FAIL " + a)); fails += not ok
 shutil.rmtree(b.d)
+
+from pathlib import Path
+import json
+
+b = Box()
+root = Path(b.root)
+offline = root / "usr/lib/sysimage/libdnf5/offline"
+state = root / "var/lib/schema-upgrade/run"
+b.put("/proc/sys/kernel/random/boot_id", "first")
+b.put("/mounts", "/boot/efi")
+b.put("/boot/efi/EFI/.keep", "")
+b.put("/usr/share/schema-init/schema-bootok.svc.example", "name=schema-bootok\n")
+b.put("/uuid", "original")
+b.put("/top/.keep", "")
+b.put("/transaction", json.dumps({"rpms": [{"action":"Install","nevra":"kernel-core-0:7.4-1.fc46.x86_64"}, {"action":"Install","nevra":"kernel-modules-core-7.4-1.fc46.x86_64"}]}))
+b.stub("btrfs", '''case "$2" in
+show) case "$3" in *-home) if test -e "$R/wrong"; then echo UUID: wrong; else echo UUID: home; fi;; *-stage-*) echo UUID: snap;; *) echo UUID: "$(cat "$R/uuid")";; esac;;
+usage) echo 'Device unallocated: 64424509440
+Data ratio: 1
+Data,single: Size:1, Used:0';;
+esac''')
+b.stub("rpm", 'case "$*" in *akmod*) ;; *schema-init*) echo version; cat "$R/changed" 2>/dev/null || :;; *) echo 3.15;; esac')
+b.stub("dnf5", '''echo "$*" >> "$R/calls"
+case "$1 $2" in
+distro-sync*) cat "$R/../tx"; cat "$R/../err" >&2; exit 1;;
+upgrade*) echo changed > "$R/changed";;
+"system-upgrade download") mkdir -p "$O" "$R/var/lib/dnf/offline/packages"
+echo staged > "$R/var/lib/dnf/offline/packages/test.rpm"
+echo '[offline-transaction-state]
+target_releasever = "46"
+verb = "system-upgrade download"
+status = "download-complete"' > "$O/offline-transaction-state.toml"
+echo "cmd_line = \\"dnf5 $*\\"" >> "$O/offline-transaction-state.toml"
+cp "$R/transaction" "$O/transaction.json"
+if test -e "$R/cut-download"; then exit 9; fi;;
+"offline clean") rm "$O/transaction.json" "$O/offline-transaction-state.toml";;
+esac''')
+b.stub("schema-akmod-test", 'echo "modules $*" >> "$R/calls"; test ! -e "$R/bad"')
+b.stub("grub2-editenv", 'if test -f "$R/env"; then cat "$R/env"; fi')
+b.stub("reboot", 'echo reboot >> "$R/calls"')
+b.stub("schema-snapshot", '''echo "$*" >> "$R/calls"
+case "$1" in
+create) for label; do :; done
+n=schema-snap-20261221-010101-$label
+mkdir -p "$R/top/$n/usr/lib/sysimage/libdnf5" "$R/top/$n-home" "$R/boot/loader/entries"
+mkdir -p "$R/top/$n/var/lib"
+cp -r "$R/var/lib/dnf" "$R/top/$n/var/lib/"
+cp -r "$O" "$R/top/$n/usr/lib/sysimage/libdnf5/"
+echo "options rootflags=subvol=$n" > "$R/boot/loader/entries/$n.conf"
+echo "$n" > "$R/top/schema-snapshot-pins"
+mkdir -p "$R/top/$n/var/lib/schema-upgrade"
+cp "$R/var/lib/schema-upgrade/run" "$R/top/$n/var/lib/schema-upgrade/run"
+if test -e "$R/cut-create"; then exit 9; fi
+echo "{\\"name\\":\\"$n\\",\\"root_uuid\\":\\"snap\\",\\"home_uuid\\":\\"home\\"}";;
+arm) echo "schema_fallback_id=$3" > "$R/env"; echo boot_counter=3 >> "$R/env"; test ! -e "$R/cut-arm";;
+disarm) : > "$R/env";;
+esac''')
+
+def stage(*args, answers="", success=False):
+    env = dict(os.environ, SCHEMA_UPGRADE_ROOT=b.root, SCHEMA_UPGRADE_TEST="1",
+               R=b.root, O=str(offline), PATH=b.bin + ":/usr/bin:/bin")
+    p = subprocess.run([sys.executable, SCRIPT, "release", *args], env=env,
+                       input=answers, capture_output=True, text=True)
+    assert (p.returncode == 0) == success, p.stdout + p.stderr
+    return p.stdout + p.stderr
+
+try:
+    stage("46", answers="n\n")
+    assert not (root / "changed").exists()
+    stage("46", answers="y\ny\nn\n")
+    assert "root_uuid=original" in state.read_text() and (root / "changed").exists()
+    stage("46")
+    assert not offline.exists()
+    b.put("/proc/sys/kernel/random/boot_id", "second")
+    b.put("/uuid", "other")
+    stage("46")
+    b.put("/uuid", "original")
+    stage("46", "--yes")
+    assert not offline.exists()
+    b.put("/cut-download", "")
+    stage("46", answers="y\n")
+    assert "phase=download" in state.read_text()
+    (root / "cut-download").unlink()
+    toml = offline / "offline-transaction-state.toml"
+    ours = toml.read_text()
+    toml.write_text(ours.replace("schema-upgrade-", "foreign-"))
+    stage("--cancel")
+    stage("46")
+    assert "offline clean" not in (root / "calls").read_text()
+    toml.write_text(ours)
+    b.put("/bad", "")
+    stage("46", answers="y\n")
+    assert "phase=modules" in state.read_text()
+    (root / "bad").unlink()
+    b.put("/cut-create", "")
+    stage("46")
+    assert "phase=snapshot" in state.read_text()
+    (root / "cut-create").unlink()
+    stage("46", answers="n\n")
+    assert len(list((root / "top").glob("schema-snap-*-stage-????????????????????????????????"))) == 1
+    assert "offline reboot" not in (root / "calls").read_text()
+    assert not list((root / "top").rglob("transaction.json"))
+    assert not list((root / "top").rglob("*.rpm"))
+    assert (root / "var/lib/dnf/offline/packages/test.rpm").exists()
+    assert "modules " + str(root / "var/lib/dnf/offline/packages") in (root / "calls").read_text()
+    b.put("/env", "boot_counter=1\nschema_fallback_id=foreign\n")
+    stage("46", answers="y\n")
+    (root / "env").unlink()
+    b.put("/uuid", "other")
+    stage("--cancel")
+    b.put("/uuid", "original")
+    b.put("/wrong", "1")
+    stage("46", answers="y\n")
+    (root / "wrong").unlink()
+    b.put("/cut-arm", "")
+    stage("46", answers="y\n")
+    (root / "cut-arm").unlink()
+    stage("46", answers="y\n", success=True)
+    calls = (root / "calls").read_text()
+    assert calls.count("create ") == calls.count("system-upgrade download") == calls.count("arm --id") == 1
+    assert "offline reboot" in calls and "7.4-1.fc46.x86_64" in calls
+    b.put("/wrong", "1")
+    stage("--cancel")
+    assert "boot_counter=3" in (root / "env").read_text()
+    (root / "wrong").unlink()
+    original = (offline / "transaction.json").read_bytes()
+    b.put("/usr/lib/sysimage/libdnf5/offline/transaction.json", "{}")
+    stage("--cancel")
+    (offline / "transaction.json").write_bytes(original)
+    b.put("/var/lib/schema-upgrade/result", "state=started\n")
+    stage("--cancel")
+    (state.parent / "result").unlink()
+    stage("--cancel", success=True)
+    assert "phase=cancelled" in state.read_text()
+    assert "disarm --id " in (root / "calls").read_text()
+    print("  ok  release resume and cancellation")
+    b.put("/proc/sys/kernel/osrelease", "running-kernel")
+    b.put("/transaction", json.dumps({"rpms": [{"action":"Remove","nevra":"surprise-1-1.fc45.noarch"}]}))
+    out = stage("46", "--yes", "--enablerepo", "fusion", answers="y\nn\n")
+    assert "surprise" in out and "phase=download" in state.read_text(), out
+    out = stage("46", "--yes", "--enablerepo", "fusion", answers="y\nn\n")
+    assert "kernel=running-kernel" in state.read_text() and "/home" in out, out
+    assert (root / "calls").read_text().count("offline reboot") == 1
+    assert (root / "calls").read_text().count("system-upgrade download") == 2
+    stage("--cancel", success=True)
+    print("  ok  changed removals and running kernel fallback")
+finally:
+    shutil.rmtree(b.d)
 sys.exit(1 if fails else 0)

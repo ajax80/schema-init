@@ -241,5 +241,11 @@ done
 setup; ON_HOME=$A-home snap delete $A && fail "home running: exited 0"
 there $A || fail "home running: went"
 
+setup
+printf 'schema_fallback_id=%s\nboot_counter=3\n' "$A" > "$T/grubenv"
+snap disarm --id "$B" && fail "wrong guard disarmed"
+[ ! -s "$T/editenv" ] || fail "wrote to another guard"
+snap disarm --id "$A" || fail "matching guard refused"
+grep -qx 'unset boot_counter' "$T/editenv" || fail "counter not cleared"
 [ $rc = 0 ] && echo "snapshot_identity: ok"
 exit $rc
