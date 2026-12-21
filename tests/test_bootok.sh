@@ -19,7 +19,7 @@ chmod 755 "$T/bin"
 for n in kwin_wayland gnome-shell cinnamon Xorg X kwin_x11 plasmashell lightdm-greeter; do
     printf '#!/bin/sh\n[ "$CARD" = 1 ] && exec 3</dev/dri/card0\nwhile :; do sleep 1; done\n' > "$T/bin/$n"
 done
-printf '#!/bin/sh\n[ "$2" = list ] && { cat "%s/envlist" 2>/dev/null; exit; }\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" "$T" > "$T/bin/grub2-editenv"
+printf '#!/bin/sh\n[ "$2" = list ] && { cat "%s/envlist" 2>/dev/null; exit; }\n[ "$2" = "$(cat "%s/envfail" 2>/dev/null)" ] && exit 1\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" "$T" "$T" > "$T/bin/grub2-editenv"
 # pinned, so the host's login.defs can't move 990/1000 across the line
 printf 'UID_MIN 1000\nUID_MIN 500\nUID_MAX 60000\n' > "$T/login.defs"
 printf '#!/bin/sh\necho "$@" >> "%s/ctl"\necho ctl >> "%s/order"\nexit "${CTL_RC:-0}"\n' "$T" "$T" > "$T/bin/schema-ctl"
@@ -120,6 +120,21 @@ marked || bad "no verdict script, no run"
 flock "$T/lock" sh -c 'sleep 2; echo released >> "$1"' x "$T/order.lock" &
 sleep 0.2; t0=$(date +%s%N); run kwin_wayland:1000:1; t1=$(date +%s%N)
 marked && [ $(((t1 - t0) / 1000000)) -ge 1500 ] || bad "did not wait for the lock"
+# the guard could not be cleared: this boot is not marked, whatever the desktop says
+for what in set unset; do
+    echo $what > "$T/envfail"
+    verdict good; run kwin_wayland:1000:1
+    [ "$(cat "$T/rc")" = 1 ] && [ ! -e "$T/closed" ] && [ ! -e "$T/ctl" ] && grep -q "could not mark" "$T/bootok.err" || bad "$what fails, upgrade pending"
+    # GRUB skips the fallback on boot_success=1, whatever the counter says
+    [ $what = set ] || [ "$(tail -1 "$T/editenv")" = "$(sed -n 's/boot_success=1$/boot_success=0/p' "$T/editenv" | head -1)" ] || bad "half a mark left behind: $(cat "$T/editenv")"
+    rm "$T/upg/run" "$T/verdict"; run kwin_wayland:1000:1
+    [ "$(cat "$T/rc")" = 1 ] && [ -e "$T/ctl" ] && grep -q "could not mark" "$T/bootok.err" || bad "$what fails, no upgrade"
+done
+rm "$T/envfail"
+# no lock, no write
+mv "$T/lock" "$T/lock.keep"; mkdir "$T/lock"; run kwin_wayland:1000:1
+[ ! -e "$T/editenv" ] && [ "$(cat "$T/rc")" = 1 ] || bad "wrote without the lock"
+rmdir "$T/lock"; mv "$T/lock.keep" "$T/lock"
 # a guard armed since bootok started is for the next boot
 printf 'boot_success=0\nboot_counter=1\nschema_fallback_id=a\n' > "$T/envlist"
 run kwin_wayland:1000:1; marked || bad "the guard this boot is under"

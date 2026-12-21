@@ -93,24 +93,40 @@ case "${target%/}" in
     grep -qx 'Success=true' "$PK_RESULTS" 2>/dev/null && rc=0 ;;
 */libdnf5/offline)
     grep -qE '^poweroff_after *= *true' "$DNF5_STATE" 2>/dev/null && after=poweroff
-    case "$(val run phase)" in arming|armed) upgrade=1 ;; esac
+    # not started or over: not our business. Anything else, a damaged run too, is judged
+    [ ! -e "$UPG/run" ] || case "$(val run phase)" in
+    check|update|download|modules|snapshot|confirmed|kept|rolled-back|cancelled|finished) ;;
+    *) upgrade=1 ;;
+    esac
     if [ -n "$upgrade" ]; then
+        # a result cut short may have said "started"
         was=
-        [ "$(val result id)" != "$(val run id)" ] || was=$(val result state)
+        if [ -e "$UPG/result" ]; then
+            was=damaged
+            case "$(val result state)" in
+            started|interrupted|ok|failed|refused)
+                if [ -n "$(val result id)" ]; then
+                    was=
+                    [ "$(val result id)" != "$(val run id)" ] || was=$(val result state)
+                fi ;;
+            esac
+        fi
         sum=$(sha256sum < "${target%/}/transaction.json" 2>/dev/null | cut -d' ' -f1)
         # the upgrade had its turn: another transaction is the user's own, a repair say
         [ -z "$was" ] || [ -z "$sum" ] || [ "$sum" = "$(val run manifest)" ] || upgrade=
     fi
     if [ -n "$upgrade" ]; then
         case "$was" in
-        started|interrupted)
+        started|interrupted|damaged)
             record interrupted
-            boot_on "the upgrade was cut off while it installed; not running it again" ;;
+            boot_on "the upgrade was cut off, or its record is damaged; not running it again" ;;
         ok|failed)
             say "the upgrade already ran ($was); not running it again"
             upgrade=skip ;;
         *)
-            if [ -z "$sum" ] || [ "$sum" != "$(val run manifest)" ]; then
+            if [ -z "$(val run id)" ] || [ -z "$(val run phase)" ]; then
+                boot_on "$UPG/run is damaged; nothing installed. Without a pending upgrade, delete it"
+            elif [ -z "$sum" ] || [ "$sum" != "$(val run manifest)" ]; then
                 record refused
                 upgrade=skip rc=1
                 say "the stored transaction is not the one that was agreed to; nothing installed"

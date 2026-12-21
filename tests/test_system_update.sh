@@ -179,6 +179,20 @@ if [ "$(id -u)" != 0 ]; then
     upg armed; chmod 555 "$T/upg"; : > "$T/console"; run
     ok "upgrade: can't be recorded, so not installed; boots on" '! ran && nolink && ! boots && [ $rc = 0 ] && grep -q "record" "$T/console"'
 fi
+# a result that is there but can't be read whole may have said "started"
+for r in "" "id=r1" "id=r1\nmanifest=$SUM" "id=r1\nmanifest=$SUM\nstate=sta" "state=started"; do
+    upg armed; printf "$r" > "$T/upg/result"; run
+    ok "upgrade: a damaged result ($(printf "$r" | tr '\n' ' ' | cut -c1-9)...) is not a licence to run again" '! ran && nolink && ! boots && [ $rc = 0 ]'
+done
+# nor is a damaged run: only what it names, whole, may be installed
+for k in phase id manifest; do
+    upg armed; sed -i "/^$k=/d" "$T/upg/run"; run
+    ok "upgrade: a run without its $k installs nothing" '! ran && nolink'
+done
+upg armed; : > "$T/upg/run"; run
+ok "upgrade: an empty run installs nothing, and says what to do" '! ran && nolink && grep -q "$T/upg/run" "$T/console"'
+upg nonsense 0000; run
+ok "upgrade: an unknown phase doesn't skip the check" '! ran && nolink'
 # a full disk: the file can be made, the write fails
 printf '#!/bin/sh\ncp "%s/upg/run" "%s/run.keep" && mount -t tmpfs -o size=4k full "%s/upg" && cp "%s/run.keep" "%s/upg/run" || exit 9\nexec "$@"\n' "$T" "$T" "$T" "$T" "$T" > "$T/fulldisk"
 if unshare -rm true 2>/dev/null; then

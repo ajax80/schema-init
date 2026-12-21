@@ -78,19 +78,31 @@ waited=0
 while [ "$waited" -lt "$TIMEOUT" ]; do
   if desktop_up; then
     upgrade_allows
-    # not at the same time as schema-snapshot arm. Without the lock, write all the
-    # same: a good boot left unmarked rolls back
-    { exec 9>"$LOCK" && flock -w 60 9; } 2>/dev/null || echo "schema-bootok: no lock on $LOCK" >&2
+    # not while schema-snapshot arms a guard. No time limit: it always ends, and
+    # writing over it would leave the next boot without a fallback
+    { exec 9>"$LOCK"; } 2>/dev/null && flock 9 ||
+      { echo "schema-bootok: could not mark the boot good: no lock on $LOCK" >&2; exit 1; }
+    marked=1
     if [ "$(guard)" = "$guard_was" ]; then
-      grub2-editenv "$GRUBENV" set boot_success=1
-      grub2-editenv "$GRUBENV" unset boot_counter 2>/dev/null || true
+      if ! grub2-editenv "$GRUBENV" set boot_success=1; then
+        marked=0
+      elif ! grub2-editenv "$GRUBENV" unset boot_counter; then
+        marked=0
+        # half a mark: GRUB would skip the fallback on it
+        grub2-editenv "$GRUBENV" set boot_success=0 || true
+      fi
     else
       echo "schema-bootok: a guard was armed for the next boot meanwhile; left alone"
     fi
     exec 9>&-
+    if [ "$marked" = 0 ]; then
+      echo "schema-bootok: could not mark the boot good in $GRUBENV; an armed fallback stays armed" >&2
+      [ ! -e "$RUN" ] || exit 1
+    fi
     [ "$v" != good ] || "$VERDICT" --close >/dev/null
     # after the guard is disarmed: this has no timeout of its own, the unit's could kill it
     schema-ctl verify --write-baseline || echo "schema-bootok: baseline not written" >&2
+    [ "$marked" = 1 ] || exit 1
     echo "schema-bootok: desktop confirmed after ${waited}s; boot marked good"
     exit 0
   fi
