@@ -226,7 +226,13 @@ cmd_delete() {
   ! is_pinned "$name" || die "$name is pinned; 'schema-snapshot unpin $name' first"
   ! is_running "$name" || die "$name is the running system"
   if [ -n "$root_uuid" ]; then
-    u="$(subvol_uuid "$TOP/$name-home")" || true
+    if [ "$home_uuid" = - ]; then
+      [ -e "$TOP/$name" ] || die "missing partial root"
+      [ ! -e "$TOP/$name-home" ] && [ ! -L "$TOP/$name-home" ] || die "unexpected home subvolume"
+      u=-
+    else
+      u="$(subvol_uuid "$TOP/$name-home")" || true
+    fi
     [ "$u" = "$home_uuid" ] || die "$name-home is not subvolume $home_uuid (${u:-missing}); nothing deleted"
     # no root at all: a delete that was cut off, and the home proves whose it is
     if [ -e "$TOP/$name" ]; then
@@ -240,7 +246,7 @@ cmd_delete() {
   # with the root gone the entry can't boot, whatever happens to the home
   rm -f "$ENTRIES/$name.conf"
   rm -rf "${BOOT:?}/$name"
-  if ! btrfs subvolume delete "$TOP/$name-home" >/dev/null 2>&1 && [ -n "$root_uuid" ]; then
+  if [ "$home_uuid" != - ] && ! btrfs subvolume delete "$TOP/$name-home" >/dev/null 2>&1 && [ -n "$root_uuid" ]; then
     die "$name is gone, but $name-home could not be deleted; run the same command again"
   fi
   umount_top
@@ -360,6 +366,17 @@ cmd_arm() {
 }
 
 cmd_disarm() {
+  if [ "$#" -gt 0 ]; then
+    local env
+    [ "$#" = 2 ] && [ "$1" = --id ] || die "usage: schema-snapshot disarm [--id NAME]"
+    check_name "$2"
+    env="$(grub2-editenv "$GRUBENV" list)" || die "cannot read $GRUBENV"
+    [ "$(env_value schema_fallback_id "$env")" = "$2" ] || die "fallback changed"
+    case "$(env_value boot_counter "$env")" in ""|3) ;; *) die "upgrade counter changed" ;; esac
+    grub2-editenv "$GRUBENV" unset boot_counter
+    grub2-editenv "$GRUBENV" unset schema_fallback_id
+    return
+  fi
   grub2-editenv "$GRUBENV" unset boot_counter 2>/dev/null || true
   grub2-editenv "$GRUBENV" unset schema_fallback_id 2>/dev/null || true
   echo "disarmed"
@@ -377,6 +394,6 @@ case "${1:-}" in
   unpin)  shift; cmd_unpin "$@" ;;
   list)   cmd_list ;;
   arm)    shift; cmd_arm "$@" ;;
-  disarm) cmd_disarm ;;
+  disarm) shift; cmd_disarm "$@" ;;
   *) die "usage: schema-snapshot {create [--no-prune] [--pin] [--json] [label]|list|prune|delete [--uuid <root> <home>] <name>|unpin <name>|arm [--force] [--id NAME] [N]|disarm}" ;;
 esac
