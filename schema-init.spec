@@ -602,6 +602,7 @@ fi
 %{_bindir}/schema-recorder
 %{_bindir}/schema-snapshot
 %{_bindir}/schema-upgrade
+%{_libexecdir}/schema-init/schema-akmod-test
 %{_bindir}/schema-bootok
 %config(noreplace) %{_sysconfdir}/schema-init/services/schema-verify-baseline.svc
 %config(noreplace) %{_sysconfdir}/schema-init/services/selinux-autorelabel-mark.svc
