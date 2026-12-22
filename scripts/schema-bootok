@@ -8,6 +8,7 @@ RUN="${SCHEMA_UPGRADE_DIR:-/var/lib/schema-upgrade}/run"
 VERDICT="${SCHEMA_UPGRADE_VERDICT:-/usr/libexec/schema-init/schema-upgrade-verdict}"
 FLAG="${SCHEMA_UPGRADE_FLAG:-/run/schema-upgrade-unconfirmed}"
 LOCK="${SCHEMA_SNAP_LOCK:-/run/schema-snapshot.lock}"
+CONSOLE="${SCHEMA_UPGRADE_CONSOLE:-/run/schema-upgrade-console}"
 
 # First numeric UID_MIN wins: a duplicate or junk line must not make every
 # comparison below fail and roll back a good boot.
@@ -37,6 +38,14 @@ holds_card() {
 #   Wayland: the user's compositor holds the card.
 #   X11 (Fedora Cinnamon): an X server holds it, usually as root, so the user
 #   is shown by their session shell running beside it.
+card_held() {
+  local p
+  for p in /proc/[0-9]*; do
+    holds_card "${p#/proc/}" && return 0
+  done
+  return 1
+}
+
 desktop_up() {
   local p x=""
   for p in $(pgrep -x 'kwin_wayland|gnome-shell|cinnamon' 2>/dev/null); do
@@ -78,6 +87,28 @@ notice() {
 if [ -e "$RUN" ]; then
   notice "$("$VERDICT" 2>/dev/null)"
 fi
+
+# PID 1 restarts this after every timeout, so switch once per boot. A VT left in
+# graphics mode by a session whose compositor is gone is never released: openvt
+# waits for ever, and the switch it queued fires when a desktop does come up,
+# taking the user off it. A live greeter or compositor (it holds a card) does
+# release it, so only a graphics VT with no card holder is skipped.
+show_console() {
+  local vt mode
+  [ ! -e "$CONSOLE" ] || return 0
+  vt="$(fgconsole 2>/dev/null)" && mode="$(kbdinfo -C "/dev/tty$vt" getmode 2>/dev/null)"
+  case "${mode:-}" in
+    text) ;;
+    graphics) card_held || {
+      echo "schema-bootok: the console is held in graphics mode with no display server; not switching. See $FLAG" >&2
+      return 0; } ;;
+    *) echo "schema-bootok: the console's mode is unknown; not switching. See $FLAG" >&2
+      return 0 ;;
+  esac
+  ( set -C; : > "$CONSOLE" ) 2>/dev/null || return 0
+  "${SCHEMA_UPGRADE_OPENVT:-openvt}" -s -- cat "$FLAG" ||
+    echo "schema-bootok: could not switch to a text console. See $FLAG" >&2
+}
 
 upgrade_allows() {
   v=""
@@ -146,6 +177,8 @@ while [ "$waited" -lt "$TIMEOUT" ]; do
     # after the guard is disarmed: this has no timeout of its own, the unit's could kill it
     schema-ctl verify --write-baseline || echo "schema-bootok: baseline not written" >&2
     [ "$marked" = 1 ] || exit 1
+    # an earlier timeout's notice no longer holds
+    rm -f "$FLAG"
     echo "schema-bootok: desktop confirmed after ${waited}s; boot marked good"
     exit 0
   fi
@@ -163,8 +196,7 @@ if [ -e "$RUN" ]; then
   esac
   if [ -n "$v" ]; then
     notice "$v"
-    "${SCHEMA_UPGRADE_OPENVT:-openvt}" -s -- cat "$FLAG" ||
-      echo "schema-bootok: could not switch to a text console. See $FLAG" >&2
+    show_console
   fi
 fi
 echo "schema-bootok: no login user's session (their compositor, or an X server plus their session shell) holding the GPU after ${TIMEOUT}s; boot_success left 0 (fallback stays armed)" >&2

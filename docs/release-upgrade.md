@@ -58,7 +58,10 @@ transaction stays on disk. If the offline state file is empty, check
 Run `schema-upgrade status` to check the evidence again. It cannot confirm the
 upgrade. Automatic confirmation requires the expected transaction, release,
 kernel and a working desktop. Check tty1 or the desktop notice if confirmation
-fails. If the desktop times out, the notice is repeated on a fresh text console.
+fails. If the desktop times out, the notice is repeated on a fresh text console,
+once per boot. It is not switched to while a session that died, with no display
+server left, holds the screen in graphics mode: that screen can't be switched away from. The notice is
+removed if the desktop comes up later and the boot is confirmed.
 After a successful install the updater selects the recorded kernel, even if an
 older release has a higher kernel version. It clears a matching kernel hold
 only after verifying the saved boot entry.

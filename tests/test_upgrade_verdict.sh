@@ -31,12 +31,16 @@ printf '#!/bin/sh\necho boot_counter=1\necho boot_success=0\necho schema_fallbac
 printf '#!/bin/sh\necho "$*" > "%s/desktop"\n' "$T" > "$T/bin/notify-send"
 chmod 755 "$T/bin/"*
 printf '#!/bin/sh\n[ "$1 $2" = "-s --" ] || exit 1\nshift 2\n"$@" > "%s/text"\n' "$T" > "$T/bin/openvt"
-chmod 755 "$T/bin/openvt"
+printf '#!/bin/sh\necho 1\n' > "$T/bin/fgconsole"
+printf '#!/bin/sh\necho text\n' > "$T/bin/kbdinfo"
+chmod 755 "$T/bin/openvt" "$T/bin/fgconsole" "$T/bin/kbdinfo"
+# a fresh boot each run: the console is switched to once per boot
+export SCHEMA_UPGRADE_CONSOLE="$T/console"
 for role in orig snap; do
     setup
     result failed 7
     U=$role PU=orig
-    rm -f "$T/text" "$T/desktop" "$T/notice" "$T/tty"
+    rm -f "$T/text" "$T/desktop" "$T/notice" "$T/tty" "$T/console"
     PATH=$T/bin:$PATH bash scripts/schema-bootok >/dev/null 2>&1
     PATH=$T/bin:$PATH sh scripts/schema-upgrade-verdict --notify
     for file in tty desktop text; do
@@ -47,13 +51,13 @@ done
 setup
 
 setup
-rm -f "$T/text"
+rm -f "$T/text" "$T/console"
 PATH=$T/bin:$PATH bash scripts/schema-bootok >/dev/null 2>&1
 grep -q 'desktop did not start' "$T/text" && grep -qi 'restart.*snapshot' "$T/text" ||
     { echo "FAIL: desktop timeout notice"; rc=1; }
 setup
 runfile confirmed
-rm -f "$T/text"
+rm -f "$T/text" "$T/console"
 PATH=$T/bin:$PATH bash scripts/schema-bootok >/dev/null 2>&1
 [ ! -e "$T/text" ] || { echo "FAIL: switched after confirmation"; rc=1; }
 setup; want "installed, right release and kernel" good
