@@ -57,6 +57,16 @@ if [ -z "$INIT_PATH" ]; then
     INIT_PATH="$(command -v schema-init 2>/dev/null || true)"
     [ -n "$INIT_PATH" ] || INIT_PATH="/usr/bin/schema-init"
 fi
+
+# The path a box already boots with wins over PATH: rpm's scriptlet PATH puts /sbin
+# first, so a %posttrans re-clone turned init=/usr/sbin/schema-init into
+# init=/sbin/schema-init, and verify's boot-critical check then refused the reboot (#701).
+booted_init() {
+    # stdin = kernel command lines; prints the last schema-init init= path that exists
+    tr ' \t' '\n\n' | sed -n 's|^init=\(.*schema-init.*\)$|\1|p' | while IFS= read -r p; do
+        [ -x "$p" ] && printf '%s\n' "$p"
+    done | tail -n 1
+}
 SCHEMA_CONF="$ENTRIES/schema-$KERNEL_VERSION.conf"
 ENTRY_TOKEN="${KERNEL_INSTALL_ENTRY_TOKEN:-}"
 [ -n "$ENTRY_TOKEN" ] || ENTRY_TOKEN="$(cat /etc/machine-id 2>/dev/null || true)"
@@ -238,6 +248,14 @@ clone() {
     stock="$(find_stock "$1")"
     [ -n "$stock" ] || return 1
     conf="$ENTRIES/schema-$1.conf"
+    init="$INIT_PATH"
+    if [ -z "${SCHEMA_INIT_BIN:-}" ]; then
+        # what verify's baseline holds, then this entry, then any schema entry
+        kept="$(booted_init < "$PROC_CMDLINE" 2>/dev/null)"
+        [ -n "$kept" ] || kept="$(grep -h '^options ' "$conf" 2>/dev/null | booted_init)"
+        [ -n "$kept" ] || kept="$(grep -h '^options ' "$ENTRIES"/schema-*.conf 2>/dev/null | booted_init)"
+        [ -z "$kept" ] || init="$kept"
+    fi
     tmp="$conf.tmp.$$"
     : > "$tmp"
     while IFS= read -r line; do
@@ -250,7 +268,7 @@ clone() {
                 line="$(printf '%s' "$line" | sed 's/[[:space:]]*$//')"
                 case "$line" in
                     *init=*schema-init*) : ;;   # already a schema-init entry, any path
-                    *) line="$line init=$INIT_PATH" ;;
+                    *) line="$line init=$init" ;;
                 esac
                 [ -n "$xtra" ] && line="$line $xtra"
                 ;;

@@ -180,6 +180,54 @@ def test_auto_resolve_from_path():
           f'init={os.path.join(bind, "schema-init")}' in opts, opts)
 
 
+def test_keeps_booted_init_path():
+    # rpm's scriptlet PATH finds /sbin/schema-init first; a box booted with another
+    # path must keep it, or verify refuses the reboot (#701)
+    def opts(entries, ver):
+        return next((l for l in open(os.path.join(entries, f'schema-{ver}.conf'))
+                     if l.startswith('options ')), '')
+    def cmdline(root, words):
+        with open(os.path.join(root, 'proc-cmdline'), 'w') as f:
+            f.write(f'BOOT_IMAGE=/vmlinuz ro {words} quiet\n')
+    auto = {'SCHEMA_INIT_BIN': ''}
+    root, boot, entries, conf_root, rec, bind = new_tree(extras=False)
+    booted, other = os.path.join(root, 'usr/sbin/schema-init'), os.path.join(root, 'sbin/schema-init')
+    for b in (booted, other):
+        os.makedirs(os.path.dirname(b), exist_ok=True)
+        open(b, 'w').close(); os.chmod(b, 0o755)
+    on_path = f'init={os.path.join(bind, "schema-init")}'
+    conf = os.path.join(entries, f'schema-{VER}.conf')
+    cmdline(root, f'rd.init=/x init={booted}')
+    run('add', VER, boot, conf_root, bind, extra_env=auto)
+    o = opts(entries, VER)
+    check('booted-init: the running cmdline\'s path', f'init={booted}' in o and o.count('init=') == 1, o)
+    # an earlier re-clone wrote the PATH one: the booted path repairs it
+    run('add', VER, boot, conf_root, bind, extra_env={'SCHEMA_INIT_BIN': other})
+    run('add', VER, boot, conf_root, bind, extra_env=auto)
+    o = opts(entries, VER)
+    check('booted-init: the booted path wins over the entry\'s', f'init={booted}' in o and o.count('init=') == 1, o)
+    # booted from stock: this entry's path, else another schema entry's
+    cmdline(root, 'init=/usr/lib/systemd/systemd')
+    run('add', VER, boot, conf_root, bind, extra_env={'SCHEMA_INIT_BIN': other})
+    run('add', VER, boot, conf_root, bind, extra_env=auto)
+    o = opts(entries, VER)
+    check('booted-init: a stock boot keeps the entry\'s path', f'init={other}' in o, o)
+    os.rename(conf, os.path.join(entries, 'schema-6.0.0-100.fc44.x86_64.conf'))
+    run('add', VER, boot, conf_root, bind, extra_env=auto)
+    o = opts(entries, VER)
+    check('booted-init: a new entry takes another schema entry\'s path', f'init={other}' in o, o)
+    # a recorded path that no longer exists: PATH
+    os.remove(other)
+    os.remove(conf)
+    run('add', VER, boot, conf_root, bind, extra_env=auto)
+    o = opts(entries, VER)
+    check('booted-init: a missing path falls back to PATH', on_path in o, o)
+    cmdline(root, f'init={booted}')
+    run('add', VER, boot, conf_root, bind, extra_env={'SCHEMA_INIT_BIN': other})
+    o = opts(entries, VER)
+    check('booted-init: SCHEMA_INIT_BIN still wins', f'init={other}' in o and o.count('init=') == 1, o)
+
+
 def test_remove():
     root, boot, entries, conf_root, rec, bind = new_tree()
     run('add', VER, boot, conf_root, bind)
@@ -625,7 +673,7 @@ def main():
     print('schema-init kernel-install hook tests\n')
     for fn in (test_add_full, test_no_marker_leaves_default, test_no_default_knob, test_no_extras,
                test_idempotent_add, test_init_path_override, test_no_double_init,
-               test_auto_resolve_from_path, test_remove, test_pin_enforced_over_stock,
+               test_auto_resolve_from_path, test_keeps_booted_init_path, test_remove, test_pin_enforced_over_stock,
                test_pin_broken_falls_back_to_advance, test_marker_whitespace_and_conf_suffix_normalized,
                test_esp_boot_root_falls_back_to_grub_entries,
                test_add_refreshes_older_schema_entries, test_add_leaves_orphan_schema_entry,

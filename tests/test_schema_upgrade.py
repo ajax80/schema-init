@@ -190,7 +190,7 @@ if test -e "$R/cut-download"; then exit 9; fi;;
 esac''')
 b.stub("schema-akmod-test", 'echo "modules $*" >> "$R/calls"; test ! -e "$R/bad"')
 b.stub("grub2-editenv", 'if test -f "$R/env"; then cat "$R/env"; fi')
-b.stub("reboot", 'echo reboot >> "$R/calls"')
+b.stub("reboot", 'echo reboot >> "$R/calls"; test ! -e "$R/refuse"')
 b.stub("schema-snapshot", '''echo "$*" >> "$R/calls"
 case "$1" in
 create) for label; do :; done
@@ -224,6 +224,10 @@ try:
     assert "root_uuid=original" in state.read_text() and (root / "changed").exists()
     stage("46")
     assert not offline.exists()
+    # schema-ctl's verify gate refused it: the error names the way on
+    b.put("/refuse", "")
+    assert "schema-ctl verify --accept" in stage("46", answers="y\n")
+    (root / "refuse").unlink()
     b.put("/proc/sys/kernel/random/boot_id", "second")
     b.put("/uuid", "other")
     stage("46")
