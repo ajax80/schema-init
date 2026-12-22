@@ -144,8 +144,13 @@ check("new python", lambda b: b.stub("rpm", 'case "$*" in *akmod*) ;; *) printf 
 
 b = Box()
 rc, out = b.run()
-ok = rc == 2 and "only --dry-run" in out and not os.path.exists(b.d + "/dnf.args")
-print("  %s  without --dry-run it refuses and runs nothing" % ("ok  " if ok else "FAIL")); fails += not ok
+ok = rc == 1 and "unknown subvolume identity" in out and not os.path.exists(b.d + "/dnf.args")
+print("  %s  without --dry-run it stops at the first check and runs no dnf" % ("ok  " if ok else "FAIL " + out)); fails += not ok
+if os.geteuid():
+    for args in (("status",), ("release", "--keep"), ("release", "46")):
+        p = subprocess.run([sys.executable, SCRIPT, *args], env=dict(PATH="/usr/bin:/bin"), capture_output=True, text=True)
+        ok = p.returncode == 1 and "must run as root" in p.stderr and "btrfs" not in p.stderr
+        print("  %s  %s without root says so and nothing else" % ("ok  " if ok else "FAIL " + p.stderr, args[-1])); fails += not ok
 b.run("--dry-run", "--enablerepo", "fusion")
 a = open(b.d + "/dnf.args").read()
 ok = a == "distro-sync --releasever=46 --allowerasing --assumeno --enablerepo=fusion\n"
@@ -210,7 +215,7 @@ disarm) : > "$R/env";;
 esac''')
 
 def stage(*args, answers="", success=False):
-    env = dict(os.environ, SCHEMA_UPGRADE_ROOT=b.root, SCHEMA_UPGRADE_TEST="1",
+    env = dict(os.environ, SCHEMA_UPGRADE_ROOT=b.root,
                R=b.root, O=str(offline), PATH=b.bin + ":/usr/bin:/bin")
     p = subprocess.run([sys.executable, SCRIPT, *(args if args == ("status",) else ("release", *args))], env=env,
                        input=answers, capture_output=True, text=True)
@@ -485,11 +490,7 @@ esac""")
     stage("--rollback", "--yes")
     stage("--for-good")
     stage("--keep", "--finish")
-    for args in (("status",), ("release", "--keep"), ("release", "--rollback", "--for-good")):
-        p = subprocess.run([sys.executable, SCRIPT, *args], env=dict(SCHEMA_UPGRADE_ROOT=b.root),
-                           capture_output=True, text=True)
-        assert p.returncode and "only --dry-run" in p.stderr
-    print("  ok  recovery stays gated and resumes every decision after interruption")
+    print("  ok  recovery resumes every decision after interruption")
     for separate in (True, False):
         env = recovery(True, separate)
         decide("--retry")
