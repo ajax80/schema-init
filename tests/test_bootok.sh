@@ -19,6 +19,7 @@ chmod 755 "$T/bin"
 for n in kwin_wayland gnome-shell cinnamon Xorg X kwin_x11 plasmashell lightdm-greeter; do
     printf '#!/bin/sh\n[ "$CARD" = 1 ] && exec 3</dev/dri/card0\nwhile :; do sleep 1; done\n' > "$T/bin/$n"
 done
+: > "$T/envlist"
 printf '#!/bin/sh\n[ "$2" = list ] && { cat "%s/envlist" 2>/dev/null; exit; }\ngrep -qxF -e "$2" -e "$2 $3" "%s/envfail" 2>/dev/null && exit 1\necho "$@" >> "%s/editenv"\necho "editenv $1 $2" >> "%s/order"\n' "$T" "$T" "$T" "$T" > "$T/bin/grub2-editenv"
 # pinned, so the host's login.defs can't move 990/1000 across the line
 printf 'UID_MIN 1000\nUID_MIN 500\nUID_MAX 60000\n' > "$T/login.defs"
@@ -30,7 +31,7 @@ chmod 755 "$T/bin/"*
 run() {
     rm -f "$T/editenv" "$T/rc" "$T/err" "$T/ctl" "$T/order" "$T/unconfirmed" "$T/bootok.err"
     unshare -r --map-auto -p -f -m --mount-proc env -i PATH="$T/bin:$PATH" T="$T" BOOTOK="$BOOTOK" PROCS="$*" CTL_RC="${CTL_RC:-0}" \
-        SCHEMA_UPGRADE_DIR="$T/upg" SCHEMA_UPGRADE_VERDICT="$T/verdict" SCHEMA_UPGRADE_FLAG="$T/unconfirmed" SCHEMA_SNAP_LOCK="$T/lock" \
+        SCHEMA_UPGRADE_DIR="$T/upg" SCHEMA_UPGRADE_VERDICT="$T/verdict" SCHEMA_UPGRADE_OPENVT=/bin/true SCHEMA_UPGRADE_TTY="$T/tty" SCHEMA_UPGRADE_FLAG="$T/unconfirmed" SCHEMA_SNAP_LOCK="$T/lock" \
         SCHEMA_BOOTOK_TIMEOUT=4 SCHEMA_GRUBENV="$T/grubenv" SCHEMA_LOGIN_DEFS="$T/login.defs" sh -c '
         mount -t tmpfs tmpfs /dev/dri || exit 1
         : > /dev/dri/card0

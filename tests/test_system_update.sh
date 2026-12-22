@@ -156,6 +156,42 @@ old() { printf "id=${2:-r1}\nmanifest=${3:-$SUM}\nstate=$1\n" > "$T/upg/result";
 ran() { grep -q ^dnf5 "$T/calls"; }
 boots() { grep -q ^reboot "$T/calls"; }
 nolink() { [ ! -L "$T/system-update" ]; }
+export SCHEMA_INIT_GRUB_ENTRIES="$T/entries" SCHEMA_INIT_STATE_DIR="$T/state" SCHEMA_INIT_CONF_ROOT="$T/etc" PATH="$T/bin:$PATH"
+mkdir "$T/entries" "$T/state" "$T/etc"
+cat > "$T/bin/grub2-editenv" <<'SH'
+#!/bin/sh
+test "$1" = - || exit 1
+case "$2" in
+set) echo "$3" >> "$SCHEMA_INIT_STATE_DIR/writes"
+     test -e "$SCHEMA_INIT_STATE_DIR/ignore" || echo "$3" > "$SCHEMA_INIT_STATE_DIR/grubenv";;
+list) cat "$SCHEMA_INIT_STATE_DIR/grubenv";;
+esac
+SH
+chmod +x "$T/bin/grub2-editenv"
+held=$T/state/held-kernel
+saved=$T/state/grubenv
+printf 'linux /vmlinuz-k\noptions root=UUID=x init=/usr/bin/schema-init\n' > "$T/entries/schema-k.conf"
+cp "$T/entries/schema-k.conf" "$T/entries/stock-k.conf"
+echo k > "$held"
+echo saved_entry=schema-newer > "$saved"
+upg armed; run
+ok "upgrade: boot target even when older, release matching hold" 'res ok 0 && grep -qx saved_entry=schema-k "$saved" && [ ! -e "$held" ]'
+echo different > "$held"
+rm "$T/entries/schema-k.conf"
+upg armed; old ok; run
+ok "upgrade: replay selects stock without reinstalling, keeps unrelated hold" '! ran && grep -qx saved_entry=stock-k "$saved" && grep -qx different "$held"'
+echo k > "$held"
+echo saved_entry=other > "$saved"
+touch "$T/state/ignore"
+upg armed; run
+ok "upgrade: default readback failed, keep hold and report" 'res ok 0 && grep -q "guard remains armed" "$T/out" && grep -qx k "$held"'
+rm -f "$T/state/ignore" "$T/state/writes"
+touch "$T/etc/boot-default"
+upg armed; run
+ok "upgrade: missing twin on opted-in box never selects stock" 'grep -q "guard remains armed" "$T/out" && [ ! -e "$T/state/writes" ]'
+rm "$T/etc/boot-default"
+upg armed; STUB_RC=1 run
+ok "upgrade: failed install leaves default alone" '[ ! -e "$T/state/writes" ]'
 for p in arming armed; do
     upg $p; run
     ok "upgrade ($p): started while dnf runs, ok after" 'grep -qx state=started "$T/during" && res ok 0 && nolink && boots'

@@ -12,6 +12,12 @@ DIR=${SCHEMA_UPGRADE_DIR:-/var/lib/schema-upgrade}
 OSREL=${SCHEMA_OS_RELEASE:-/etc/os-release}
 DNF5_STATE=${SCHEMA_DNF5_STATE:-/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml}
 
+if [ "${1:-}" = --notify ]; then
+    flag=${SCHEMA_UPGRADE_FLAG:-/run/schema-upgrade-unconfirmed}
+    [ -s "$flag" ] || exit 0
+    exec notify-send -u critical -t 0 "Fedora upgrade unconfirmed" "$(cat "$flag")"
+fi
+
 val() { sed -n "s/^$2=//p" "$DIR/$1" 2>/dev/null | head -1; }
 is() { echo "$*"; exit 0; }
 unreadable() { is "unconfirmed the upgrade's record can't be read"; }
@@ -34,6 +40,8 @@ if [ "$uuid" != "$orig" ]; then
     is "unconfirmed this isn't the system the upgrade ran on"
 fi
 
+[ "$(val run rollback_boot)" != "$(cat /proc/sys/kernel/random/boot_id)" ] || is "unconfirmed rollback selected for next boot"
+[ -z "$(val run intent)" ] || is "unconfirmed finish the pending recovery decision"
 case "$phase" in
 check|update|download|modules|snapshot) is clean ;;
 arming|armed) ;;

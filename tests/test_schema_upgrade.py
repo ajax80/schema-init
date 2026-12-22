@@ -212,7 +212,7 @@ esac''')
 def stage(*args, answers="", success=False):
     env = dict(os.environ, SCHEMA_UPGRADE_ROOT=b.root, SCHEMA_UPGRADE_TEST="1",
                R=b.root, O=str(offline), PATH=b.bin + ":/usr/bin:/bin")
-    p = subprocess.run([sys.executable, SCRIPT, "release", *args], env=env,
+    p = subprocess.run([sys.executable, SCRIPT, *(args if args == ("status",) else ("release", *args))], env=env,
                        input=answers, capture_output=True, text=True)
     assert (p.returncode == 0) == success, p.stdout + p.stderr
     return p.stdout + p.stderr
@@ -350,6 +350,184 @@ try:
     assert (root / "calls").read_text().count("system-upgrade download") == 2
     stage("--cancel", success=True)
     print("  ok  changed removals and running kernel fallback")
+    def restore():
+        shutil.rmtree(root)
+        shutil.copytree(fixture, root)
+
+    restore()
+    toml.write_text("")
+    assert "offline-transaction-state.toml" in stage("--cancel")
+    restore()
+    record = dict(line.split("=", 1) for line in state.read_text().splitlines())
+    name = record["name"]
+    result = state.parent / "result"
+    def outcome(value):
+        result.write_text(f"id={record['id']}\nmanifest={record['manifest']}\nstate={value}\n")
+
+    for refused in (False, True):
+        if refused:
+            outcome("refused")
+            (offline / "transaction.json").write_text("foreign")
+        b.put("/env", f"schema_fallback_id={name}\nboot_counter=2\n")
+        stage("--cancel", success=True)
+        assert "phase=cancelled" in state.read_text()
+        if refused:
+            assert "offline clean" not in (root / "calls").read_text()
+        restore()
+    print("  ok  declined transaction and spent boot cancellation")
+
+    b.stub("unshare", """test "$1 $2 $3" = "-m --propagation private" || exit 1
+shift 3
+export PRIVATE=1
+exec "$@" """)
+    b.stub("mount", """test ! -f "$R/bind-failure" || exit 1
+test "$PRIVATE $1 $2 $3" = "1 --bind $R/top/system/boot/grub2 $R/boot/grub2" || exit 1
+echo "$2/grubenv" > "$R/bound" """)
+    b.stub("grub2-editenv", """if test "$1" = -; then
+    test "$PRIVATE" = 1 || exit 1
+    set -- "$(cat "$R/bound")" "$2" "$3"
+elif test "$1" != "$R/boot/grub2/grubenv" && test "$2" != list; then
+    sed -i '/^env_block=/d' "$1"
+fi
+case "$2" in
+list) cat "$1"
+if test -f "$R/cut" && test "$(cat "$R/cut")" = 0 && grep -q '^intent=' "$R/var/lib/schema-upgrade/run"; then kill -9 "$PPID"; fi;;
+set|unset) test ! -e "$R/ignore" || exit 0
+echo "$*" >> "$R/writes"
+sed -i "/^${3%%=*}=/d" "$1"
+if test "$2" = set; then echo "$3" >> "$1"; fi
+if test -e "$R/cut" && test "$(wc -l < "$R/writes")" = "$(cat "$R/cut")"; then kill -9 "$PPID"; fi;;
+esac""")
+    b.stub("schema-snapshot", """case "$1" in
+unpin) : > "$R/top/schema-snapshot-pins";;
+delete) rm -rf "$R/top/$5"
+if test -e "$R/partial"; then kill -9 "$PPID"; fi
+rm -rf "$R/top/$5-home";;
+*) exit 1;;
+esac""")
+    b.stub("findmnt", "echo disk")
+    b.stub("btrfs", """case "$2" in
+list) echo 'ID 1 gen 2 top level 5 uuid original path system';;
+show) case "$3" in */system) echo UUID: original;; *-home) echo UUID: home;; *-stage-*) echo UUID: snap;; *) echo UUID: "$(cat "$R/uuid")";; esac;;
+esac""")
+
+    def recovery(snapshot=False, separate=False):
+        restore()
+        outcome("failed")
+        b.put("/run/.keep", "")
+        b.put("/mounts", "/boot/efi" + (" /boot" if separate else ""))
+        prefix = "/grub2" if separate else "/system/boot/grub2"
+        b.put("/boot/efi/EFI/fedora/grub.cfg", f"search --no-floppy --fs-uuid --set=dev disk\nset prefix=($dev){prefix}\nconfigfile $prefix/grub.cfg\n")
+        b.put("/boot/grub2/grub.cfg", 'set default="${saved_entry}"\nset default="${schema_fallback_id}"\n')
+        b.put("/boot/loader/entries/new.conf", "options rootflags=subvol=system\n")
+        b.put("/boot/grub2/grubenv", f"saved_entry=new\nenv_block=512+1\nschema_fallback_id={name}\nboot_counter=1\nboot_success=0\n")
+        env = root / "boot/grub2/grubenv"
+        if snapshot:
+            orig = root / "top/system"
+            shutil.copytree(state.parent, orig / "var/lib/schema-upgrade")
+            shutil.copyfile(root / "top" / name / "var/lib/schema-upgrade/run", state)
+            b.put("/uuid", "snap")
+            if not separate:
+                shutil.copytree(root / "boot", orig / "boot")
+                env = orig / "boot/grub2/grubenv"
+                b.put("/boot/grub2/grubenv", "stale")
+        return env
+
+    def decide(*args, success=True):
+        return stage(*args, answers="y\n", success=success)
+
+    for separate in (True, False):
+        env = recovery(True, separate)
+        cfg = root / "boot/efi/EFI/fedora/grub.cfg"
+        cfg.write_text(cfg.read_text().replace("--fs-uuid", "--root-dev-only --fs-uuid"))
+        out = stage("status", success=True)
+        assert "Target: Fedora 46" in out and "Phase: snapshot" in out
+        cfg.write_text(cfg.read_text().replace("--root-dev-only", "--unknown"))
+        decide("--retry", success=False)
+        assert not (root / "writes").exists()
+    env = recovery(True)
+    b.put("/bind-failure", "")
+    decide("--retry", success=False)
+    assert not (root / "writes").exists() and "intent=" not in state.read_text()
+    (root / "bind-failure").unlink()
+    env.write_text(env.read_text().replace("env_block=512+1", ""))
+    assert "env_block" in stage("status")
+    decide("--retry", success=False)
+    assert not (root / "writes").exists()
+    for args in (("--keep",), ("--rollback",), ("--retry",), ("--finish",), ("--rollback", "--for-good")):
+        for point in (0, 1, 2):
+            env = recovery(args[0] == "--retry" or len(args) == 2)
+            if args == ("--finish",):
+                state.write_text(state.read_text().replace("phase=armed", "phase=confirmed"))
+            b.put("/cut", str(point))
+            decide(*args, success=False)
+            assert "intent=" in state.read_text()
+            (root / "cut").unlink()
+            decide(*args)
+            assert "intent=" not in state.read_text()
+    env = recovery()
+    b.put("/ignore", "1")
+    decide("--keep", success=False)
+    assert "boot_counter=1" in env.read_text() and "phase=armed" in state.read_text()
+    env = recovery(True)
+    b.put("/ignore", "1")
+    decide("--rollback", "--for-good", success=False)
+    assert "boot_counter=1" in env.read_text() and "phase=snapshot" in state.read_text()
+    env = recovery()
+    stage("--rollback", "--yes")
+    stage("--for-good")
+    stage("--keep", "--finish")
+    for args in (("status",), ("release", "--keep"), ("release", "--rollback", "--for-good")):
+        p = subprocess.run([sys.executable, SCRIPT, *args], env=dict(SCHEMA_UPGRADE_ROOT=b.root),
+                           capture_output=True, text=True)
+        assert p.returncode and "only --dry-run" in p.stderr
+    print("  ok  recovery stays gated and resumes every decision after interruption")
+    for separate in (True, False):
+        env = recovery(True, separate)
+        decide("--retry")
+        assert "boot_counter=2" in env.read_text() and "env_block=512+1" in env.read_text()
+        if not separate:
+            assert (root / "boot/grub2/grubenv").read_text() == "stale"
+        for cutpoint in range(1, 4):
+            env = recovery(True, separate)
+            b.put("/cut", str(cutpoint))
+            decide("--rollback", "--for-good", success=False)
+            assert "saved_entry=" + name in env.read_text()
+            assert "rolled-back" not in state.read_text()
+            decide("--rollback", "--for-good")
+            assert "phase=rolled-back" in state.read_text() and "boot_counter" not in env.read_text()
+            assert name in (root / "top/schema-snapshot-pins").read_text()
+    for damage in ("next", "foreign", "esp", "home", "id", "target", "snap_uuid", "root_uuid"):
+        env = recovery(True)
+        if damage in ("next", "foreign"):
+            with env.open("a") as f:
+                f.write("next_entry=other\n" if damage == "next" else "schema_fallback_id=other\n")
+        elif damage == "esp":
+            b.put("/boot/efi/EFI/fedora/grub.cfg", "unknown")
+        elif damage == "home":
+            shutil.rmtree(root / "top" / (name + "-home"))
+        else:
+            path = root / "top/system/var/lib/schema-upgrade/run"
+            path.write_text(path.read_text().replace("\n"+damage+"=", "\n"+damage+"=bad") if damage != "id" else "id=x\n"+path.read_text())
+        before = state.read_bytes()
+        decide("--rollback", "--for-good", success=False)
+        assert not (root / "writes").exists() and before == state.read_bytes(), damage
+    env = recovery()
+    before = state.read_bytes()
+    assert "failed" in stage("status", success=True)
+    assert state.read_bytes() == before and not (root / "writes").exists()
+    decide("--retry", success=False)
+    decide("--finish", success=False)
+    decide("--rollback")
+    assert "boot_counter=0" in env.read_text()
+    decide("--keep")
+    assert "phase=kept" in state.read_text() and "schema_fallback_id" not in env.read_text()
+    b.put("/partial", "1")
+    decide("--finish", success=False)
+    (root / "partial").unlink()
+    decide("--finish")
+    assert "phase=finished" in state.read_text() and not (root / "top" / (name+"-home")).exists()
+    print("  ok  recovery on both GRUB layouts, mismatches and interrupted writes")
 finally:
     shutil.rmtree(b.d)
 sys.exit(1 if fails else 0)

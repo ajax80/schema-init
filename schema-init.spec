@@ -89,6 +89,7 @@ install -Dm0644 services/system-update.svc %{buildroot}%{_sysconfdir}/schema-ini
 install -Dm0644 services/schema-systemd1.svc %{buildroot}%{_datadir}/%{name}/schema-systemd1.svc
 install -Dm0755 scripts/schema-system-update %{buildroot}%{_libexecdir}/schema-init/schema-system-update
 install -Dm0755 scripts/schema-upgrade-verdict %{buildroot}%{_libexecdir}/schema-init/schema-upgrade-verdict
+install -Dm0644 scripts/schema-upgrade-notice.desktop %{buildroot}%{_sysconfdir}/xdg/autostart/schema-upgrade-notice.desktop
 install -Dm0755 scripts/schema-doctor.py %{buildroot}/usr/local/bin/schema-doctor
 install -Dm0755 scripts/schema-logind.py %{buildroot}/usr/local/bin/schema-logind.py
 install -Dm0755 scripts/schema-systemd1.py %{buildroot}/usr/local/bin/schema-systemd1.py
@@ -615,6 +616,7 @@ fi
 %{_datadir}/%{name}/schema-systemd1.svc
 %{_libexecdir}/schema-init/schema-system-update
 %{_libexecdir}/schema-init/schema-upgrade-verdict
+%{_sysconfdir}/xdg/autostart/schema-upgrade-notice.desktop
 %{_bindir}/schema-analyze
 /usr/local/bin/schema-doctor
 /usr/local/bin/schema-recorder-earlyoom

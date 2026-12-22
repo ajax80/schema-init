@@ -22,8 +22,73 @@ want() {
     [ "$got" = "$2" ] && [ $r = 0 ] || { echo "FAIL: $1: '$got' (exit $r), want '$2'"; rc=1; }
 }
 bad="unconfirmed the upgrade's record can't be read"
+setup
+echo intent=rollback >> "$T/upg/run"
+want "rollback interrupted" "unconfirmed finish the pending recovery decision"
+export SCHEMA_UPGRADE_FLAG="$T/notice" SCHEMA_UPGRADE_TTY="$T/tty" SCHEMA_BOOTOK_TIMEOUT=0
+export SCHEMA_UPGRADE_VERDICT="$PWD/scripts/schema-upgrade-verdict" SCHEMA_GRUBENV="$T/env"
+printf '#!/bin/sh\necho boot_counter=1\necho boot_success=0\necho schema_fallback_id=snapshot\n' > "$T/bin/grub2-editenv"
+printf '#!/bin/sh\necho "$*" > "%s/desktop"\n' "$T" > "$T/bin/notify-send"
+chmod 755 "$T/bin/"*
+printf '#!/bin/sh\n[ "$1 $2" = "-s --" ] || exit 1\nshift 2\n"$@" > "%s/text"\n' "$T" > "$T/bin/openvt"
+chmod 755 "$T/bin/openvt"
+for role in orig snap; do
+    setup
+    result failed 7
+    U=$role PU=orig
+    rm -f "$T/text" "$T/desktop" "$T/notice" "$T/tty"
+    PATH=$T/bin:$PATH bash scripts/schema-bootok >/dev/null 2>&1
+    PATH=$T/bin:$PATH sh scripts/schema-upgrade-verdict --notify
+    for file in tty desktop text; do
+        grep -q -- '--rollback' "$T/$file" && grep -q -- "$(if [ "$role" = orig ]; then echo --keep; else echo --retry; fi)" "$T/$file" ||
+            { echo "FAIL: $role notice on $file"; rc=1; }
+    done
+done
+setup
 
+setup
+rm -f "$T/text"
+PATH=$T/bin:$PATH bash scripts/schema-bootok >/dev/null 2>&1
+grep -q 'desktop did not start' "$T/text" && grep -qi 'restart.*snapshot' "$T/text" ||
+    { echo "FAIL: desktop timeout notice"; rc=1; }
+setup
+runfile confirmed
+rm -f "$T/text"
+PATH=$T/bin:$PATH bash scripts/schema-bootok >/dev/null 2>&1
+[ ! -e "$T/text" ] || { echo "FAIL: switched after confirmation"; rc=1; }
 setup; want "installed, right release and kernel" good
+(
+    mkdir "$T/session"
+    export T TEST_PID=$$ PATH="$T/session:$T/bin:$PATH" SCHEMA_BOOTOK_TIMEOUT=4 SCHEMA_SNAP_LOCK="$T/lock"
+    export SCHEMA_LOGIN_DEFS="$T/login.defs"
+    echo UID_MIN 0 > "$T/login.defs"
+    printf '#!/bin/sh\necho "$TEST_PID"\n' > "$T/session/pgrep"
+    printf '#!/bin/sh\necho /dev/dri/card0\n' > "$T/session/find"
+    cp /bin/true "$T/session/schema-ctl"
+    chmod +x "$T/session/pgrep" "$T/session/find"
+    cat > "$T/session/grub2-editenv" <<'EOF'
+#!/bin/sh
+if [ "$2" = list ]; then
+    if [ -e "$1.fail" ]; then
+        [ ! -e "$1.empty" ] || exit 1
+        touch "$1.empty"
+        exit 0
+    fi
+    [ -e "$1.ready" ] || { touch "$1.ready"; exit 1; }
+    exec "$T/bin/grub2-editenv"
+fi
+echo "$2 $3" >> "$1.writes"
+EOF
+    chmod +x "$T/session/grub2-editenv"
+    bash scripts/schema-bootok &&
+        grep -qx 'set boot_success=1' "$T/env.writes" &&
+        grep -qx 'unset boot_counter' "$T/env.writes" &&
+        grep -qx phase=confirmed "$T/upg/run" || exit 1
+    rm "$T/env.writes"
+    touch "$T/env.fail"
+    bash scripts/schema-bootok && exit 1
+    [ ! -e "$T/env.writes" ]
+) || { echo "FAIL: grubenv read failure"; rc=1; }
 setup; rm "$T/upg/run"; want "no run" none
 setup; : > "$T/upg/run"; want "empty run" "$bad"
 [ "$(id -u)" = 0 ] || { setup; chmod 000 "$T/upg/run"; want "unreadable run" "$bad"; }

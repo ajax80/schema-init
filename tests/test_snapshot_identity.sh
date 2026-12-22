@@ -15,7 +15,7 @@ stub rmdir 'exit 0'
 stub schema-bootok 'exit 0'
 stub schema-ctl 'echo "$*" >> '"$T"'/ctl'
 stub grubby 'printf "%s\n" "kernel=\"/boot/vmlinuz-1\"" "initrd=\"/boot/initramfs-1.img\"" "args=\"ro rootflags=subvol=root quiet\"" "root=\"UUID=x\""'
-stub grub2-editenv 'case "$2" in list) [ -z "$FAIL_LIST" ] && cat '"$T"'/grubenv 2>/dev/null ;; *) shift; echo "$*" >> '"$T"'/editenv; [ "$1" = unset ] || [ -n "$LOSE_WRITES" ] || echo "$2" >> '"$T"'/grubenv; [ -e '"$T"'/no_block ] || echo env_block=512+1 >> '"$T"'/grubenv ;; esac'
+stub grub2-editenv 'case "$2" in list) [ -z "$FAIL_LIST" ] && cat '"$T"'/grubenv 2>/dev/null ;; *) shift; echo "$*" >> '"$T"'/editenv; [ "$1" = unset ] || [ -n "$LOSE_WRITES" ] || echo "$2" >> '"$T"'/grubenv; [ -e '"$T"'/no_block ] || echo env_block=512+1 >> '"$T"'/grubenv; if [ -n "$LOSE_BLOCK" ] && [ "$2" = boot_success=0 ]; then sed -i "/^env_block=/d" '"$T"'/grubenv; fi ;; esac'
 # show prints the other UUIDs as the real one does
 stub btrfs 'case "$2" in
 snapshot) [ "$3" = "$FAIL_SNAP" ] && exit 1; mkdir -p "$4/etc" && printf "x / btrfs subvol=root 0 0\n" > "$4/etc/fstab" ;;
@@ -100,6 +100,8 @@ setup; : > "$T/no_block"; snap arm --id $B 3 && fail "no env_block: exited 0"
 all | grep -q 'not armed: GRUB' || fail "no env_block: $(all)"
 grep -q boot_counter "$T/editenv" && fail "no env_block: counter written"
 rm "$T/no_block"
+setup; LOSE_BLOCK=1 snap arm --id "$B" 3 && fail "lost env_block: armed"
+grep -q boot_counter "$T/editenv" && fail "lost env_block: counter written"
 
 refused() {
     [ ! -e "$T/editenv" ] || fail "$1: wrote $(cat "$T/editenv")"
@@ -255,5 +257,12 @@ snap disarm --id "$B" && fail "wrong guard disarmed"
 [ ! -s "$T/editenv" ] || fail "wrote to another guard"
 snap disarm --id "$A" || fail "matching guard refused"
 grep -qx 'unset boot_counter' "$T/editenv" || fail "counter not cleared"
+setup
+printf 'schema_fallback_id=%s\nboot_counter=2\n' "$A" > "$T/grubenv"
+snap disarm --id "$A" && fail "unexpected counter accepted"
+snap disarm --id "$A" 1 && fail "counter mismatch accepted"
+snap disarm --id "$B" 2 && fail "foreign spent guard accepted"
+[ ! -s "$T/editenv" ] || fail "changed a mismatched guard"
+snap disarm --id "$A" 2 || fail "matching spent guard refused"
 [ $rc = 0 ] && echo "snapshot_identity: ok"
 exit $rc
