@@ -60,10 +60,10 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
 
 **Or try it live first.** The live ISOs boot a full desktop without touching your disk:
 
-| Live ISO | SHA-256 |
-|---|---|
-| [Fedora 45 KDE](https://archive.org/details/schema-init-live-fedora45-a52db2d3) (3.4 GiB) | `88512eaccf9c5bf20106c72ddab5303af10bf791b21bc420bdc5183a3066e855` |
-| [Fedora 44 KDE](https://archive.org/details/schema-init-live-fedora44-a52db2d3) (3.4 GiB) | `d8728114690871d31c5db3058b112eb9c6f285c9e4a257504374236b7b538e4d` |
+| Live ISO | Mirror | SHA-256 |
+|---|---|---|
+| [Fedora 45 KDE](https://archive.org/details/schema-init-live-fedora45-a52db2d3) (3.4 GiB) | [SourceForge](https://sourceforge.net/projects/schema-init/files/Fedora-KDE-Desktop-Live-45.schema.a52db2d3.x86_64.iso/download) | `88512eaccf9c5bf20106c72ddab5303af10bf791b21bc420bdc5183a3066e855` |
+| [Fedora 44 KDE](https://archive.org/details/schema-init-live-fedora44-a52db2d3) (3.4 GiB) | [SourceForge](https://sourceforge.net/projects/schema-init/files/Fedora-KDE-Desktop-Live-44.schema.a52db2d3.x86_64.iso/download) | `d8728114690871d31c5db3058b112eb9c6f285c9e4a257504374236b7b538e4d` |
 
 The live session already runs schema-init as PID 1, and so does the system you install from it. Stock systemd stays in the boot menu as a fallback.
 
