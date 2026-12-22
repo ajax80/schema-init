@@ -885,7 +885,7 @@ def main():
             ap.error("use a recovery option or --cancel alone")
         if not (recovery or a.cancel or a.n):
             ap.error("specify the target release")
-    if (recovery or not a.dry_run) and os.getenv("SCHEMA_UPGRADE_TEST") == "1":
+    if recovery or not a.dry_run:
         try:
             require(ROOT or os.geteuid() == 0, "must run as root")
             if a.cmd == "status":
@@ -908,8 +908,6 @@ def main():
             if recovery:
                 print("Check btrfs subvolume list -u and the ESP grub.cfg. Verify the original grubenv with grub2-editenv PATH list. Select the intended system at the GRUB menu and leave both roots intact.")
             sys.exit("schema-upgrade: " + str(e))
-    if recovery or not a.dry_run:
-        ap.error("only --dry-run is there yet; see docs/release-upgrade.md for the steps by hand")
     if os.geteuid() != 0 and not ROOT:
         sys.exit("schema-upgrade: must run as root")
     check_system(a.n)
