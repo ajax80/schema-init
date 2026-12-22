@@ -106,7 +106,8 @@ def test(args, work, log):
         except subprocess.CalledProcessError as exc:
             if exc.returncode == 42:
                 print(f"{name} failed for {args.kernel}", file=sys.stderr)
-                return 1
+                # not 1: an uncaught exception exits 1, and schema-upgrade reads 3 as "remove the akmod"
+                return 3
             raise
         print(f"{name} compiles for {args.kernel}; loading and signing not tested")
     return 0

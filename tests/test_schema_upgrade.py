@@ -188,7 +188,7 @@ cp "$R/transaction" "$O/transaction.json"
 if test -e "$R/cut-download"; then exit 9; fi;;
 "offline clean") rm "$O/transaction.json" "$O/offline-transaction-state.toml";;
 esac''')
-b.stub("schema-akmod-test", 'echo "modules $*" >> "$R/calls"; test ! -e "$R/bad"')
+b.stub("schema-akmod-test", 'echo "modules $*" >> "$R/calls"; test ! -e "$R/bad" || exit 3')
 b.stub("grub2-editenv", 'if test -f "$R/env"; then cat "$R/env"; fi')
 b.stub("reboot", 'echo reboot >> "$R/calls"; test ! -e "$R/refuse"')
 b.stub("schema-snapshot", '''echo "$*" >> "$R/calls"
@@ -504,7 +504,7 @@ esac""")
             assert "rolled-back" not in state.read_text()
             out = decide("--rollback", "--for-good")
             assert "phase=rolled-back" in state.read_text() and "boot_counter" not in env.read_text()
-            assert ("kernel-install remove" in out) == separate and ("Keep the old root" in out) != separate, out
+            assert ("kernel-install remove" in out) == separate and "btrfs subvolume delete" in out and ("Keep the old root" in out) != separate, out
             assert name in (root / "top/schema-snapshot-pins").read_text()
     for damage in ("next", "foreign", "esp", "home", "id", "target", "snap_uuid", "root_uuid"):
         env = recovery(True)

@@ -612,7 +612,7 @@ def stage(a):
         helper = "schema-akmod-test" if ROOT else "/usr/libexec/schema-init/schema-akmod-test"
         built = subprocess.run([helper, str(packages), s["target"], s["kernel"],
                                 *["--enablerepo=" + r for r in a.enablerepo]]).returncode
-        require(built != 1, f"a kernel module does not build for Fedora {s['target']}. Remove its akmod or wait for "
+        require(built != 3, f"a kernel module does not build for Fedora {s['target']}. Remove its akmod or wait for "
                 "a fixed one, then run this command again, or run schema-upgrade release --cancel")
         require(not built, "the kernel module test could not run. Check its log, then run this command again")
         save(s, phase="snapshot")
@@ -853,10 +853,11 @@ def recover(a, volume):
     (base / "run/schema-upgrade-unconfirmed").unlink(missing_ok=True)
     if a.finish or a.for_good:
         esp_backup(s).unlink(missing_ok=True)
-    if a.for_good and is_mount("/boot"):
-        print(f"After verifying a boot, remove the Fedora {s['target']} kernels with kernel-install remove VERSION,")
-    elif a.for_good:
-        print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot,")
+    if a.for_good:
+        if is_mount("/boot"):
+            print(f"After verifying a boot, remove the Fedora {s['target']} kernels with kernel-install remove VERSION, then")
+        else:
+            print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot,")
         print("mount subvolid=5 on /mnt, verify UUID", s["root_uuid"], "then run btrfs subvolume delete",
               shlex.quote("/mnt/" + str(original.relative_to(volume))))
 
