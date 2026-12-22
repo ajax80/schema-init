@@ -154,16 +154,24 @@ sleep 0.2; run kwin_wayland:1000:1
 [ ! -e "$T/editenv" ] && [ -e "$T/ctl" ] && [ "$(cat "$T/rc")" = 0 ] || bad "disarmed a guard armed meanwhile"
 
 # the text console: once per boot (PID 1 restarts this after each timeout), and
-# never from a VT held in graphics mode, where openvt would wait for ever
+# never from a VT a dead session left in graphics mode, where openvt would wait for ever
 mkdir -p "$T/upg"; rm -f "$T/openvt" "$T/console" "$T/vtmode"
 verdict good; run kwin_wayland:990:1
 [ "$(cat "$T/rc")" = 1 ] && [ "$(cat "$T/openvt" 2>/dev/null)" = "-s -- cat $T/unconfirmed" ] || bad "no console notice at the timeout"
 run kwin_wayland:990:1
 [ "$(wc -l < "$T/openvt")" = 1 ] && grep -q "desktop did not start" "$T/unconfirmed" || bad "switched twice in one boot"
+# a dead session's graphics VT (no card holder): skipped, and the boot's one
+# switch is not spent on it
+rm -f "$T/openvt" "$T/console"; echo graphics > "$T/vtmode"
+run kwin_wayland:990:0
+[ ! -e "$T/openvt" ] && [ ! -e "$T/console" ] && grep -q "no display server" "$T/bootok.err" && grep -q "desktop did not start" "$T/unconfirmed" || bad "switched from a dead session's graphics VT"
+rm -f "$T/vtmode"; run kwin_wayland:990:0
+[ "$(wc -l < "$T/openvt" 2>/dev/null)" = 1 ] || bad "a skipped switch used up the boot's one"
+# a live greeter holds the card and releases its VT
 rm -f "$T/openvt" "$T/console"; echo graphics > "$T/vtmode"
 run kwin_wayland:990:1
-[ ! -e "$T/openvt" ] && grep -q "not in text mode" "$T/bootok.err" && grep -q "desktop did not start" "$T/unconfirmed" || bad "switched from a graphics-mode VT"
-rm -f "$T/console"; echo bogus > "$T/vtmode"
+[ "$(wc -l < "$T/openvt" 2>/dev/null)" = 1 ] || bad "no switch from a live greeter"
+rm -f "$T/openvt" "$T/console"; echo bogus > "$T/vtmode"
 run kwin_wayland:990:1
 [ ! -e "$T/openvt" ] || bad "switched with the VT mode unknown"
 rm -f "$T/vtmode" "$T/console"
