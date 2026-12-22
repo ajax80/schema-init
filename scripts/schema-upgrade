@@ -526,6 +526,7 @@ def cancel(s):
     else:
         print("No matching DNF transaction. Left the offline store untouched.")
     save(s, phase="cancelled")
+    esp_backup(s).unlink(missing_ok=True)
 
 
 def record(path):
@@ -609,8 +610,11 @@ def stage(a):
     verify(s)
     if s["phase"] == "modules":
         helper = "schema-akmod-test" if ROOT else "/usr/libexec/schema-init/schema-akmod-test"
-        subprocess.run([helper, str(packages), s["target"], s["kernel"],
-                        *["--enablerepo=" + r for r in a.enablerepo]], check=True)
+        built = subprocess.run([helper, str(packages), s["target"], s["kernel"],
+                                *["--enablerepo=" + r for r in a.enablerepo]]).returncode
+        require(built != 1, f"a kernel module does not build for Fedora {s['target']}. Remove its akmod or wait for "
+                "a fixed one, then run this command again, or run schema-upgrade release --cancel")
+        require(not built, "the kernel module test could not run. Check its log, then run this command again")
         save(s, phase="snapshot")
     if s["phase"] == "snapshot":
         check_space(int(s["size"]), 2)
@@ -622,7 +626,7 @@ def stage(a):
     fallback, counter = guard()
     require(not counter or (fallback, counter) == (name, "3"), "another guard is armed")
     require(is_mount("/boot/efi"), "mount the ESP first")
-    backup = base / "boot/efi/EFI" / ("grubenv-" + s["id"])
+    backup = esp_backup(s)
     if not backup.exists():
         write(backup, grubenv.read_bytes())
     print(f"The next boot installs Fedora {a.n}. Don't power off.")
@@ -638,6 +642,10 @@ def stage(a):
     require(guard() == (name, "3"), "guard readback failed")
     save(s, phase="armed")
     subprocess.run(["dnf5", "offline", "reboot"], check=True)
+
+
+def esp_backup(s):
+    return base / "boot/efi/EFI" / ("grubenv-" + s["id"])
 
 
 def original_root(volume, uuid):
@@ -713,13 +721,24 @@ def inspect_boot(s, path, finishing):
     return env
 
 
-def report(s, snapshot, env):
+OPTIONS = {"finish": "--finish", "permanent": "--rollback --for-good", "retry": "--retry", "keep": "--keep",
+           "rollback": "--rollback"}
+
+
+def report(s, snapshot, env, local):
     print("Running on", "the snapshot" if snapshot else "the original root")
     if env:
         spent = env.get("boot_counter") in ("-1", "0", "1") and env.get("boot_success") == "0"
         print("Next boot:", s["name"] if spent else env["saved_entry"])
-    if s["phase"] == "armed":
+    boot = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
+    if local.get("intent"):
+        print("Interrupted decision. Complete it with schema-upgrade release", OPTIONS[local["intent"]])
+    elif s["phase"] == "armed" and not snapshot and local.get("rollback_boot") == boot:
+        print("Restart to boot the snapshot, or stay with schema-upgrade release --keep")
+    elif s["phase"] == "armed":
         print("schema-upgrade release", "--retry or --rollback --for-good" if snapshot else "--keep or --rollback")
+    elif s["phase"] in ("confirmed", "kept"):
+        print("schema-upgrade release --finish deletes the snapshot")
 
 
 def recovery_pair(volume, s, finishing):
@@ -772,7 +791,7 @@ def recover(a, volume):
     root, home = recovery_pair(volume, s, finishing)
     path = boot_environment(volume, original, snapshot)
     env = inspect_boot(s, path, finishing)
-    report(s, snapshot, env)
+    report(s, snapshot, env, local)
     if status:
         if snapshot:
             result = original / "var/lib/schema-upgrade/result"
@@ -832,7 +851,11 @@ def recover(a, volume):
     local.pop("intent")
     save(local, phase={"permanent": "rolled-back", "finish": "finished", "keep": "kept"}[action])
     (base / "run/schema-upgrade-unconfirmed").unlink(missing_ok=True)
-    if a.for_good:
+    if a.finish or a.for_good:
+        esp_backup(s).unlink(missing_ok=True)
+    if a.for_good and is_mount("/boot"):
+        print(f"After verifying a boot, remove the Fedora {s['target']} kernels with kernel-install remove VERSION,")
+    elif a.for_good:
         print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot,")
         print("mount subvolid=5 on /mnt, verify UUID", s["root_uuid"], "then run btrfs subvolume delete",
               shlex.quote("/mnt/" + str(original.relative_to(volume))))
