@@ -21,6 +21,19 @@ one on for the check), repos dnf can't load for Fedora N, packages that would
 go to an older version, snapshots that hold on to old files, kernel modules to
 rebuild, and a new Python version. It does not test that the modules build.
 
+On a root that isn't btrfs `schema-upgrade release N` refuses: without a
+snapshot there is no way back. The steps by hand:
+
+1. `dnf upgrade --refresh`, then reboot once on the old release.
+2. `schema-upgrade release N --dry-run`
+3. `dnf system-upgrade download --releasever=N`, with the same `--enablerepo`
+   and `--allowerasing` if the check needed them.
+4. On btrfs only: `schema-snapshot create pre-fN`, then `schema-snapshot arm 3`.
+   Not the default 2: the boot that installs the packages uses one up without
+   reaching the desktop, and the first boot of Fedora N would fall back to the
+   snapshot.
+5. `dnf5 offline reboot`
+
 ## Upgrading
 
 The commands below run as root. They can change what boots and delete

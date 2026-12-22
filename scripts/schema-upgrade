@@ -537,7 +537,7 @@ def record(path):
 
 
 def stage(a):
-    require(fstype(str(base)) == "btrfs", "requires btrfs")
+    require(fstype(str(base)) == "btrfs", "requires btrfs; docs/release-upgrade.md has the steps by hand")
     root = identity(base)
     boot = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
     require(boot, "no boot ID")
@@ -886,8 +886,10 @@ def main():
         if not (recovery or a.cancel or a.n):
             ap.error("specify the target release")
     if recovery or not a.dry_run:
+        # before the try: its recovery advice is for a broken boot, not a missing sudo
+        if not ROOT and os.geteuid() != 0:
+            sys.exit("schema-upgrade: must run as root")
         try:
-            require(ROOT or os.geteuid() == 0, "must run as root")
             if a.cmd == "status":
                 if not (directory / "run").exists():
                     print("No release upgrade recorded.")

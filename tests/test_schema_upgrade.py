@@ -146,6 +146,11 @@ b = Box()
 rc, out = b.run()
 ok = rc == 1 and "unknown subvolume identity" in out and not os.path.exists(b.d + "/dnf.args")
 print("  %s  without --dry-run it stops at the first check and runs no dnf" % ("ok  " if ok else "FAIL " + out)); fails += not ok
+if os.geteuid():
+    for args in (("status",), ("release", "--keep"), ("release", "46")):
+        p = subprocess.run([sys.executable, SCRIPT, *args], env=dict(PATH="/usr/bin:/bin"), capture_output=True, text=True)
+        ok = p.returncode == 1 and "must run as root" in p.stderr and "btrfs" not in p.stderr
+        print("  %s  %s without root says so and nothing else" % ("ok  " if ok else "FAIL " + p.stderr, args[-1])); fails += not ok
 b.run("--dry-run", "--enablerepo", "fusion")
 a = open(b.d + "/dnf.args").read()
 ok = a == "distro-sync --releasever=46 --allowerasing --assumeno --enablerepo=fusion\n"
