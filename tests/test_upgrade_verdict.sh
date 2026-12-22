@@ -57,6 +57,38 @@ rm -f "$T/text"
 PATH=$T/bin:$PATH bash scripts/schema-bootok >/dev/null 2>&1
 [ ! -e "$T/text" ] || { echo "FAIL: switched after confirmation"; rc=1; }
 setup; want "installed, right release and kernel" good
+(
+    mkdir "$T/session"
+    export T TEST_PID=$$ PATH="$T/session:$T/bin:$PATH" SCHEMA_BOOTOK_TIMEOUT=4 SCHEMA_SNAP_LOCK="$T/lock"
+    export SCHEMA_LOGIN_DEFS="$T/login.defs"
+    echo UID_MIN 0 > "$T/login.defs"
+    printf '#!/bin/sh\necho "$TEST_PID"\n' > "$T/session/pgrep"
+    printf '#!/bin/sh\necho /dev/dri/card0\n' > "$T/session/find"
+    cp /bin/true "$T/session/schema-ctl"
+    chmod +x "$T/session/pgrep" "$T/session/find"
+    cat > "$T/session/grub2-editenv" <<'EOF'
+#!/bin/sh
+if [ "$2" = list ]; then
+    if [ -e "$1.fail" ]; then
+        [ ! -e "$1.empty" ] || exit 1
+        touch "$1.empty"
+        exit 0
+    fi
+    [ -e "$1.ready" ] || { touch "$1.ready"; exit 1; }
+    exec "$T/bin/grub2-editenv"
+fi
+echo "$2 $3" >> "$1.writes"
+EOF
+    chmod +x "$T/session/grub2-editenv"
+    bash scripts/schema-bootok &&
+        grep -qx 'set boot_success=1' "$T/env.writes" &&
+        grep -qx 'unset boot_counter' "$T/env.writes" &&
+        grep -qx phase=confirmed "$T/upg/run" || exit 1
+    rm "$T/env.writes"
+    touch "$T/env.fail"
+    bash scripts/schema-bootok && exit 1
+    [ ! -e "$T/env.writes" ]
+) || { echo "FAIL: grubenv read failure"; rc=1; }
 setup; rm "$T/upg/run"; want "no run" none
 setup; : > "$T/upg/run"; want "empty run" "$bad"
 [ "$(id -u)" = 0 ] || { setup; chmod 000 "$T/upg/run"; want "unreadable run" "$bad"; }

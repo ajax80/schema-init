@@ -96,8 +96,18 @@ upgrade_allows() {
   esac
 }
 
-guard() { grub2-editenv "$GRUBENV" list 2>/dev/null | grep -E '^(boot_counter|schema_fallback_id)='; }
-guard_was="$(guard)"
+guard() {
+  local env
+  env="$(grub2-editenv "$GRUBENV" list 2>/dev/null)" || return 1
+  awk '/^(boot_counter|schema_fallback_id)=/' <<< "$env"
+}
+
+for attempt in 1 2 3; do
+  guard_was="$(guard)" && break
+  echo "schema-bootok: could not read $GRUBENV (attempt $attempt)" >&2
+  [ "$attempt" -lt 3 ] || exit 1
+  sleep 1
+done
 
 waited=0
 while [ "$waited" -lt "$TIMEOUT" ]; do
@@ -108,7 +118,11 @@ while [ "$waited" -lt "$TIMEOUT" ]; do
       { echo "schema-bootok: could not mark the boot good: no lock on $LOCK" >&2; exit 1; }
     upgrade_allows
     marked=1 left="an armed fallback stays armed"
-    if [ "$(guard)" = "$guard_was" ]; then
+    guard_now="$(guard)" || {
+      echo "schema-bootok: could not recheck $GRUBENV; left alone" >&2
+      exit 1
+    }
+    if [ "$guard_now" = "$guard_was" ]; then
       if ! grub2-editenv "$GRUBENV" set boot_success=1; then
         marked=0
       elif ! grub2-editenv "$GRUBENV" unset boot_counter; then
