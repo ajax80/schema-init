@@ -109,9 +109,9 @@ if [ "$FAIL" = wrong ] && [ "${3##*/}" = two.ko.zst ]; then echo wrong; else ech
     def test_failures(self):
         for cause in ("query", "setup", "mount", "build", "wrong", "missing"):
             with self.subTest(cause=cause):
-                code = 2 if cause in ("query", "setup", "mount") else 1
+                code = 2 if cause in ("query", "setup", "mount") else 3
                 out = self.check(cause, code)
-                if code == 1:
+                if code == 3:
                     self.assertIn("akmod-a", out)
 
     def test_signal(self):
