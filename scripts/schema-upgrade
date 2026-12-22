@@ -587,7 +587,10 @@ def stage(a):
             save(s, updated="1", restart=str(int(changed)), boot_id=boot)
         if s["restart"] == "1" and boot == s["boot_id"]:
             ask("Reboot now, then run this command again?")
-            subprocess.run(["reboot"], check=True)
+            # schema-ctl refuses while verify shows an unaccepted change; say what to do
+            require(subprocess.run(["reboot"]).returncode == 0,
+                    "the reboot was refused. If `schema-ctl verify` lists only changes from this update, "
+                    "run `schema-ctl verify --accept`, then reboot and run this command again")
             return
         size, changes = check(a)
         save(s, phase="download", size=str(size), changes=json.dumps(changes))

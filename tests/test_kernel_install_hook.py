@@ -180,6 +180,35 @@ def test_auto_resolve_from_path():
           f'init={os.path.join(bind, "schema-init")}' in opts, opts)
 
 
+def test_keeps_booted_init_path():
+    # rpm's scriptlet PATH finds /sbin/schema-init first; a box booted with
+    # /usr/sbin/schema-init must keep it, or verify refuses the reboot (#701)
+    def opts(entries, ver):
+        return next((l for l in open(os.path.join(entries, f'schema-{ver}.conf'))
+                     if l.startswith('options ')), '')
+    auto = {'SCHEMA_INIT_BIN': ''}
+    root, boot, entries, conf_root, rec, bind = new_tree(extras=False)
+    run('add', VER, boot, conf_root, bind, extra_env={'SCHEMA_INIT_BIN': '/usr/sbin/schema-init'})
+    run('add', VER, boot, conf_root, bind, extra_env=auto)
+    o = opts(entries, VER)
+    check('booted-init: re-clone keeps the entry\'s path', 'init=/usr/sbin/schema-init' in o and o.count('init=') == 1, o)
+    with open(os.path.join(root, 'proc-cmdline'), 'w') as f:
+        f.write('BOOT_IMAGE=/vmlinuz ro rd.init=/x init=/usr/sbin/schema-init quiet\n')
+    os.remove(os.path.join(entries, f'schema-{VER}.conf'))
+    run('add', VER, boot, conf_root, bind, extra_env=auto)
+    o = opts(entries, VER)
+    check('booted-init: a new entry takes the running cmdline\'s path', 'init=/usr/sbin/schema-init' in o, o)
+    with open(os.path.join(root, 'proc-cmdline'), 'w') as f:
+        f.write('BOOT_IMAGE=/vmlinuz ro init=/usr/lib/systemd/systemd quiet\n')
+    os.remove(os.path.join(entries, f'schema-{VER}.conf'))
+    run('add', VER, boot, conf_root, bind, extra_env=auto)
+    o = opts(entries, VER)
+    check('booted-init: a stock boot falls back to PATH', f'init={os.path.join(bind, "schema-init")}' in o, o)
+    run('add', VER, boot, conf_root, bind, extra_env={'SCHEMA_INIT_BIN': '/sbin/schema-init'})
+    o = opts(entries, VER)
+    check('booted-init: SCHEMA_INIT_BIN still wins', 'init=/sbin/schema-init' in o and o.count('init=') == 1, o)
+
+
 def test_remove():
     root, boot, entries, conf_root, rec, bind = new_tree()
     run('add', VER, boot, conf_root, bind)
@@ -625,7 +654,7 @@ def main():
     print('schema-init kernel-install hook tests\n')
     for fn in (test_add_full, test_no_marker_leaves_default, test_no_default_knob, test_no_extras,
                test_idempotent_add, test_init_path_override, test_no_double_init,
-               test_auto_resolve_from_path, test_remove, test_pin_enforced_over_stock,
+               test_auto_resolve_from_path, test_keeps_booted_init_path, test_remove, test_pin_enforced_over_stock,
                test_pin_broken_falls_back_to_advance, test_marker_whitespace_and_conf_suffix_normalized,
                test_esp_boot_root_falls_back_to_grub_entries,
                test_add_refreshes_older_schema_entries, test_add_leaves_orphan_schema_entry,
