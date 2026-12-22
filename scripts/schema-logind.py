@@ -341,6 +341,8 @@ VT_AUTO = 0
 VT_PROCESS = 1
 VT_ACKACQ = 2
 VT_RELEASE_ACK_MS = 500
+KDSETMODE = 0x4B3A
+KD_TEXT = 0
 DRM_IOCTL_SET_MASTER = 0x641E
 DRM_IOCTL_DROP_MASTER = 0x641F
 # master-only ioctl: EACCES = not master, EINVAL (magic 0) = master (libdrm drmIsMaster)
@@ -1864,11 +1866,9 @@ class Login1Session(dbus.service.Object):
                 pass
 
     def shutdown(self):
-        """Session is gone: drop mediation, close taken devices, leave the bus."""
-        try:
-            self._teardown_vt_mediation()
-        except Exception:
-            pass
+        """Session is gone: close taken devices, drop mediation, leave the bus."""
+        # devices first: a dead compositor's DRM master lives on in our copy,
+        # and fbcon can't redraw for KD_TEXT under it
         for fd in list(self.devices.values()):
             if fd is None:
                 continue
@@ -1877,6 +1877,11 @@ class Login1Session(dbus.service.Object):
             except OSError:
                 pass
         self.devices.clear()
+        try:
+            self._teardown_vt_mediation()
+        except Exception:
+            pass
+        self._restore_text_mode()
         try:
             self.remove_from_connection()
         except Exception:
@@ -1964,6 +1969,33 @@ class Login1Session(dbus.service.Object):
             pass
         self.vt_fd = None
         print("login1-stub: VT mediation released (VT_AUTO restored)")
+
+    # plymouth quit --retain-splash hands the VT to the desktop in KD_GRAPHICS,
+    # and nothing resets it when that desktop dies: in KD_GRAPHICS + VT_AUTO the
+    # kernel ignores every switch away from the VT, ctrl-alt-F<n> included
+    # (change_console). Only for a graphical session that is gone, and only if
+    # no other session might be on that VT; a tty session's startx Xorg is
+    # never ours to reset.
+    def _restore_text_mode(self):
+        rec = self.record
+        vt = rec.vtnr
+        co = self.coordinator
+        if rec.synthesised or rec.data.get('TYPE') not in ('wayland', 'x11') or not vt or co is None:
+            return
+        if any(vt in (o.vtnr, o.record.vtnr) for o in co.registry.sessions.values() if o is not self):
+            return
+        try:
+            fd = open_vt(vt)
+        except OSError as e:
+            print(f"login1-stub: restoring KD_TEXT on VT {vt} failed: {e}", file=sys.stderr)
+            return
+        try:
+            fcntl.ioctl(fd, KDSETMODE, KD_TEXT)
+            print(f"login1-stub: VT {vt} back in KD_TEXT")
+        except OSError as e:
+            print(f"login1-stub: restoring KD_TEXT on VT {vt} failed: {e}", file=sys.stderr)
+        finally:
+            os.close(fd)
 
     @dbus.service.method(SESSION_IFACE, in_signature='', out_signature='', sender_keyword='sender')
     def Activate(self, sender=None):

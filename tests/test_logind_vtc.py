@@ -725,7 +725,7 @@ class Rig:
 
     def _ioctl(self, fd, req, arg=0):
         names = {L.DRM_IOCTL_SET_MASTER: 'SET_MASTER', L.DRM_IOCTL_DROP_MASTER: 'DROP_MASTER',
-                 L.EVIOCREVOKE: 'EVIOCREVOKE', L.VT_SETMODE: 'SETMODE'}
+                 L.EVIOCREVOKE: 'EVIOCREVOKE', L.VT_SETMODE: 'SETMODE', L.KDSETMODE: 'KDSETMODE'}
         if req == L.VT_GETSTATE:
             raise OSError(errno.ENOTTY, 'not a tty')
         if req == L.VT_GETMODE:     # still ours: a re-exec keeps the pid
@@ -2090,6 +2090,45 @@ def test_teardown_keeps_shared_vt_mediated():
         r.close()
 
 
+def test_session_end_restores_text_mode():
+    cases = (('mediated, alone', [], 'wayland', True, True),
+             ('unmediated, alone', [], 'wayland', False, True),
+             ('another session on the VT', [('157', 1002, 2)], 'wayland', False, False),
+             ('a tty session', [], 'tty', False, False))
+    for name, others, kind, mediated, want in cases:
+        r = Rig([('156', 1001, 2)] + others, fg=2)
+        try:
+            for o in r.reg.sessions.values():
+                if not mediated:
+                    o.vt_fd = None
+            o = r.reg.sessions['156']
+            o.record.data['TYPE'] = kind
+            del r.log[:]
+            with Patch(L, open_vt=lambda vt: r._fd('vt%d' % vt)):
+                r.reg.sessions.pop('156')
+                o.shutdown()
+            kd = [i for i, e in enumerate(r.log) if e == ('vt2', 'KDSETMODE')]
+            ok = bool(kd) == want and not [e for e in r.log if e[1] == 'KDSETMODE' and e[0] != 'vt2']
+            if want and mediated:
+                ok = ok and r.log.index(('156', 'SETMODE')) < kd[0] and not o.devices
+            check(f'VT: a gone session resets its VT to KD_TEXT only when it should ({name})', ok, repr(r.log))
+        finally:
+            r.close()
+
+
+def test_release_control_keeps_mode():
+    r = Rig([('158', 1001, 2)], fg=2)
+    try:
+        o = r.reg.sessions['158']
+        del r.log[:]
+        with Patch(L, open_vt=lambda vt: r._fd('vt%d' % vt)):
+            o._teardown_vt_mediation()
+        check('VT: ReleaseControl\'s teardown leaves the KD mode to a compositor that may still draw',
+              not [e for e in r.log if e[1] == 'KDSETMODE'] and ('158', 'SETMODE') in r.log, repr(r.log))
+    finally:
+        r.close()
+
+
 def test_trace_names_every_device_step():
     import contextlib, io
     r = Rig([('150', 1001, 2), ('151', 1002, 3)], fg=2)
@@ -2462,6 +2501,8 @@ TESTS = [
     test_released_drm_never_resumed,
     test_registered_active_flag_settled_by_coordinator,
     test_teardown_keeps_shared_vt_mediated,
+    test_session_end_restores_text_mode,
+    test_release_control_keeps_mode,
     test_trace_names_every_device_step,
     test_active_take_device_withheld_on_conflict,
     test_repeated_evdev_failures_keep_every_fd,
