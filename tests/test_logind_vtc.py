@@ -725,7 +725,7 @@ class Rig:
 
     def _ioctl(self, fd, req, arg=0):
         names = {L.DRM_IOCTL_SET_MASTER: 'SET_MASTER', L.DRM_IOCTL_DROP_MASTER: 'DROP_MASTER',
-                 L.EVIOCREVOKE: 'EVIOCREVOKE', L.VT_SETMODE: 'SETMODE'}
+                 L.EVIOCREVOKE: 'EVIOCREVOKE', L.VT_SETMODE: 'SETMODE', L.KDSETMODE: 'KDSETMODE'}
         if req == L.VT_GETSTATE:
             raise OSError(errno.ENOTTY, 'not a tty')
         if req == L.VT_GETMODE:     # still ours: a re-exec keeps the pid
@@ -2085,9 +2085,42 @@ def test_teardown_keeps_shared_vt_mediated():
         del r.log[:]
         a._teardown_vt_mediation()
         check('VT: one session\'s teardown leaves a VT another session still mediates in VT_PROCESS',
-              not [e for e in r.log if e[1] == 'SETMODE'] and a.vt_fd is None, repr(r.log))
+              not [e for e in r.log if e[1] in ('SETMODE', 'KDSETMODE')] and a.vt_fd is None, repr(r.log))
     finally:
         r.close()
+
+
+def test_teardown_restores_text_mode():
+    r = Rig([('148', 1001, 2)], fg=2)
+    try:
+        r.start('148')
+        o = r.reg.sessions['148']
+        fd = o.vt_fd
+        del r.log[:]
+        o._teardown_vt_mediation()
+        check('VT: teardown puts the VT back in KD_TEXT and VT_AUTO (a dead compositor\'s '
+              'KD_GRAPHICS would block every switch)',
+              r.log[:2] == [('148', 'KDSETMODE'), ('148', 'SETMODE')] and o.vt_fd is None, repr(r.log))
+    finally:
+        r.close()
+
+
+def test_unmediated_session_end_restores_text_mode():
+    for others, want in (([], True), ([('157', 1002, 2)], False)):
+        r = Rig([('156', 1001, 2)] + others, fg=2)
+        try:
+            for o in r.reg.sessions.values():
+                o.vt_fd = None
+            del r.log[:]
+            with Patch(L, open_vt=lambda vt: r._fd('vt%d' % vt)):
+                o = r.reg.sessions.pop('156')
+                o.devices = {}
+                o.shutdown()
+            got = ('vt2', 'KDSETMODE') in r.log
+            check('VT: a session that never took control ends with its VT back in KD_TEXT'
+                  if want else 'VT: ... unless another session is on that VT', got == want, repr(r.log))
+        finally:
+            r.close()
 
 
 def test_trace_names_every_device_step():
@@ -2462,6 +2495,8 @@ TESTS = [
     test_released_drm_never_resumed,
     test_registered_active_flag_settled_by_coordinator,
     test_teardown_keeps_shared_vt_mediated,
+    test_teardown_restores_text_mode,
+    test_unmediated_session_end_restores_text_mode,
     test_trace_names_every_device_step,
     test_active_take_device_withheld_on_conflict,
     test_repeated_evdev_failures_keep_every_fd,

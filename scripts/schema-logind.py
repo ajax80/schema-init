@@ -341,6 +341,8 @@ VT_AUTO = 0
 VT_PROCESS = 1
 VT_ACKACQ = 2
 VT_RELEASE_ACK_MS = 500
+KDSETMODE = 0x4B3A
+KD_TEXT = 0
 DRM_IOCTL_SET_MASTER = 0x641E
 DRM_IOCTL_DROP_MASTER = 0x641F
 # master-only ioctl: EACCES = not master, EINVAL (magic 0) = master (libdrm drmIsMaster)
@@ -1865,10 +1867,13 @@ class Login1Session(dbus.service.Object):
 
     def shutdown(self):
         """Session is gone: drop mediation, close taken devices, leave the bus."""
+        unmediated = self.vt_fd is None and not self.record.synthesised
         try:
             self._teardown_vt_mediation()
         except Exception:
             pass
+        if unmediated:
+            self._restore_text_mode(_session_vt(self))
         for fd in list(self.devices.values()):
             if fd is None:
                 continue
@@ -1952,18 +1957,45 @@ class Login1Session(dbus.service.Object):
         shared = co is not None and any(
             o is not self and o.vt_fd is not None and o.vtnr == self.vtnr
             for o in co.registry.sessions.values())
-        try:
-            if not shared:      # VT_AUTO here would unmediate the session still on it
+        if not shared:          # either reset here would unmediate the session still on it
+            # A compositor that dies leaves KD_GRAPHICS, and in KD_GRAPHICS +
+            # VT_AUTO the kernel ignores every switch, ctrl-alt-F<n> included
+            # (change_console). systemd-logind's vt_restore resets it too.
+            try:
+                fcntl.ioctl(self.vt_fd, KDSETMODE, KD_TEXT)
+            except Exception as e:
+                print(f"login1-stub: restoring KD_TEXT failed: {e}", file=sys.stderr)
+            try:
                 fcntl.ioctl(self.vt_fd, VT_SETMODE,
                             struct.pack('bbhhh', VT_AUTO, 0, 0, 0, 0))
-        except Exception as e:
-            print(f"login1-stub: restoring VT_AUTO failed: {e}", file=sys.stderr)
+            except Exception as e:
+                print(f"login1-stub: restoring VT_AUTO failed: {e}", file=sys.stderr)
         try:
             os.close(self.vt_fd)
         except Exception:
             pass
         self.vt_fd = None
-        print("login1-stub: VT mediation released (VT_AUTO restored)")
+        print("login1-stub: VT mediation released (KD_TEXT, VT_AUTO restored)")
+
+    # plymouth quit --retain-splash hands the VT over in KD_GRAPHICS. A desktop
+    # that died before TakeControl was never mediated, so no teardown resets it,
+    # and the kernel would ignore every switch away from it.
+    def _restore_text_mode(self, vt):
+        co = self.coordinator
+        if not vt or co is None or any(_session_vt(o) == vt for o in co.registry.sessions.values()):
+            return
+        try:
+            fd = open_vt(vt)
+        except OSError as e:
+            print(f"login1-stub: restoring KD_TEXT on VT {vt} failed: {e}", file=sys.stderr)
+            return
+        try:
+            fcntl.ioctl(fd, KDSETMODE, KD_TEXT)
+            print(f"login1-stub: VT {vt} back in KD_TEXT (its session never took control)")
+        except OSError as e:
+            print(f"login1-stub: restoring KD_TEXT on VT {vt} failed: {e}", file=sys.stderr)
+        finally:
+            os.close(fd)
 
     @dbus.service.method(SESSION_IFACE, in_signature='', out_signature='', sender_keyword='sender')
     def Activate(self, sender=None):
