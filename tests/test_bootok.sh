@@ -24,14 +24,20 @@ printf '#!/bin/sh\n[ "$2" = list ] && { cat "%s/envlist" 2>/dev/null; exit; }\ng
 # pinned, so the host's login.defs can't move 990/1000 across the line
 printf 'UID_MIN 1000\nUID_MIN 500\nUID_MAX 60000\n' > "$T/login.defs"
 printf '#!/bin/sh\necho "$@" >> "%s/ctl"\necho ctl >> "%s/order"\nexit "${CTL_RC:-0}"\n' "$T" "$T" > "$T/bin/schema-ctl"
+# the active VT is in KD mode $T/vtmode (text unless told); openvt records its calls
+printf '#!/bin/sh\necho 1\n' > "$T/bin/fgconsole"
+printf '#!/bin/sh\n[ "$*" = "-C /dev/tty1 getmode" ] || exit 1\ncat "%s/vtmode" 2>/dev/null || echo text\n' "$T" > "$T/bin/kbdinfo"
+printf '#!/bin/sh\necho "$*" >> "%s/openvt"\n' "$T" > "$T/bin/openvt"
 chmod 755 "$T/bin/"*
 
 # $@: name:uid:card for each process, started in order. Writes bootok's exit
 # code to $T/rc.
 run() {
     rm -f "$T/editenv" "$T/rc" "$T/err" "$T/ctl" "$T/order" "$T/unconfirmed" "$T/bootok.err"
+    # an earlier run's notice, still there
+    [ -z "${STALE:-}" ] || echo stale > "$T/unconfirmed"
     unshare -r --map-auto -p -f -m --mount-proc env -i PATH="$T/bin:$PATH" T="$T" BOOTOK="$BOOTOK" PROCS="$*" CTL_RC="${CTL_RC:-0}" \
-        SCHEMA_UPGRADE_DIR="$T/upg" SCHEMA_UPGRADE_VERDICT="$T/verdict" SCHEMA_UPGRADE_OPENVT=/bin/true SCHEMA_UPGRADE_TTY="$T/tty" SCHEMA_UPGRADE_FLAG="$T/unconfirmed" SCHEMA_SNAP_LOCK="$T/lock" \
+        SCHEMA_UPGRADE_DIR="$T/upg" SCHEMA_UPGRADE_VERDICT="$T/verdict" SCHEMA_UPGRADE_OPENVT="$T/bin/openvt" SCHEMA_UPGRADE_CONSOLE="$T/console" SCHEMA_UPGRADE_TTY="$T/tty" SCHEMA_UPGRADE_FLAG="$T/unconfirmed" SCHEMA_SNAP_LOCK="$T/lock" \
         SCHEMA_BOOTOK_TIMEOUT=4 SCHEMA_GRUBENV="$T/grubenv" SCHEMA_LOGIN_DEFS="$T/login.defs" sh -c '
         mount -t tmpfs tmpfs /dev/dri || exit 1
         : > /dev/dri/card0
@@ -146,6 +152,30 @@ run kwin_wayland:1000:1; marked || bad "the guard this boot is under"
 flock "$T/lock" sh -c 'sleep 2; printf "boot_success=0\nboot_counter=3\nschema_fallback_id=b\n" > "$1"' x "$T/envlist" &
 sleep 0.2; run kwin_wayland:1000:1
 [ ! -e "$T/editenv" ] && [ -e "$T/ctl" ] && [ "$(cat "$T/rc")" = 0 ] || bad "disarmed a guard armed meanwhile"
+
+# the text console: once per boot (PID 1 restarts this after each timeout), and
+# never from a VT held in graphics mode, where openvt would wait for ever
+mkdir -p "$T/upg"; rm -f "$T/openvt" "$T/console" "$T/vtmode"
+verdict good; run kwin_wayland:990:1
+[ "$(cat "$T/rc")" = 1 ] && [ "$(cat "$T/openvt" 2>/dev/null)" = "-s -- cat $T/unconfirmed" ] || bad "no console notice at the timeout"
+run kwin_wayland:990:1
+[ "$(wc -l < "$T/openvt")" = 1 ] && grep -q "desktop did not start" "$T/unconfirmed" || bad "switched twice in one boot"
+rm -f "$T/openvt" "$T/console"; echo graphics > "$T/vtmode"
+run kwin_wayland:990:1
+[ ! -e "$T/openvt" ] && grep -q "not in text mode" "$T/bootok.err" && grep -q "desktop did not start" "$T/unconfirmed" || bad "switched from a graphics-mode VT"
+rm -f "$T/console"; echo bogus > "$T/vtmode"
+run kwin_wayland:990:1
+[ ! -e "$T/openvt" ] || bad "switched with the VT mode unknown"
+rm -f "$T/vtmode" "$T/console"
+# a desktop that came up late: the timeout's notice is gone once the boot is good
+verdict good; STALE=1 run kwin_wayland:1000:1
+marked && [ ! -e "$T/unconfirmed" ] || bad "stale notice left after a good mark"
+verdict snapshot; STALE=1 run kwin_wayland:1000:1
+[ "$(cat "$T/rc")" = 0 ] && grep -q "fallback snapshot" "$T/unconfirmed" || bad "snapshot notice removed"
+verdict "unconfirmed the install was cut off"; STALE=1 run kwin_wayland:1000:1
+grep -qx "the install was cut off" "$T/unconfirmed" || bad "unconfirmed notice removed"
+rm -f "$T/upg/run" "$T/verdict"; STALE=1 run kwin_wayland:1000:1
+marked && [ ! -e "$T/unconfirmed" ] || bad "stale notice left, no upgrade"
 
 [ $fail -eq 0 ] && echo "PASS: schema-bootok counts only a login user's session (Wayland or X11)"
 exit $fail
