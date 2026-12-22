@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.41
+Version:        0.4.42
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -657,6 +657,29 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Tue Dec 22 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.42-1
+- Fedora release upgrades (#701): schema-upgrade release N checks the box
+  (--dry-run), updates the current release, downloads the transaction, test-
+  builds akmods against the target kernel, pins a snapshot of the root and
+  /home, arms a GRUB fallback and installs offline. A half-finished upgrade is
+  never marked a good boot. After a fallback, status, --keep, --rollback,
+  --retry, --rollback --for-good, --finish and --cancel; a desktop or console
+  notice says what to run. btrfs only; docs/release-upgrade.md
+- logind puts a session's VT back in text mode when the session ends, so a
+  dead desktop no longer leaves a black screen that ignores ctrl-alt-F<n> (#741)
+- kernel-install keeps the init= path a box boots with (#739), and a
+  schema-init update leaves the default kernel alone (#736)
+- schema-snapshot acts on one exact snapshot and reports what GRUB boots
+  after a fallback (#731)
+- Offline updates start only the updater and what it needs, with progress (#715)
+- Engine: remain_after_exit=1 oneshots run exec_stop at stop and shutdown (#714)
+- schema-udev watches block devices for reformats (#712)
+- PID 1 sets the hostname from /etc/hostname at boot (#721); sshd stays off
+  unless Fedora enabled it (#719)
+- Keyboard: the chosen layout reaches the installer and the desktop, and
+  locale1 converts between console keymap and X11 layout (#723, #724)
+- Live ISOs that already run schema-init (#725)
+
 * Thu Dec 17 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.41-1
 - Fedora 45: -daemons requires dbus-daemon, which F45 no longer installs
   (#693); CI runs the test job on Fedora 45 beside 44 (#679)
