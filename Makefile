@@ -485,6 +485,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) -DSCHEMA_VERIFY_TESTHOOKS tests/test_verify_disk.c src/verify_disk.c src/verify_root.c src/verify_boot.c src/karg.c -o $(TESTDIR)/verify-disk && $(TESTDIR)/verify-disk $(TESTDIR)
 	rm -rf $(TESTDIR)/vd-*
 	$(CC) $(CFLAGS) tests/test_verify_diff.c src/verify_diff.c src/verify_baseline.c src/svc_keys.c src/sha256.c -o $(TESTDIR)/verify-diff && $(TESTDIR)/verify-diff $(TESTDIR)
+	sh tests/test_shipped_svc.sh
 	$(CC) $(CFLAGS) $(LDFLAGS) -DSCHEMA_VERIFY_TESTHOOKS -o $(TESTDIR)/schema-ctl-testhooks $(SCHEMA_CTL_SRCS) -lrt
 	$(CC) $(CFLAGS) tests/test_verify.c $(filter-out src/schema-ctl.c,$(SCHEMA_CTL_SRCS)) -o $(TESTDIR)/verify-unit && $(TESTDIR)/verify-unit
 	sh tests/test_verify_cli.sh $(TESTDIR)/schema-ctl-testhooks

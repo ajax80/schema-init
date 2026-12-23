@@ -23,9 +23,9 @@ static char hash[65];
 
 static char *slurp(const char *path) {
     FILE *fp = fopen(path, "r");
-    char *b = calloc(1, 65536);
+    char *b = calloc(1, 1 << 20);
     assert(fp && b);
-    fread(b, 1, 65535, fp);
+    fread(b, 1, (1 << 20) - 1, fp);
     fclose(fp);
     return b;
 }
@@ -324,7 +324,19 @@ static void test_accept(void) {
     printf("ok test_accept\n");
 }
 
+/* --files BASE NEXT: the findings between two real --check reports, for test_shipped_svc.sh */
+static int diff_files(const char *base, const char *next) {
+    static const char *const name[] = { [F_FAIL] = "FAIL", [F_CHANGE] = "CHANGE", [F_WARN] = "WARN", [F_NOTE] = "NOTE" };
+    char *b = slurp(base), *n = slurp(next);
+    int r = diff(b, n);
+    for (int i = 0; i < r && i < 64; i++) printf("%s %s\n", name[f[i].kind], f[i].text);
+    free(b);
+    free(n);
+    return r < 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--files")) return diff_files(argv[2], argv[3]);
     snprintf(tmp, sizeof tmp, "%s", argc > 1 ? argv[1] : "/tmp");
     test_1118();
     test_argv_change();
