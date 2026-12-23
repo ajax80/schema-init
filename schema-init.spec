@@ -622,6 +622,9 @@ fi
 %config(noreplace) %{_sysconfdir}/schema-init/services/system-update.svc
 %{_datadir}/%{name}/schema-systemd1.svc
 %{_libexecdir}/schema-init/schema-system-update
+%{_libexecdir}/schema-init/schema-relabel-return
+%dir %{_prefix}/lib/systemd/system/selinux-autorelabel.service.d
+%{_prefix}/lib/systemd/system/selinux-autorelabel.service.d/60-schema-init.conf
 %{_libexecdir}/schema-init/schema-upgrade-verdict
 %{_sysconfdir}/xdg/autostart/schema-upgrade-notice.desktop
 %{_bindir}/schema-analyze

@@ -164,6 +164,8 @@ install: all fonts/schema-10x20.psfu.gz
 	# Its own condition skips it where /etc/selinux is absent.
 	[ -n "$(DESTDIR)" ] || [ -e $(SYSCONFDIR)/schema-init/services/selinux-autorelabel-mark.svc ] || \
 		install -m 0644 services/selinux-autorelabel-mark.svc $(SYSCONFDIR)/schema-init/services/selinux-autorelabel-mark.svc
+	install -D -m 0755 scripts/schema-relabel-return $(DESTDIR)/usr/libexec/schema-init/schema-relabel-return
+	install -D -m 0644 config/systemd/selinux-autorelabel.conf $(DESTDIR)/usr/lib/systemd/system/selinux-autorelabel.service.d/60-schema-init.conf
 	install -m 0755 scripts/schema-snapshot $(DESTDIR)$(BINDIR)/schema-snapshot
 	install -m 0755 scripts/schema-upgrade $(DESTDIR)$(BINDIR)/schema-upgrade
 	install -Dm0644 services/schema-bootok.svc.example $(DESTDIR)$(PREFIX)/share/schema-init/schema-bootok.svc.example
@@ -394,6 +396,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_autologin_gpu_wait.sh
 	sh tests/test_wizard_launcher.sh
 	sh tests/test_image_finish.sh
+	sh tests/test_relabel_return.sh
 	sh tests/test_plasma_watchdog.sh
 	sh tests/test_bootok.sh
 	$(CC) $(CFLAGS) tests/test_ready_timer.c -o $(TESTDIR)/ready-timer && $(TESTDIR)/ready-timer
