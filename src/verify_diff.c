@@ -31,6 +31,20 @@ typedef struct {
 typedef struct { const char *key, *old, *new, *src, *svc; } chg_t;
 typedef struct { finding_t *out; int max, n; FILE *hash; } ctx_t;
 
+/* What a release changed in a .svc the package owns, as --check writes it: OLD any value
+ * shipped before, NEW the current one. The user did not make this change, so it is not
+ * theirs to accept; unlisted, it stops PID 1's re-exec on every upgraded box. Both values
+ * must match in full: an edit or a drop-in is still a CHANGE. tests/test_shipped_svc.sh
+ * fails when a row is missing. */
+static const struct { const char *svc, *key, *old, *new; } shipped[] = {
+    { "schema-verify-baseline", "argv",
+      "/bin/sh -c schema-ctl\\sstatus\\sschema-bootok\\s>/dev/null\\s2>&1\\s||\\sschema-ctl\\sstatus\\spi-bootok\\s>/dev/null\\s2>&1\\s||\\sexec\\sschema-ctl\\sverify\\s--write-baseline\\s--wait-settled\\s60",
+      "/bin/sh -c schema-ctl\\sstatus\\sschema-bootok\\s>/dev/null\\s2>&1\\s||\\sschema-ctl\\sstatus\\spi-bootok\\s>/dev/null\\s2>&1\\s||\\s{\\scase\\s\"$(${SCHEMA_UPGRADE_VERDICT:-/usr/libexec/schema-init/schema-upgrade-verdict}\\s--close\\s2>/dev/null)\"\\sin\\snone|clean|good)\\s;;\\s*)\\s[\\s!\\s-e\\s\"${SCHEMA_UPGRADE_DIR:-/var/lib/schema-upgrade}/run\"\\s]\\s||\\sexit\\s0\\s;;\\sesac;\\sexec\\sschema-ctl\\sverify\\s--write-baseline\\s--wait-settled\\s60;\\s}" },
+    { "system-update", "after",
+      "mount-fstab mount-efi dbus",
+      "mount-fstab mount-efi dbus schema-udev udevd udev udev-trigger journal-sink dev-fd sysctl zram-swap zram selinux-autorelabel-mark loop-module" },
+};
+
 /* grows at each power of two */
 #define PUSH(arr, n, ...) do { \
         if (!((n) & ((n) - 1))) (arr) = realloc((arr), (size_t)((n) ? (n) * 2 : 1) * sizeof *(arr)); \
@@ -226,6 +240,13 @@ static int nstrcmp(const char *a, const char *b) {
     return strcmp(a, b);
 }
 
+static int is_shipped(const ent_t *x, const ent_t *y) {
+    for (size_t i = 0; i < sizeof shipped / sizeof *shipped; i++)
+        if (!strcmp(x->svc, shipped[i].svc) && !strcmp(x->key, shipped[i].key) &&
+            !strcmp(x->val, shipped[i].old) && !strcmp(y->val, shipped[i].new)) return 1;
+    return 0;
+}
+
 static int chg_cmp(const void *a, const void *b) {
     const chg_t *x = a, *y = b;
     int c = strcmp(x->key, y->key);
@@ -279,7 +300,9 @@ static void diff_services(ctx_t *c, const snap_t *b, const snap_t *n) {
         const ent_t *x = i < b->nent ? &b->ent[i] : NULL, *y = j < n->nent ? &n->ent[j] : NULL;
         int cmp = !x ? 1 : !y ? -1 : ent_cmp(x, y);
         if (cmp == 0) {
-            if (strcmp(x->val, y->val)) {
+            if (strcmp(x->val, y->val) && is_shipped(x, y)) {
+                add(c, F_NOTE, "%s  %s changed by the schema-init package", x->svc, x->key);
+            } else if (strcmp(x->val, y->val)) {
                 PUSH(chg, nc, (chg_t){ x->key, x->val, y->val, y->src, x->svc });
                 snprintf(what, sizeof what, "%s.%s", x->svc, x->key);
                 hash_line(c, what, x->val, y->val);
