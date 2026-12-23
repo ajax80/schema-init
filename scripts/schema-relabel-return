@@ -1,0 +1,78 @@
+#!/usr/bin/bash
+# Fedora's relabel ends in a plain reboot, which takes GRUB's default entry. Where that
+# is schema-init, choosing the stock entry led back to schema-init, which marks the disk
+# again (#722). Before the relabel, so a power cut during it comes back here too, this
+# sets GRUB's one-shot next_entry to the entry this boot came from.
+set -uo pipefail
+shopt -s nullglob
+R="${SCHEMA_RELABEL_ROOT:-}"
+MARK="$R/.autorelabel"
+GRUBENV="$R/boot/grub2/grubenv"
+ENTRIES="$R/boot/loader/entries"
+TRIES=3
+
+no() { echo "schema-relabel-return: $*; the restart takes the default boot entry" >&2; exit 1; }
+
+# asked for on the command line instead: that choice is not to be repeated
+[ -e "$MARK" ] || exit 0
+
+# list prints the file's variables, then the env_block's: the last one counts
+value() { sed -n "s/^$1=//p" <<< "$env" | tail -1; }
+load() { env="$(grub2-editenv "$GRUBENV" list)" || no "cannot read $GRUBENV"; }
+
+# The entry whose kernel and options are all on this boot's command line. The closest
+# one: options may have been added at the menu, and an entry can hold GRUB variables.
+read -r cmdline < "$R/proc/cmdline" || no "cannot read the kernel command line"
+kernel="$(grep -o '^BOOT_IMAGE=[^ ]*' <<< "$cmdline")" || no "GRUB did not start this boot"
+kernel="${kernel##*[/=]}"
+id="" best=-1 tie=0
+for e in "$ENTRIES"/*.conf; do
+  linux="$(sed -n 's/^linux[[:space:]]*//p' "$e" | head -1)"
+  [ "${linux##*/}" = "$kernel" ] || continue
+  read -ra opts <<< "$(sed -n 's/^options[[:space:]]*//p' "$e" | head -1)"
+  n=0
+  for o in "${opts[@]}"; do
+    case "$o" in \$*) continue ;; esac
+    case " $cmdline " in *" $o "*) n=$((n + 1)) ;; *) continue 2 ;; esac
+  done
+  if [ "$n" -gt "$best" ]; then
+    best=$n tie=0 id="$(basename "$e" .conf)"
+  elif [ "$n" = "$best" ]; then
+    tie=1
+  fi
+done
+[ -n "$id" ] || no "no boot entry matches this boot"
+[ "$tie" = 0 ] || no "more than one boot entry matches this boot"
+
+load
+pending="$(value next_entry)"
+[ -z "$pending" ] || [ "$pending" = "$id" ] || no "the next boot is already set to $pending"
+[ -z "$(value boot_counter)" ] || no "a boot guard is armed"
+
+# GRUB clears next_entry as it uses it. Where it cannot write, this entry would become
+# the default for good.
+fs="$(findmnt -no FSTYPE -T "$GRUBENV")" || no "cannot tell which filesystem $GRUBENV is on"
+layers="$(grub2-probe --target=abstraction "$R/boot/grub2")" || no "cannot tell what $GRUBENV is on"
+case " $layers " in *diskfilter*|*lvm*) no "GRUB cannot write to $GRUBENV on RAID or LVM" ;; esac
+
+# Capped per mark: one that cannot be removed relabels on every boot. A new mark, from
+# the next schema-init boot, starts the count again.
+mark="$(stat -c %i.%Y "$MARK")" || no "cannot read $MARK"
+seen="$(value schema_relabel)" n=0
+case "$seen" in "$mark".[0-9]) n="${seen##*.}" ;; esac
+[ "$n" -lt "$TRIES" ] || no "$MARK is still there after $TRIES relabels"
+grub2-editenv "$GRUBENV" set "schema_relabel=$mark.$((n + 1))"
+load
+[ "$(value schema_relabel)" = "$mark.$((n + 1))" ] || no "$GRUBENV did not keep the count"
+
+# grub2-editenv's first write adds the env_block, if it knows it; grub.cfg must too
+if [ "$fs" = btrfs ]; then
+  { [ -n "$(value env_block)" ] && grep -q env_block "$R/boot/grub2/grub.cfg"; } ||
+    no "GRUB cannot write to $GRUBENV on btrfs"
+fi
+
+grub2-editenv "$GRUBENV" set "next_entry=$id"
+load
+[ "$(value next_entry)" = "$id" ] || no "$GRUBENV did not keep next_entry"
+title="$(sed -n 's/^title[[:space:]]*//p' "$ENTRIES/$id.conf" | head -1)"
+echo "After the relabel this computer restarts into ${title:-$id}."
