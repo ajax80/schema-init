@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.43
+Version:        0.4.44
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -667,6 +667,15 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Wed Dec 23 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.44-1
+- schema-import: nvidia's suspend, hibernate and resume helpers, and units that
+  run only at sleep or shutdown, are no longer started at every boot. The four
+  nvidia ones an older release imported are removed (#729)
+- The first stock boot's SELinux relabel comes back to the stock entry, not to
+  schema-init (#722)
+- Removing schema-init from a live ISO install gives resolv.conf back to
+  systemd-resolved (#730)
+
 * Tue Dec 22 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.43-1
 - Upgrading from 0.4.41 needs one reboot: this release changes two .svc files
   PID 1 has loaded, and it takes those only at boot. The upgrade says so (#746)
