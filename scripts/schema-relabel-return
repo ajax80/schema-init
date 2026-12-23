@@ -20,22 +20,24 @@ no() { echo "schema-relabel-return: $*; the restart takes the default boot entry
 value() { sed -n "s/^$1=//p" <<< "$env" | tail -1; }
 load() { env="$(grub2-editenv "$GRUBENV" list)" || no "cannot read $GRUBENV"; }
 
-# The entry whose kernel and options are all on this boot's command line. The closest
-# one: options may have been added at the menu, and an entry can hold GRUB variables.
+# GRUB moves quotes around, so both sides are compared without them.
+words() { tr -d "\"'\\\\" <<< "$1" | tr -s '[:space:]' '\n' | grep -v '^\($\|\$\|BOOT_IMAGE=\)' | sort -u; }
+# what makes it another system, not the same one with an option changed at the menu
+system() { grep -E '^(root|rootflags|init)=' <<< "$1"; }
+
 read -r cmdline < "$R/proc/cmdline" || no "cannot read the kernel command line"
 kernel="$(grep -o '^BOOT_IMAGE=[^ ]*' <<< "$cmdline")" || no "GRUB did not start this boot"
 kernel="${kernel##*[/=]}"
+booted="$(words "$cmdline")"
+# Of the entries with this kernel, root and init, the one with the fewest differences.
 id="" best=-1 tie=0
 for e in "$ENTRIES"/*.conf; do
   linux="$(sed -n 's/^linux[[:space:]]*//p' "$e" | head -1)"
   [ "${linux##*/}" = "$kernel" ] || continue
-  read -ra opts <<< "$(sed -n 's/^options[[:space:]]*//p' "$e" | head -1)"
-  n=0
-  for o in "${opts[@]}"; do
-    case "$o" in \$*) continue ;; esac
-    case " $cmdline " in *" $o "*) n=$((n + 1)) ;; *) continue 2 ;; esac
-  done
-  if [ "$n" -gt "$best" ]; then
+  opts="$(words "$(sed -n 's/^options[[:space:]]*//p' "$e" | head -1)")"
+  [ "$(system "$opts")" = "$(system "$booted")" ] || continue
+  n="$(comm -3 <(echo "$opts") <(echo "$booted") | wc -l)"
+  if [ "$best" -lt 0 ] || [ "$n" -lt "$best" ]; then
     best=$n tie=0 id="$(basename "$e" .conf)"
   elif [ "$n" = "$best" ]; then
     tie=1
@@ -43,6 +45,16 @@ for e in "$ENTRIES"/*.conf; do
 done
 [ -n "$id" ] || no "no boot entry matches this boot"
 [ "$tie" = 0 ] || no "more than one boot entry matches this boot"
+
+# GRUB must read this grubenv: not one beside a full grub.cfg on the ESP, nor the
+# original root's when this is a snapshot with /boot inside it. The ESP's stub says
+# where it looks; other systems may have theirs there too.
+where="$(grub2-mkrelpath "$R/boot/grub2")" || no "cannot tell where $GRUBENV is"
+if [ -d "$R/sys/firmware/efi" ]; then
+  grep -qsxF "set prefix=(\$dev)$where" "$R"/boot/efi/EFI/*/grub.cfg || no "GRUB does not read $GRUBENV"
+else
+  case "$where" in /schema-snap-*|/schema-good*) no "GRUB does not read this snapshot's $GRUBENV" ;; esac
+fi
 
 load
 pending="$(value next_entry)"
@@ -56,8 +68,9 @@ layers="$(grub2-probe --target=abstraction "$R/boot/grub2")" || no "cannot tell 
 case " $layers " in *diskfilter*|*lvm*) no "GRUB cannot write to $GRUBENV on RAID or LVM" ;; esac
 
 # Capped per mark: one that cannot be removed relabels on every boot. A new mark, from
-# the next schema-init boot, starts the count again.
-mark="$(stat -c %i.%Y "$MARK")" || no "cannot read $MARK"
+# the next schema-init boot, starts the count again. With the entry: a snapshot's mark is
+# a copy with the same inode and time, and /boot can be shared.
+mark="$(stat -c %i.%Y "$MARK").$id" || no "cannot read $MARK"
 seen="$(value schema_relabel)" n=0
 case "$seen" in "$mark".[0-9]) n="${seen##*.}" ;; esac
 [ "$n" -lt "$TRIES" ] || no "$MARK is still there after $TRIES relabels"

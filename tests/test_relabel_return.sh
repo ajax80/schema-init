@@ -28,13 +28,16 @@ esac
 STUB
 printf '#!/bin/sh\necho "${FS:-ext4}"\n' > "$T/bin/findmnt"
 printf '#!/bin/sh\n[ -z "${PROBE_FAILS:-}" ] || exit 1\necho "${ABSTRACTION:-}"\n' > "$T/bin/grub2-probe"
+printf '#!/bin/sh\necho "${RELPATH:-/grub2}"\n' > "$T/bin/grub2-mkrelpath"
 chmod +x "$T/bin/"*
 
 entry() { # id kernel options
     printf 'title Fedora %s\nversion %s\nlinux /vmlinuz-%s\noptions %s\n' "$1" "$2" "$2" "$3" > "$E/$1.conf"
 }
+stub() { printf 'search --fs-uuid --set=dev x\nset prefix=($dev)%s\nexport $prefix\nconfigfile $prefix/grub.cfg\n' "$2" > "$T/root/boot/efi/EFI/$1/grub.cfg"; }
 setup() {
-    rm -rf "$T/root"; mkdir -p "$E" "$T/root/proc" "$T/root/boot/grub2"
+    rm -rf "$T/root"; mkdir -p "$E" "$T/root/proc" "$T/root/boot/grub2" "$T/root/sys/firmware/efi" "$T/root/boot/efi/EFI/fedora" "$T/root/boot/efi/EFI/ubuntu"
+    stub fedora /grub2; stub ubuntu /boot/grub
     ENVF="$T/root/boot/grub2/grubenv"; ln -sfn "$ENVF" "$T/env"
     export WRITES="$T/writes"; : > "$WRITES"
     echo "saved_entry=schema-$K" > "$ENVF"
@@ -63,6 +66,12 @@ setup; cmdline "root=UUID=a ro rootflags=subvol=schema-snap-1 rhgb quiet"; retur
 setup; cmdline "$OPTS systemd.unit=multi-user.target"; returns "option added at the menu" $MID-$K
 setup; entry $MID-$K $K "$OPTS \$tuned_params"; cmdline "$OPTS skew_tick=1"; returns "GRUB variable in the entry" $MID-$K
 setup; entry debug $K "$OPTS debug"; cmdline "$OPTS debug"; returns "closest entry" debug
+setup; cmdline "root=UUID=a ro rootflags=subvol=root"; returns "options deleted at the menu" $MID-$K
+setup; cmdline "root=UUID=a ro rootflags=subvol=root rhgb"; entry bare $K "root=UUID=a ro rootflags=subvol=other"
+returns "deleted options, another root's entry" $MID-$K
+setup; entry $MID-$K $K 'root=UUID=a ro rootflags=subvol=root dyndbg="file drivers/usb/* +p"'
+cmdline 'root=UUID=a ro rootflags=subvol=root "dyndbg=file drivers/usb/* +p"'; returns "quoted option" $MID-$K
+setup; entry $MID-$K $K "$OPTS init=/sbin/schema-init"; rm "$E/schema-$K.conf"; stays "only an entry with another init"
 setup; entry twin $K "$OPTS"; stays "two equal entries"
 setup; cmdline "root=UUID=b ro"; stays "no such entry"
 setup; rm "$T/root/.autorelabel"; run || fail "no mark: exit $?"; [ ! -s "$WRITES" ] || fail "no mark: wrote grubenv"
@@ -73,6 +82,9 @@ setup
 for i in 1 2 3; do sed -i /^next_entry=/d "$ENVF"; returns "try $i" $MID-$K; done
 sed -i /^next_entry=/d "$ENVF"; stays "fourth try on one mark"
 touch -d @2000 "$T/root/.autorelabel"; returns "a new mark starts over" $MID-$K
+# snapshots carry a copy of the mark, with its inode and time: each root counts alone
+cmdline "root=UUID=a ro rootflags=subvol=schema-snap-1 rhgb quiet"
+for i in 1 2 3; do sed -i /^next_entry=/d "$ENVF"; returns "snapshot with the same mark, try $i" schema-snap-1; done
 # the count goes in first: without it the cap is gone
 [ "$(sed -n 's/=.*//p' "$WRITES" | tail -2 | tr '\n' ' ')" = "schema_relabel next_entry " ] || fail "order of writes"
 setup; export SET_FAILS=schema_relabel; stays "count not kept"; unset SET_FAILS
@@ -92,6 +104,15 @@ unset FS ADDS_BLOCK
 setup; export ABSTRACTION="diskfilter mdraid1x"; stays "RAID"; unset ABSTRACTION
 setup; export ABSTRACTION=lvm; stays "LVM"; unset ABSTRACTION
 setup; export PROBE_FAILS=1; stays "probe fails"; unset PROBE_FAILS
+
+# GRUB must read the grubenv this writes.
+setup; echo '### BEGIN /etc/grub.d/00_header ###' > "$T/root/boot/efi/EFI/fedora/grub.cfg"; stays "full grub.cfg on the ESP"
+setup; export RELPATH=/schema-snap-1/boot/grub2; stub fedora /root/boot/grub2; stays "snapshot with its own /boot"
+export RELPATH=/root/boot/grub2; returns "/boot in the root" $MID-$K
+unset RELPATH
+setup; rm -r "$T/root/boot/efi/EFI" "$T/root/sys/firmware/efi"; returns "BIOS" $MID-$K
+export RELPATH=/schema-snap-1/boot/grub2; setup; rm -r "$T/root/sys/firmware/efi"
+cmdline "root=UUID=a ro rootflags=subvol=schema-snap-1 rhgb quiet"; stays "BIOS, snapshot with its own /boot"; unset RELPATH
 
 D="$HERE/config/systemd/selinux-autorelabel.conf"
 grep -qx 'ExecStartPre=-/usr/bin/bash /usr/libexec/schema-init/schema-relabel-return' "$D" || fail "drop-in does not run it, or can stop the relabel"
