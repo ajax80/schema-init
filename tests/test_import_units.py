@@ -2258,25 +2258,44 @@ check("sleep/shutdown-only units skipped", _c["skipped"] == 3
 check("the note says why", "only at sleep or shutdown" in open(svcp("gpu-suspend") + ".skipped").read())
 check("also wanted at boot, or by nothing: imported", os.path.exists(svcp("both")) and os.path.exists(svcp("nowant")))
 
-def old(name, edit=""):
-    body = si._stamped("name=%s\nexec=/usr/bin/%s\noneshot=1\n" % (name, name)) + edit
-    open(svcp(name), "w").write(body)
-    if os.path.exists(svcp(name) + ".skipped"): os.remove(svcp(name) + ".skipped")
-old("gpu-suspend"); old("gpu-resume", "nice=5\n"); old("tv-off"); old("both")
-open(svcp("handmade"), "w").write("name=handmade\nexec=/bin/true\n")
-nb("handmade", "WantedBy=sleep.target\n")
-nb("ticking", "WantedBy=sleep.target\n"); old("ticking")
-open(os.path.join(_nbu, "ticking.timer"), "w").write("[Timer]\nOnCalendar=daily\n")
-nb("dropin", "WantedBy=sleep.target\n"); old("dropin"); os.mkdir(svcp("dropin") + ".d")
-old("nounit")
+# started at boot after all: a link systemctl add-wants made, or a boot unit's Wants=
+nb("linked", "WantedBy=sleep.target\n"); nb("needed", "WantedBy=sleep.target\n"); nb("sleepy", "WantedBy=sleep.target\n")
+_w = os.path.join(_nbroot, "etc/systemd/system/multi-user.target.wants"); os.makedirs(_w)
+os.symlink("/usr/lib/systemd/system/linked.service", os.path.join(_w, "linked.service"))
+_w = os.path.join(_nbroot, "etc/systemd/system/sleep.target.wants"); os.makedirs(_w)
+os.symlink("/usr/lib/systemd/system/sleepy.service", os.path.join(_w, "sleepy.service"))
+open(os.path.join(_nbu, "needer.service"), "w").write(
+    "[Unit]\nWants=needed.service\n[Service]\nExecStart=/usr/bin/needer\n[Install]\nWantedBy=multi-user.target\n")
+si.drain(units=["linked.service", "needer.service", "needed.service", "sleepy.service"], log=lambda *_: None)
+check("linked into a boot target, or wanted by a boot unit: imported",
+      os.path.exists(svcp("linked")) and os.path.exists(svcp("needed")) and not os.path.exists(svcp("sleepy")))
+
+def nv(name, edit="", stamp=True, exe="/usr/bin/nvidia-sleep.sh"):
+    nb(name, "WantedBy=systemd-suspend.service\n")
+    body = "name=%s\nexec=%s\nargs=suspend\noneshot=1\n" % (name, exe)
+    open(svcp(name), "w").write((si._stamped(body) if stamp else body) + edit)
+nv("nv-suspend"); nv("nv-edited", "nice=5\n"); nv("nv-hand", stamp=False); nv("tv-off", exe="/usr/bin/tv")
+nv("nv-dropin"); os.mkdir(svcp("nv-dropin") + ".d")
+nv("nv-boot"); nb("nv-boot", "WantedBy=multi-user.target\n")
+open(svcp("cut"), "w").write(si.SYS_MARK + "00")
 si.drain(units=[], dry_run=True, log=lambda *_: None)
-check("a dry run retires nothing", os.path.exists(svcp("gpu-suspend")))
+check("a dry run retires nothing", os.path.exists(svcp("nv-suspend")))
 _ml = []
 si.drain(units=[], log=_ml.append)
-check("an older importer's copies are retired, with a note",
-      not os.path.exists(svcp("gpu-suspend")) and not os.path.exists(svcp("tv-off"))
-      and os.path.exists(svcp("gpu-suspend") + ".skipped") and sum(l.startswith("retire") for l in _ml) == 2)
-check("edited, hand-written, timer-run, drop-in and unit-less ones stay",
-      all(os.path.exists(svcp(n)) for n in ("gpu-resume", "handmade", "ticking", "dropin", "nounit", "both")))
+check("nvidia's sleep hook from an older importer is retired, with a note",
+      not os.path.exists(svcp("nv-suspend")) and os.path.exists(svcp("nv-suspend") + ".skipped")
+      and sum(l.startswith("retire") for l in _ml) == 1)
+check("edited, hand-written, drop-in, boot-enabled, cut-off and other ones stay",
+      all(os.path.exists(svcp(n)) for n in ("nv-edited", "nv-hand", "nv-dropin", "nv-boot", "cut", "tv-off")))
+# written before the stamp existed: still ours when it regenerates byte for byte
+open(os.path.join(_nbu, "nv-old.service"), "w").write(
+    "[Service]\nType=oneshot\nExecStart=/usr/bin/nvidia-sleep.sh suspend\n[Install]\nWantedBy=systemd-suspend.service\n")
+si._at_any_time = True
+_st, _det = si.import_one("nv-old", force=True)
+si._at_any_time = False
+open(svcp("nv-old"), "w").write(_det[1])
+os.remove(os.path.join(si.state_dir(), "svc-stamped"))
+si.drain(units=[], log=lambda *_: None)
+check("an unstamped one is stamped, then retired", not os.path.exists(svcp("nv-old")))
 
 print("PASS" if all(results) else "FAIL"); sys.exit(0 if all(results) else 1)
