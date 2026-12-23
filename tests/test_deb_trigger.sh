@@ -68,6 +68,18 @@ SOCK=$T/nosock run triggered schema-init-reexec || fail "no-socket exit"
 printf '#!/bin/sh\nexit 1\n' > "$T/bin/schema-ctl"
 run triggered schema-init-reexec || fail "failed reexec must exit 0"
 grep -q "kept its old binary" "$T/out" || fail "missing fallback message"
+grep -q "schema-ctl reexec" "$T/out" || fail "a plain refusal must say how to retry"
+# a release that changed a loaded .svc: retrying is refused until a boot
+printf '#!/bin/sh\necho "err: a.svc modified since boot; a changed .svc takes effect at next boot, so re-exec is refused" >&2\nexit 1\n' > "$T/bin/schema-ctl"
+run triggered schema-init-reexec || fail "refused reexec must exit 0"
+grep -q "modified since boot" "$T/out" || fail "the reason was swallowed"
+grep -q "reboot to finish" "$T/out" || fail "a changed .svc must say reboot"
+! grep -q "then run 'schema-ctl reexec'" "$T/out" || fail "a changed .svc must not offer a retry"
+# both package scripts match on PID 1's own words
+for f in debian/schema-init.postinst schema-init.spec; do
+    grep -q '"takes effect at next boot"' "$f" || fail "$f: no match on PID 1's refusal"
+done
+[ ! -x ./schema-init ] || grep -aq "takes effect at next boot, so re-exec is refused" ./schema-init || fail "PID 1's refusal is worded differently now"
 printf '#!/bin/sh\necho "$@" >> "%s/ctl.log"\n' "$T" > "$T/bin/schema-ctl"
 
 run configure || fail "configure exit"
