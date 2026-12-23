@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.42
+Version:        0.4.43
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -664,6 +664,14 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Tue Dec 22 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.43-1
+- Upgrading from 0.4.41 needs one reboot: this release changes two .svc files
+  PID 1 has loaded, and it takes those only at boot. The upgrade says so (#746)
+- Supersedes 0.4.42, which was tagged but never released: schema-ctl verify
+  took the package's own changes to schema-verify-baseline.svc and
+  system-update.svc for the user's and asked to have them accepted. A value a
+  release changed is now a note; an edit is still a CHANGE (#744)
+
 * Tue Dec 22 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.42-1
 - Fedora release upgrades (#701): schema-upgrade release N checks the box
   (--dry-run), updates the current release, downloads the transaction, test-
