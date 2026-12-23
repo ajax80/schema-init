@@ -70,6 +70,8 @@ sudo schema-migrate --deploy --prebuilt         # uses the packaged binaries
 
 Reboot, pick the entry ending **(schema-init)** from the boot menu. To go back: boot your normal Fedora entry and run `sudo schema-migrate --uninstall` — it reverses exactly what it wrote (manifest-tracked) and leaves pre-existing packages alone.
 
+The same command takes schema-init off an install made from a live ISO, from either boot entry. Restart straight after: it relabels, restarts once more and stops at Fedora's login screen. Then `sudo dnf remove 'schema-init*'` takes the packages off too. Tested on Fedora 45 in a VM.
+
 Proven end-to-end in a Fedora-KDE VM: deploy → schema-init as PID 1 with a full Plasma desktop → `--uninstall` → back on systemd. On real hardware, the deploy (through the wizard below) has converted a stock Fedora 44 KDE laptop; `--uninstall` has only been run in the VM. v1 is Fedora KDE only; on anything else use `setup.sh` below.
 
 Prefer a guided GUI? Install the wizard and start it:
