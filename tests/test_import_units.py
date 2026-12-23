@@ -2236,4 +2236,47 @@ finally:
     os.open = _real_open
 check("trust: a unit swapped after the walk is refused", st == "error" and "replaced" in det)
 
+# --- units enabled only into sleep or shutdown never become boot services (#729) ---
+_nbroot = tempfile.mkdtemp()
+os.environ.update(MIGRATE_ROOT=_nbroot, SCHEMA_STATE_DIR=os.path.join(_nbroot, "state"),
+                  SCHEMA_SVC_DIR=os.path.join(_nbroot, "svc"))
+_nbu = os.path.join(_nbroot, "usr/lib/systemd/system")
+os.makedirs(_nbu); os.makedirs(os.environ["SCHEMA_SVC_DIR"])
+def nb(name, install, extra=""):
+    open(os.path.join(_nbu, name + ".service"), "w").write(
+        "[Service]\nType=oneshot\nExecStart=/usr/bin/%s\n%s[Install]\n%s" % (name, extra, install))
+def svcp(name): return os.path.join(si.svc_dir(), name + ".svc")
+nb("gpu-suspend", "WantedBy=systemd-suspend.service\n")
+nb("gpu-resume", "WantedBy=systemd-suspend.service\nWantedBy=systemd-hibernate.service\n")
+nb("tv-off", "RequiredBy=poweroff.target\n")
+nb("both", "WantedBy=multi-user.target sleep.target\n")
+nb("nowant", "Alias=x.service\n")
+_u = ["gpu-suspend.service", "gpu-resume.service", "tv-off.service", "both.service", "nowant.service"]
+_c = si.drain(units=_u, log=lambda *_: None)
+check("sleep/shutdown-only units skipped", _c["skipped"] == 3
+      and not any(os.path.exists(svcp(n)) for n in ("gpu-suspend", "gpu-resume", "tv-off")))
+check("the note says why", "only at sleep or shutdown" in open(svcp("gpu-suspend") + ".skipped").read())
+check("also wanted at boot, or by nothing: imported", os.path.exists(svcp("both")) and os.path.exists(svcp("nowant")))
+
+def old(name, edit=""):
+    body = si._stamped("name=%s\nexec=/usr/bin/%s\noneshot=1\n" % (name, name)) + edit
+    open(svcp(name), "w").write(body)
+    if os.path.exists(svcp(name) + ".skipped"): os.remove(svcp(name) + ".skipped")
+old("gpu-suspend"); old("gpu-resume", "nice=5\n"); old("tv-off"); old("both")
+open(svcp("handmade"), "w").write("name=handmade\nexec=/bin/true\n")
+nb("handmade", "WantedBy=sleep.target\n")
+nb("ticking", "WantedBy=sleep.target\n"); old("ticking")
+open(os.path.join(_nbu, "ticking.timer"), "w").write("[Timer]\nOnCalendar=daily\n")
+nb("dropin", "WantedBy=sleep.target\n"); old("dropin"); os.mkdir(svcp("dropin") + ".d")
+old("nounit")
+si.drain(units=[], dry_run=True, log=lambda *_: None)
+check("a dry run retires nothing", os.path.exists(svcp("gpu-suspend")))
+_ml = []
+si.drain(units=[], log=_ml.append)
+check("an older importer's copies are retired, with a note",
+      not os.path.exists(svcp("gpu-suspend")) and not os.path.exists(svcp("tv-off"))
+      and os.path.exists(svcp("gpu-suspend") + ".skipped") and sum(l.startswith("retire") for l in _ml) == 2)
+check("edited, hand-written, timer-run, drop-in and unit-less ones stay",
+      all(os.path.exists(svcp(n)) for n in ("gpu-resume", "handmade", "ticking", "dropin", "nounit", "both")))
+
 print("PASS" if all(results) else "FAIL"); sys.exit(0 if all(results) else 1)

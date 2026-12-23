@@ -1407,6 +1407,23 @@ def _denied(name):
     return None
 
 
+_SLEEP = ("suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate")
+_NOT_BOOT = {"sleep.target", "shutdown.target", "poweroff.target", "reboot.target", "halt.target",
+             "kexec.target", "final.target", "soft-reboot.target", "umount.target"} \
+    | {n + ".target" for n in _SLEEP} | {"systemd-" + n + ".service" for n in _SLEEP} \
+    | {"systemd-" + n + ".service" for n in ("poweroff", "reboot", "halt", "kexec", "soft-reboot")}
+
+
+NOT_BOOT = "runs only at sleep or shutdown, and a .svc starts at boot"
+
+
+def _not_at_boot(sections):
+    """Enabled only into sleep or shutdown. A .svc starts at boot, where
+    nvidia-suspend would suspend the GPU under the desktop."""
+    by = [u for k in ("WantedBy", "RequiredBy", "UpheldBy") for u in _unit_tokens(sections, "Install", k)]
+    return bool(by) and set(by) <= _NOT_BOOT
+
+
 _UNIT_ALIAS = {"dbus-broker": "dbus", "polkit": "polkitd", "NetworkManager": "network-manager",
                "bluetooth": "bluetoothd", "systemd-logind": "schema-logind",
                "systemd-journald": "journal-sink"}
@@ -3394,6 +3411,8 @@ def import_one(name, force=False, queued=()):
             owner = not sections.get("Install") and _activator_for(name, ".path", "Path")
             if owner:
                 raise Skip("started by %s — enable the path unit" % owner)
+            if _not_at_boot(sections) and sock_sections is None:
+                raise Skip(NOT_BOOT)
             body = unit_to_svc(name, sections, sock_sections, lazy, known)
         body = _drop_cycles(name, body)
         owner = _exec_owner(body, out)
@@ -3444,6 +3463,35 @@ def _stamp_generated():
     _private_src = False
 
 
+# Importers before 0.4.44 made boot services of these. One the user edited stays.
+def _retire_not_boot(log):
+    d = svc_dir()
+    try:
+        entries = sorted(os.listdir(d))
+    except OSError:
+        return
+    for e in entries:
+        p, n = os.path.join(d, e), e[:-len(".svc")]
+        if not e.endswith(".svc") or os.path.islink(p) or os.path.isdir(p + ".d"):
+            continue
+        try:
+            with open(p) as f:
+                text = f.read()
+            if not text.startswith(SYS_MARK) or _stamped(text.split("\n", 1)[1]) != text:
+                continue
+            # a .timer, .path or .socket of that name is what the .svc runs for
+            if any(find_unit(n + s) for s in (".timer", ".path", ".socket")):
+                continue
+            path = find_unit(n)
+            unit = read_unit(path) if path else ""
+            if _not_at_boot(parse_unit(unit)):
+                _write_output(p + ".skipped", skip_stub(n, path, NOT_BOOT, unit))
+                os.remove(p)
+                log("retire  %s: %s" % (p, NOT_BOOT))
+        except (OSError, ValueError) as x:
+            log("WARN    %s: %s" % (p, x))
+
+
 def drain(units=None, force=False, dry_run=False, log=print, written=None, lsb_fallback=()):
     """Drain the queue (or the given unit list). Writes .svc files, then rewrites
     the queue keeping only transient (not-found) and masked entries. Returns a
@@ -3458,6 +3506,8 @@ def drain(units=None, force=False, dry_run=False, log=print, written=None, lsb_f
         _stamp_generated()
         os.makedirs(state_dir(), exist_ok=True)
         open(flag, "w").close()
+    if not dry_run and not _out_dir:
+        _retire_not_boot(log)
     keep = []
     done, why_skipped, done_paths = {}, {}, []
     for name in items:
