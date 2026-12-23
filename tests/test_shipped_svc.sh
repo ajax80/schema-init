@@ -4,6 +4,8 @@
 # must still report an edit to the same files.
 # $F/<name>@<first release>.svc is each version a release shipped before the current one.
 set -u
+# the .svc loader refuses group-writable files
+umask 022
 cd "$(dirname "$0")/.."
 TD=${TESTDIR:-$PWD/build/test}
 T=$TD/shipped F=tests/fixtures/shipped-svc
@@ -17,6 +19,7 @@ pkg=$(sed -n 's/^%config(noreplace).*\/services\/\([^/]*\)\.svc$/\1/p' schema-in
 snap() { # out, name, file
     rm -rf "$T/r"; mkdir -p "$T/r/etc/schema-init/services"
     cp "$3" "$T/r/etc/schema-init/services/$2.svc"
+    chmod 644 "$T/r/etc/schema-init/services/$2.svc" # a checkout made under umask 002
     ./schema-init --check --root "$T/r" --cmdline "root=UUID=x" > "$1" 2> /dev/null || fail "--check on $3: exit $?"
 }
 
