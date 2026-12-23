@@ -1407,6 +1407,43 @@ def _denied(name):
     return None
 
 
+_SLEEP = ("suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate")
+_NOT_BOOT = {"sleep.target", "shutdown.target", "poweroff.target", "reboot.target", "halt.target",
+             "kexec.target", "final.target", "soft-reboot.target", "umount.target"} \
+    | {n + ".target" for n in _SLEEP} | {"systemd-" + n + ".service" for n in _SLEEP} \
+    | {"systemd-" + n + ".service" for n in ("poweroff", "reboot", "halt", "kexec", "soft-reboot")}
+
+
+NOT_BOOT = "runs only at sleep or shutdown, and a .svc starts at boot"
+
+
+_at_any_time = False    # _stamp_generated: write what an older importer would have
+
+
+def _not_at_boot(unit, sections, queued=()):
+    """Enabled only into sleep or shutdown. A .svc starts at boot, where
+    nvidia-suspend would suspend the GPU under the desktop."""
+    import glob
+    by = [u for k in ("WantedBy", "RequiredBy", "UpheldBy") for u in _unit_tokens(sections, "Install", k)]
+    if _at_any_time or not by or not set(by) <= _NOT_BOOT:
+        return False
+    # [Install] is only a default: systemctl add-wants links it elsewhere too
+    for d in _unit_dirs():
+        for kind in (".wants", ".requires", ".upholds"):
+            for p in glob.glob(os.path.join(d, "*" + kind, unit)):
+                if os.path.basename(os.path.dirname(p))[:-len(kind)] not in _NOT_BOOT:
+                    return False
+    for q in queued:
+        path = find_unit(q) if q != unit and _name_ok(q) else None
+        try:
+            other = parse_unit(read_unit(path)) if path else {}
+        except (OSError, ValueError):
+            continue
+        if any(unit in _unit_tokens(other, "Unit", k) for k in ("Requires", "BindsTo", "Wants")):
+            return False
+    return True
+
+
 _UNIT_ALIAS = {"dbus-broker": "dbus", "polkit": "polkitd", "NetworkManager": "network-manager",
                "bluetooth": "bluetoothd", "systemd-logind": "schema-logind",
                "systemd-journald": "journal-sink"}
@@ -3394,6 +3431,8 @@ def import_one(name, force=False, queued=()):
             owner = not sections.get("Install") and _activator_for(name, ".path", "Path")
             if owner:
                 raise Skip("started by %s — enable the path unit" % owner)
+            if sock_sections is None and _not_at_boot(name + ".service", sections, queued):
+                raise Skip(NOT_BOOT)
             body = unit_to_svc(name, sections, sock_sections, lazy, known)
         body = _drop_cycles(name, body)
         owner = _exec_owner(body, out)
@@ -3411,12 +3450,13 @@ def import_one(name, force=False, queued=()):
 # regenerates byte for byte. A hand-edited one differs and stays unmarked, so
 # disable keeps it -- as it does one the translator has changed since.
 def _stamp_generated():
-    global _private_src
+    global _private_src, _at_any_time
     d = svc_dir()
     try:
         entries = sorted(os.listdir(d))
     except OSError:
         return
+    _at_any_time = True
     for e in entries:
         p = os.path.join(d, e)
         if not e.endswith(".svc") or os.path.islink(p):
@@ -3441,7 +3481,32 @@ def _stamp_generated():
                     break
             except Exception:
                 pass
-    _private_src = False
+    _private_src = _at_any_time = False
+
+
+# Importers before 0.4.44 made boot services of nvidia's sleep hooks, which its preset
+# enables. Only those: verify knows them (is_retired), and a oneshot is never still
+# running, which would block PID 1's re-exec. One the user edited stays.
+def _retire_nvidia_sleep(log):
+    import glob
+    for p in sorted(glob.glob(os.path.join(svc_dir(), "*.svc"))):
+        n = os.path.basename(p)[:-len(".svc")]
+        try:
+            if os.path.islink(p) or os.path.isdir(p + ".d"):
+                continue
+            with open(p) as f:
+                text = f.read()
+            body = text.partition("\n")[2]
+            if "exec=/usr/bin/nvidia-sleep.sh" not in body.splitlines() or _stamped(body) != text:
+                continue
+            path = find_unit(n)
+            unit = read_unit(path) if path else ""
+            if _not_at_boot(n + ".service", parse_unit(unit)):
+                _write_output(p + ".skipped", skip_stub(n, path, NOT_BOOT, unit))
+                os.remove(p)
+                log("retire  %s: %s" % (p, NOT_BOOT))
+        except (OSError, ValueError) as x:
+            log("WARN    %s: %s" % (p, x))
 
 
 def drain(units=None, force=False, dry_run=False, log=print, written=None, lsb_fallback=()):
@@ -3458,6 +3523,8 @@ def drain(units=None, force=False, dry_run=False, log=print, written=None, lsb_f
         _stamp_generated()
         os.makedirs(state_dir(), exist_ok=True)
         open(flag, "w").close()
+    if not dry_run and not _out_dir:
+        _retire_nvidia_sleep(log)
     keep = []
     done, why_skipped, done_paths = {}, {}, []
     for name in items:

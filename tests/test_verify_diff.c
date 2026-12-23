@@ -114,6 +114,15 @@ static void test_removed(void) {
     printf("ok test_removed\n");
 }
 
+static void test_retired(void) {
+    diff(HDR "a.exec=/a\nnv.argv=/usr/bin/nvidia-sleep.sh suspend\nnv.exec=/usr/bin/nvidia-sleep.sh\n", NHDR "a.exec=/a\n");
+    assert(nf == 1 && f[0].kind == F_NOTE && strstr(f[0].text, "nv  removed by the schema-init package"));
+    assert(is_empty_hash(hash));
+    diff(HDR "a.exec=/a\nnv.argv=/usr/bin/nvidia-powerd\nnv.exec=/usr/bin/nvidia-powerd\n", NHDR "a.exec=/a\n");
+    assert(nf == 1 && f[0].kind == F_CHANGE);
+    printf("ok test_retired\n");
+}
+
 static void test_refused(void) {
     diff(HDR "a.exec=/a\nb.exec=/b\n", NHDR "error: b.svc: protect_home hides exec\na.exec=/a\n");
     assert(nf == 1 && f[0].kind == F_FAIL && strstr(f[0].text, "b.svc: protect_home hides exec"));
@@ -343,6 +352,7 @@ int main(int argc, char **argv) {
     test_long_names();
     test_source_only();
     test_removed();
+    test_retired();
     test_refused();
     test_new_service();
     test_empty_vs_missing();

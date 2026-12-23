@@ -247,6 +247,14 @@ static int is_shipped(const ent_t *x, const ent_t *y) {
     return 0;
 }
 
+/* schema-import made boot services of nvidia's sleep hooks and now removes them (#729) */
+static int is_retired(const snap_t *b, const char *svc) {
+    for (int i = 0; i < b->nent; i++)
+        if (!strcmp(b->ent[i].svc, svc) && !strcmp(b->ent[i].key, "argv"))
+            return pfx(b->ent[i].val, "/usr/bin/nvidia-sleep.sh ");
+    return 0;
+}
+
 static int chg_cmp(const void *a, const void *b) {
     const chg_t *x = a, *y = b;
     int c = strcmp(x->key, y->key);
@@ -322,6 +330,8 @@ static void diff_services(ctx_t *c, const snap_t *b, const snap_t *n) {
                 PUSH(chg, nc, (chg_t){ x->key, x->val, NULL, NULL, x->svc });
                 snprintf(what, sizeof what, "%s.%s", x->svc, x->key);
                 hash_line(c, what, x->val, NULL);
+            } else if (strcmp(last_rm, x->svc) && !refused(n, x->svc) && is_retired(b, x->svc)) {
+                add(c, F_NOTE, "%s  removed by the schema-init package: it runs only at sleep", x->svc);
             } else if (strcmp(last_rm, x->svc) && !refused(n, x->svc)) {
                 /* a deliberate removal is a change to accept, not a failure */
                 add(c, F_CHANGE, "%s  removed (.svc gone)", x->svc);
