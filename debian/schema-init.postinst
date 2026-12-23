@@ -45,7 +45,14 @@ triggered)
     # verify first, and a refusal (its report printed above) leaves the
     # running one untouched and never fails the transaction.
     if [ "$(cat "${SCHEMA_PROC1:-/proc/1/comm}" 2>/dev/null)" = schema-init ] && [ "${SCHEMA_PROC1_ROOT:-/proc/1/root}" -ef / ] && [ -S "${SCHEMA_CTL_SOCK:-/run/schema-init.sock}" ]; then
-        schema-ctl reexec || echo "schema-init: PID 1 kept its old binary; see above, then run 'schema-ctl reexec'"
+        if out=$(schema-ctl reexec 2>&1); then printf '%s\n' "$out"; else
+            printf '%s\n' "$out"
+            case $out in
+            # the package changed a .svc PID 1 has loaded: only a boot takes that
+            *"takes effect at next boot"*) echo "schema-init: PID 1 kept its old binary; reboot to finish the update" ;;
+            *) echo "schema-init: PID 1 kept its old binary; see above, then run 'schema-ctl reexec'" ;;
+            esac
+        fi
     fi
     ;;
 esac

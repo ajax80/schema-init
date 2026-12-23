@@ -543,7 +543,14 @@ fi
 if [ -e /run/schema-init.reexec-pending ]; then
     rm -f /run/schema-init.reexec-pending
     if [ "$(cat /proc/1/comm 2>/dev/null)" = schema-init ] && [ /proc/1/root -ef / ] && [ -S /run/schema-init.sock ]; then
-        %{_bindir}/schema-ctl reexec || echo "schema-init: PID 1 kept its old binary; see above, then run 'schema-ctl reexec'"
+        if out=$(%{_bindir}/schema-ctl reexec 2>&1); then printf '%%s\n' "$out"; else
+            printf '%%s\n' "$out"
+            case $out in
+            # the package changed a .svc PID 1 has loaded: only a boot takes that
+            *"takes effect at next boot"*) echo "schema-init: PID 1 kept its old binary; reboot to finish the update" ;;
+            *) echo "schema-init: PID 1 kept its old binary; see above, then run 'schema-ctl reexec'" ;;
+            esac
+        fi
     fi
 fi
 # Each user's schema-user swaps onto the new binary in place too, its
