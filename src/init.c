@@ -33,6 +33,7 @@
 #include "schema_shm.h"
 #include "recorder.h"
 #include "static_nodes.h"
+#include "run_tmpfiles.h"
 #include "etc_hostname.h"
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -203,6 +204,8 @@ static void load_configured_modules(void) {
     if (modload_pid < 0)
         printf("[schema-init] modules-load.d: fork failed: %s\n", strerror(errno));
 }
+
+static struct run_tmpfiles run_tmpfiles = { .pid = -1 };
 
 static void modules_wait(void) {
     int st;
@@ -1566,6 +1569,7 @@ int main(int argc, char **argv) {
         cleanup_tmp_locks();
         load_watchdog_module();
         load_configured_modules();
+        run_tmpfiles_start(&run_tmpfiles, "/usr/bin/systemd-tmpfiles");
         pstore_harvest();
         rescue_boot();
     }
@@ -1631,6 +1635,7 @@ int main(int argc, char **argv) {
         /* here, not in engine_load: --reexec-check loads too, and a dry run
          * must not touch live cgroups */
         service_cgroup_root_low(services, svc_count);
+        run_tmpfiles_wait(&run_tmpfiles, RUN_TMPFILES_LIMIT_MS);
         modules_wait();   /* before the watchdog too: its driver may be in the list */
         watchdog_init();
     }

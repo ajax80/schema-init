@@ -444,6 +444,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	$(CC) $(CFLAGS) tests/test_cdrom_media.c -o $(TESTDIR)/cdrommedia && $(TESTDIR)/cdrommedia
 	$(CC) $(CFLAGS) tests/test_disk_links.c -o $(TESTDIR)/disklinks && $(TESTDIR)/disklinks
 	$(CC) $(CFLAGS) tests/test_static_nodes.c -o $(TESTDIR)/staticnodes && $(TESTDIR)/staticnodes
+	$(CC) $(CFLAGS) tests/test_run_tmpfiles.c -o $(TESTDIR)/runtmpfiles && $(TESTDIR)/runtmpfiles
 	$(CC) $(CFLAGS) tests/test_etc_hostname.c src/karg.c -o $(TESTDIR)/etchostname && $(TESTDIR)/etchostname
 	$(CC) $(CFLAGS) tests/test_notify.c -o $(TESTDIR)/notify && $(TESTDIR)/notify
 	$(CC) $(CFLAGS) tests/test_fdstore.c -o $(TESTDIR)/fdstore && $(TESTDIR)/fdstore

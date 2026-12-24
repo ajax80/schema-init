@@ -122,6 +122,15 @@ exec=/bin/ci-gate
 user=ciuser
 oneshot=1
 dep=ci-daemon'
+# #751: /run's tmpfiles.d folders are made before the first spawn, however slow the tool;
+# nothing orders this service after it
+printf '#!/bin/sh\nsleep 1\n[ "$2 $3" = "--boot --prefix=/run" ] && touch /run/ci-tmpfiles\n' > "$ROOT/usr/bin/systemd-tmpfiles"
+chmod +x "$ROOT/usr/bin/systemd-tmpfiles"
+svc ci-tmpfiles 'name=ci-tmpfiles
+exec=/bin/sh
+args=-c
+args=[ -e /run/ci-tmpfiles ] && echo CI-TMPFILES-FIRST > /dev/console || echo CI-TMPFILES-LATE > /dev/console
+oneshot=1'
 # past the old 128-slot cap: every one loaded, run, kept across the re-exec and
 # in the status table; fewer means a table, the shm export or the re-exec blob truncated
 BULK=${BULK:-400}
@@ -180,7 +189,8 @@ dep=ci-ordered
 dep=ci-after-fail
 dep=ci-umask
 dep=ci-gate
-dep=ci-caps'
+dep=ci-caps
+after=ci-tmpfiles'
 
 ( cd "$ROOT" && find . | cpio -o -H newc -R 0:0 2>/dev/null | gzip -1 ) > "$WORK/initramfs.gz"
 
@@ -207,6 +217,7 @@ grep -q CI-GATE-READ-OK "$SERIAL" || miss "group schema could not run a read-onl
 grep -q CI-GATE-DENIED "$SERIAL" || miss "group schema was not refused a mutating verb"
 grep -q CI-GATE-BREACH "$SERIAL" && miss "group schema ran a mutating verb"
 grep -q CI-UP "$SERIAL" || miss "ci-finish never ran after its deps were ready"
+grep -q CI-TMPFILES-FIRST "$SERIAL" || miss "#751: a service started before /run's tmpfiles run finished"
 grep -q CI-CAPS-MAIN-0000000000000001 "$SERIAL" || miss "bounding_caps= not in force on the main process ($(grep -o 'CI-CAPS-MAIN-[0-9a-f]*' "$SERIAL"))"
 grep -q CI-CAPS-RELOAD-0000000000000001 "$SERIAL" || miss "bounding_caps= not in force on exec_reload ($(grep -o 'CI-CAPS-RELOAD-[0-9a-f]*' "$SERIAL"))"
 grep -q CI-CRASH-2 "$SERIAL" || miss "ci-crasher did not crash twice"
