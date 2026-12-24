@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.44
+Version:        0.4.45
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -667,6 +667,14 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Thu Dec 24 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.45-1
+- An upgrade that changes a .svc PID 1 has loaded no longer needs a reboot to
+  go through: PID 1 switches live, that service keeps its old settings until
+  the next boot, and the upgrade names it. This counts for upgrades from
+  0.4.45 on; an older PID 1 still refuses (#754)
+- PID 1 makes the /run folders packages need before the first service starts,
+  so an imported service no longer finds its folder missing (#751)
+
 * Wed Dec 23 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.44-1
 - schema-import: nvidia's suspend, hibernate and resume helpers, and units that
   run only at sleep or shutdown, are no longer started at every boot. The four
