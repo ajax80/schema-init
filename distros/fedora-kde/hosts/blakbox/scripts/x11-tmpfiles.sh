@@ -1,5 +1,5 @@
 #!/bin/sh
-# schema-init runs no systemd-tmpfiles at boot, so the X11/ICE socket dirs are
+# PID 1 runs systemd-tmpfiles for /run only, so the X11/ICE socket dirs are
 # never created root:root 1777 (per /usr/lib/tmpfiles.d/x11.conf). An X server
 # REFUSES a /tmp/.X11-unix that lacks the sticky bit, so kwin's XWayland silently
 # fails to start and no DISPLAY is exported -> every X11 app (Steam) dies with

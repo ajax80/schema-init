@@ -47,7 +47,8 @@ PATH=$T/bin:$PATH SCHEMA_PI_ROOT=$T/root sh "$D/scripts/schema-pi-early" >/dev/n
 grep -qx 'ip link set lo up' "$T/calls" || fail "early: no lo up"
 grep -qx 'hostname pidev' "$T/calls" || fail "early: hostname"
 grep -qx 'swapon -a' "$T/calls" || fail "early: swapon"
-grep -qx 'systemd-tmpfiles --create --remove --boot --exclude-prefix=/dev' "$T/calls" || fail "early: tmpfiles"
+grep -qx 'systemd-tmpfiles --create --remove --boot --exclude-prefix=/dev --exclude-prefix=/run' "$T/calls" || fail "early: tmpfiles"
+grep -qx 'systemd-tmpfiles --create --boot --prefix=/run' "$T/calls" || fail "early: tmpfiles for /run"
 
 # Pi OS's systemd-nologin.conf creates /run/nologin; nothing else removes it
 mkdir -p "$T/root/run"; : > "$T/root/run/nologin"
