@@ -26,13 +26,118 @@ static void mk(const char *rel) {
 static void drop(service_t *s) {
     for (int i = 1; i < MAX_ARGV; i++) free(s->argv[i]);
     for (int i = 0; i < s->env_count; i++) free(s->envp[i]);
-    for (int i = 0; i < s->landlock_count; i++) free(s->landlock[i]);
+    service_free_landlock(s);
 }
 
 static int load(const char *rel, service_t *s) {
     char p[512];
     snprintf(p, sizeof p, "%s/%s", dir, rel);
     return service_load_one(p, s);
+}
+
+/* what the old image handed on */
+static service_t old;
+static char *kept;
+static size_t kept_len;
+static uint32_t kept_hash;
+static const char *keep_src(const char *path, const char *name, size_t *len, uint32_t *hash) {
+    if (!(old.src && !strcmp(path, old.src)) && !(name && !strcmp(name, "k"))) return NULL;
+    *len = kept_len;
+    *hash = kept_hash;
+    return kept;
+}
+
+static int in_old(const char *name) { return !strcmp(name, "k") || !strcmp(name, "j"); }
+
+static int load_dir(service_t *t) {
+    service_src_keep = keep_src;
+    service_relexec_keep = in_old;
+    int n = services_load(dir, t, 8);
+    service_src_keep = NULL;
+    service_relexec_keep = NULL;
+    return n;
+}
+
+static void test_kept_src(void) {
+    static service_t t[8];
+    char sub[64], conf[128];
+    memcpy(sub, dir, sizeof sub);
+    snprintf(dir, sizeof dir, "/tmp/schema-keptXXXXXX");
+    assert(mkdtemp(dir));
+    put("j.svc", "name=j\nexec=/bin/j\n");
+    put("k.svc", "name=k\nexec=/bin/k\nargs=old\ndep=j\n");
+    mk("k.svc.d");
+    put("k.svc.d/10.conf", "mem_limit=100\n");
+    put("k.svc.d/20.conf", "");
+    assert(load("k.svc", &old) == 0 && old.src && !old.src_kept);
+    kept = old.src; kept_len = old.src_len; kept_hash = old.content_hash;
+
+    /* unchanged: from disk */
+    assert(load_dir(t) == 2 && !t[1].src_kept && t[1].content_hash == kept_hash);
+    drop(&t[0]); drop(&t[1]);
+
+    /* changed: the old text, its deps resolved, and handed on again whole */
+    put("k.svc", "name=k\nexec=/bin/k2\nargs=new\n");
+    put("k.svc.d/10.conf", "mem_limit=200\n");
+    put("k.svc.d/30.conf", "args=more\n");
+    put("j.svc", "name=j\nexec=/bin/j2\n");
+    assert(load_dir(t) == 2);
+    assert(!strcmp(t[0].exec, "/bin/j2") && !t[0].src_kept);          /* no text for j: disk */
+    assert(t[1].src_kept && t[1].content_hash == kept_hash && t[1].mem_limit_mb == 100);
+    assert(!strcmp(t[1].exec, "/bin/k") && !strcmp(t[1].argv[1], "old") && !t[1].argv[2] && t[1].dep_idx[0] == 0);
+    assert(t[1].src_len == kept_len && !memcmp(t[1].src, kept, kept_len));
+    drop(&t[0]); drop(&t[1]);
+
+    /* a new .svc waits with it, and with nothing kept it loads */
+    put("a.svc", "name=a\nexec=/bin/a\n");
+    assert(load_dir(t) == 2 && service_new_held == 1 && !strcmp(t[0].name, "j") && t[1].src_kept && t[1].dep_idx[0] == 0);
+    drop(&t[0]); drop(&t[1]);
+    {
+        const char *k = kept;
+        service_t was = old;
+        kept = NULL; old.src = NULL;
+        assert(load_dir(t) == 3 && service_new_held == 0 && !strcmp(t[0].name, "a"));
+        kept = (char *)k; old = was;
+        drop(&t[0]); drop(&t[1]); drop(&t[2]);
+    }
+    snprintf(conf, sizeof conf, "%s/a.svc", dir);
+    assert(unlink(conf) == 0);
+
+    /* changed so that it no longer loads, goes by another name, or is masked */
+    put("k.svc", "name=k\nexec=/bin/k2\nmem_limit=junk\n");
+    assert(load("k.svc", &t[2]) != 0);
+    assert(load_dir(t) == 2 && t[1].src_kept && !strcmp(t[1].exec, "/bin/k"));
+    drop(&t[0]); drop(&t[1]);
+    put("k.svc", "name=other\nexec=/bin/k2\n");
+    assert(load_dir(t) == 2 && t[1].src_kept && !strcmp(t[1].name, "k"));
+    drop(&t[0]); drop(&t[1]);
+    put("k.svc", "name=k\nexec=/bin/k2\nargs=new\n");
+    put("k.svc.masked", "");
+    assert(load_dir(t) == 2 && t[1].src_kept && !strcmp(t[1].exec, "/bin/k"));
+    drop(&t[0]); drop(&t[1]);
+    snprintf(conf, sizeof conf, "%s/k.svc.masked", dir);
+    assert(unlink(conf) == 0);
+
+    /* text that does not hash to what the old image had: disk, for reexec_compare to refuse */
+    kept_hash++;
+    assert(load_dir(t) == 2 && !t[1].src_kept && !strcmp(t[1].exec, "/bin/k2") && t[1].content_hash != kept_hash);
+    drop(&t[0]); drop(&t[1]);
+    kept_hash--;
+    kept = NULL;
+    assert(load_dir(t) == 2 && !t[1].src_kept && !strcmp(t[1].exec, "/bin/k2"));
+    drop(&t[0]); drop(&t[1]);
+
+    /* a NUL can't be handed on: loads as before, with no text */
+    snprintf(conf, sizeof conf, "%s/k.svc.d/30.conf", dir);
+    FILE *f = fopen(conf, "w");
+    fwrite("args=m\n#\0\n", 1, 10, f);
+    fclose(f);
+    assert(load("k.svc", &t[0]) == 0 && !t[0].src && !t[0].src_len);
+    drop(&t[0]);
+    drop(&old);
+    snprintf(conf, sizeof conf, "rm -rf %s", dir);
+    assert(system(conf) == 0);
+    memcpy(dir, sub, sizeof dir);
 }
 
 static uint32_t old_hash(const char *rel) {
@@ -52,6 +157,7 @@ int main(void) {
     uint32_t h0, h1;
     snprintf(dir, sizeof dir, "/tmp/schema-dropinXXXXXX");
     assert(mkdtemp(dir));
+    test_kept_src();
 
     /* no drop-ins: hash identical to the pre-drop-in algorithm */
     put("a.svc", "exec=/bin/a\nargs=-1\nargs=-2\nenv=A=1\ndep=x\nmem_limit=100\nno_restart=1\n");

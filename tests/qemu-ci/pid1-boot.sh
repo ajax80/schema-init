@@ -161,6 +161,9 @@ cat /tmp/ci-gate.out > /dev/console 2>&1
 pid() { /bin/schema-ctl status "$1" 2>&1 | head -1 | grep -o 'pid=[0-9]*' | cut -d= -f2; }
 D1=$(pid ci-daemon) C1=$(pid ci-crasher)
 echo "CI-CRASHER: $(/bin/schema-ctl status ci-crasher 2>&1 | head -1)" > /dev/console
+# a .svc changed since boot (a package upgrade): the re-exec keeps the old settings, a reload is refused
+F=/etc/schema-init/services/ci-daemon.svc
+echo 'env=CI_CHANGED=1' >> $F
 # --force: verify needs a bootloader this guest doesn't have; the re-exec itself is the test
 /bin/schema-ctl reexec --force > /dev/console 2>&1
 sleep 2
@@ -175,6 +178,8 @@ sleep 1
 echo "CI-BULK-$(/bin/schema-ctl status 2>&1 | grep -c ' ci-bulk-')" > /dev/console
 grep VmRSS /proc/1/status > /dev/console
 grep -A5 sbin/schema-init /proc/1/smaps | grep -e sbin/schema-init -e ^Size -e ^Rss > /dev/console
+# after the memory readings: a reload fills the second service table
+echo "CI-RELOAD: $(/bin/schema-ctl reload 2>&1 | head -1)" > /dev/console
 /bin/schema-ctl status > /dev/console 2>&1
 /bin/schema-ctl poweroff > /dev/console 2>&1
 EOF
@@ -245,6 +250,8 @@ short=$(tr -d '\r' < "$SERIAL" | awk '/sbin\/schema-init/{m=$2; n++} /^Size:/{z=
 grep -q 'MAX_SERVICES' "$SERIAL" && miss "PID 1 hit MAX_SERVICES with $BULK bulk services"
 # a rolled-back re-exec logs the same adopt line; only the client's reply differs
 grep -q 'ok: re-executed into' "$SERIAL" || miss "re-exec not confirmed (rolled back?)"
+grep -q '; 1 keeps its old settings until the next boot: ci-daemon' "$SERIAL" || miss "re-exec did not say ci-daemon keeps its old settings"
+grep -q 'CI-RELOAD: .*modified since boot' "$SERIAL" || miss "a reload took a .svc changed since boot after the re-exec"
 grep -q CI-REEXEC-KEPT "$SERIAL" || miss "services did not survive the re-exec with the same pids"
 [ "$(grep -c CI-DAEMON-TERM "$SERIAL")" = 1 ] || miss "ci-daemon got SIGTERM other than once at shutdown"
 grep -q 'PID 1 poweroff' "$SERIAL" || miss "PID 1 never reached poweroff"

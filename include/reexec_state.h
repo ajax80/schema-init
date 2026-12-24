@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <errno.h>
 #include "service.h"
+#include "svc_dropins.h"
 #include "fdstore.h"
 
 #define MAX_EVICTIONS     16
@@ -139,6 +140,7 @@ typedef struct {
     int             under_pressure;
     uint64_t        last_stall_ms;
     uint64_t        last_reclaim_ms;
+    uint32_t        groups_hash;     /* of the loaded .grp set; 0 = an older writer */
     uint64_t        nofile_soft;     /* soft RLIMIT_NOFILE the kernel gave PID 1 at boot */
     int             fd_ctl, fd_notify, fd_watchdog, fd_client, fd_oldexe;
     int             fd_lock;         /* schema-user's instance lock; -1 for PID 1 */
@@ -150,6 +152,8 @@ typedef struct {
     char      name[64];
     uint32_t  hash;
     int       timer;
+    char     *src;         /* the .svc text the writer loaded, as service_t.src; malloc'd */
+    size_t    src_len;
     service_t rt;
 } reexec_svc_t;
 
@@ -269,8 +273,9 @@ static inline void state_write(FILE *out, const reexec_global_t *g,
     rx_put_STR(out, "booted_image", g->booted_image);
     rx_put_TS(out, "init_start", &g->init_start);
     rx_put_INT(out, "under_pressure", &g->under_pressure);
-    fprintf(out, " last_stall_ms=%" PRIu64 " last_reclaim_ms=%" PRIu64 " nofile_soft=%" PRIu64 "\n",
-            g->last_stall_ms, g->last_reclaim_ms, g->nofile_soft);
+    fprintf(out, " last_stall_ms=%" PRIu64 " last_reclaim_ms=%" PRIu64 " nofile_soft=%" PRIu64
+            " groups_hash=%" PRIu32 "\n",
+            g->last_stall_ms, g->last_reclaim_ms, g->nofile_soft, g->groups_hash);
     fprintf(out, "fd ctl=%d notify=%d watchdog=%d client=%d oldexe=%d lock=%d\n",
             g->fd_ctl, g->fd_notify, g->fd_watchdog, g->fd_client, g->fd_oldexe, g->fd_lock);
     for (int i = 0; i < nsvc; i++) {
@@ -300,10 +305,55 @@ static inline void state_write(FILE *out, const reexec_global_t *g,
         rx_put_STR(out, "name", fs[i].name);
         fprintf(out, " fd=%d\n", fs[i].fd);
     }
+    /* after every svc record; an image without this record skips it */
+    for (int i = 0; i < nsvc; i++)
+        for (const char *p = svcs[i].src; p && p < svcs[i].src + svcs[i].src_len; ) {
+            const char *text = p + strlen(p) + 1;
+            fprintf(out, "src");
+            rx_put_STR(out, "svc", svcs[i].name);
+            rx_put_STR(out, "path", p);
+            rx_put_STR(out, "text", text);
+            fputc('\n', out);
+            p = text + strlen(text) + 1;
+        }
     fprintf(out, "end\n");
 }
 
-/* Returns 0 and fills the outputs, or -1 with a reason in err. svcs holds up
+static inline void reexec_svcs_free(reexec_svc_t *svcs, int n) {
+    for (int i = 0; i < n; i++) {
+        free(svcs[i].src);
+        svcs[i].src = NULL;
+        svcs[i].src_len = 0;
+    }
+}
+
+/* one src record's tokens, appended to its service's text */
+static inline int rx_take_src(char *save, reexec_svc_t *svcs, int n) {
+    char name[64] = "", path[SVC_DROPIN_PATH] = "", *text = NULL, *tok;
+    int rc = -1;
+    while ((tok = strtok_r(NULL, " ", &save))) {
+        if (!strncmp(tok, "svc=", 4)) {
+            if (rx_unescape(tok + 4, name, sizeof name)) goto out;
+        } else if (!strncmp(tok, "path=", 5)) {
+            if (rx_unescape(tok + 5, path, sizeof path)) goto out;
+        } else if (!strncmp(tok, "text=", 5) && !text) {
+            size_t sz = strlen(tok + 5) + 1;
+            if (!(text = malloc(sz)) || rx_unescape(tok + 5, text, sz)) goto out;
+        }
+    }
+    if (!path[0] || !text) goto out;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(svcs[i].name, name)) {
+            rc = service_src_add(&svcs[i].src, &svcs[i].src_len, path, text);
+            break;
+        }
+out:
+    free(text);
+    return rc;
+}
+
+/* Returns 0 and fills the outputs, or -1 with a reason in err; either way the
+ * caller frees *nsvc entries with reexec_svcs_free. svcs holds up
  * to maxsvc entries; evictions up to MAX_EVICTIONS. */
 static inline int state_parse(FILE *in, reexec_global_t *g,
                               reexec_svc_t *svcs, int maxsvc, int *nsvc,
@@ -356,6 +406,9 @@ static inline int state_parse(FILE *in, reexec_global_t *g,
             fe = &fs[*nfs];
             memset(fe, 0, sizeof *fe);
             fe->fd = -1;
+        } else if (!strcmp(rec, "src")) {
+            if (rx_take_src(save, svcs, *nsvc)) FAIL("line %d: bad src record", lineno);
+            continue;
         } else if (strcmp(rec, "global") && strcmp(rec, "fd")) {
             continue;                                   /* unknown record: newer writer */
         }
@@ -398,6 +451,7 @@ static inline int state_parse(FILE *in, reexec_global_t *g,
                 else if (!strcmp(k, "under_pressure")) bad = rx_get_INT(v, &g->under_pressure, 0);
                 else if (!strcmp(k, "last_stall_ms"))  { bad = rx_ll(v, &x) || x < 0; if (!bad) g->last_stall_ms = (uint64_t)x; }
                 else if (!strcmp(k, "last_reclaim_ms")){ bad = rx_ll(v, &x) || x < 0; if (!bad) g->last_reclaim_ms = (uint64_t)x; }
+                else if (!strcmp(k, "groups_hash"))    { bad = rx_ll(v, &x) || x < 0 || x > UINT32_MAX; if (!bad) g->groups_hash = (uint32_t)x; }
                 else if (!strcmp(k, "nofile_soft"))    { bad = rx_ll(v, &x) || x < 0; if (!bad) g->nofile_soft = (uint64_t)x; }
             } else {
                 int *fd = !strcmp(k, "ctl") ? &g->fd_ctl : !strcmp(k, "notify") ? &g->fd_notify :
@@ -430,10 +484,15 @@ out:
  * child, the old image's commit-time re-check and the new image, so all three
  * refuse the same things: a duplicate name, a running service with no .svc
  * (it would be lost), and the reload integrity rule (a .svc changed since
- * boot waits for the next boot). Returns 0 or -1 with err. */
+ * boot waits for the next boot: loaded from the handed-on text it compares
+ * equal, without one it is refused). With a service kept on its old text the
+ * rest of the old config stays too, so then a stopped one may not be gone
+ * either. Returns 0 or -1 with err. */
 static inline int reexec_compare(const reexec_svc_t *b, int nb,
                                  const service_t *loaded, int nl,
                                  char *err, size_t errsz) {
+    int kept = 0;
+    for (int i = 0; i < nl; i++) kept |= loaded[i].src_kept;
     for (int i = 0; i < nb; i++) {
         int j;
         for (j = 0; j < i; j++)
@@ -448,6 +507,11 @@ static inline int reexec_compare(const reexec_svc_t *b, int nb,
                 snprintf(err, errsz, "'%.63s' is running (pid %d) but has no .svc on disk; "
                          "run schema-ctl reload --evict first", b[i].name,
                          (int)(b[i].rt.child_pid > 0 ? b[i].rt.child_pid : b[i].rt.failsafe_pid));
+                return -1;
+            }
+            if (kept) {
+                snprintf(err, errsz, "'%.63s' has no .svc on disk and another .svc has changed; a changed .svc "
+                         "takes effect at next boot, so re-exec is refused", b[i].name);
                 return -1;
             }
             continue;

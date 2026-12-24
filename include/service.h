@@ -463,6 +463,10 @@ typedef struct {
     int              allowed_slot_min; /* slot boundary gate: -1 = unconstrained */
     int              allowed_slot_max; /* slot boundary gate: -1 = unconstrained */
     uint32_t         content_hash;     /* FNV-1a hash of the parsed .svc file at load time */
+    char            *src;              /* the text behind content_hash: path NUL text NUL, the .svc then each
+                                        * drop-in. A re-exec hands it on; NULL = not kept */
+    size_t           src_len;
+    int              src_kept;         /* loaded from the handed-on text: the files on disk have changed */
     uint64_t         cap_keep_mask;    /* keep_caps allowlist; bit N = CAP_N       */
     uint8_t          cap_restrict;     /* 1 if keep_caps= was present in the .svc  */
     uint64_t         cap_ambient_mask; /* ambient_caps= raised after the uid drop  */
@@ -809,6 +813,24 @@ extern int svc_refused;
 /* set while re-exec or reload parses: a service already loaded whose exec= is
  * relative is kept (with a warning) rather than refused */
 extern int (*service_relexec_keep)(const char *name);
+/* set while re-exec parses, with service_relexec_keep: the text the old image
+ * loaded from this path, else for this name (NULL: the file does not load), with
+ * its length and hash; NULL if it has none */
+extern const char *(*service_src_keep)(const char *path, const char *name, size_t *len, uint32_t *hash);
+/* .svc files the last services_load left out: new, while another one is kept
+ * on its old text */
+extern int service_new_held;
+/* append one file to a src buffer; 0, or -1 (out of memory) with it unchanged */
+static inline int service_src_add(char **src, size_t *len, const char *path, const char *text) {
+    size_t p = strlen(path) + 1, t = strlen(text) + 1;
+    char *n = realloc(*src, *len + p + t);
+    if (!n) return -1;
+    memcpy(n + *len, path, p);
+    memcpy(n + *len + p, text, t);
+    *src = n;
+    *len += p + t;
+    return 0;
+}
 
 /* open read-only; -1 with errno EPERM unless a regular file owned by root
  * (or our euid) that only its owner can write */

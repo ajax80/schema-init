@@ -4494,13 +4494,15 @@ __attribute__((constructor)) static void svc_tables_alloc(void) {
 }
 static int reexec_svcs_n;
 static int reexec_reply_fd = -1;
-static char reexec_reply[160];
+static char reexec_reply[512];
 
 static int reexec_read_blob(int fd, reexec_global_t *g, int *nrs,
                             eviction_t *ev, int *nev, fdstore_ent *fs, int maxfs, int *nfs,
                             char *err, size_t errsz) {
     int d;
     FILE *f;
+    reexec_svcs_free(reexec_svcs, reexec_svcs_n);
+    reexec_svcs_n = 0;
     if (lseek(fd, 0, SEEK_SET) < 0 || (d = dup(fd)) < 0) {
         snprintf(err, errsz, "state fd %d: %s", fd, strerror(errno));
         return -1;
@@ -4512,6 +4514,7 @@ static int reexec_read_blob(int fd, reexec_global_t *g, int *nrs,
     }
     int rc = state_parse(f, g, reexec_svcs, MAX_SERVICES, nrs, ev, nev, fs, maxfs, nfs, err, errsz);
     fclose(f);
+    if (rc < 0) reexec_svcs_free(reexec_svcs, *nrs);
     reexec_svcs_n = rc < 0 ? 0 : *nrs;
     return rc;
 }
@@ -4524,11 +4527,54 @@ static int relexec_in_blob(const char *name) {
     return 0;
 }
 
-/* the blob is read first: what the old image loaded decides what a relative exec= keeps */
+static const char *src_in_blob(const char *path, const char *name, size_t *len, uint32_t *hash) {
+    int at = -1;
+    for (int j = 0; j < reexec_svcs_n; j++) {
+        if (reexec_svcs[j].src && !strcmp(reexec_svcs[j].src, path)) { at = j; break; }
+        if (name && !strcmp(reexec_svcs[j].name, name)) at = j;
+    }
+    if (at < 0) return NULL;
+    *len = reexec_svcs[at].src_len;
+    *hash = reexec_svcs[at].hash;
+    return reexec_svcs[at].src;
+}
+
+/* a sum, so the order the files were read in does not matter; never 0 */
+static uint32_t groups_hash(const group_t *g, int n) {
+    uint32_t sum = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t h = 2166136261u ^ g[i].refused;
+        for (int m = -1; m < g[i].member_count; m++)
+            for (const char *p = m < 0 ? g[i].name : g[i].member_name[m];; p++) {
+                h = (h ^ (unsigned char)*p) * 16777619u;
+                if (!*p) break;
+            }
+        sum += h;
+    }
+    return sum ? sum : 1;
+}
+
+/* the blob against a loaded config. A kept service's dep= may name a group, so
+ * changed groups wait for the next boot with it */
+static int reexec_agree(const reexec_global_t *g, int nrs, const service_t *svcs, int n,
+                        const group_t *grps, int ngrp, char *err, size_t errsz) {
+    int kept = 0;
+    if (reexec_compare(reexec_svcs, nrs, svcs, n, err, errsz) < 0) return -1;
+    for (int i = 0; i < n; i++) kept |= svcs[i].src_kept;
+    if (!kept || g->groups_hash == groups_hash(grps, ngrp)) return 0;
+    snprintf(err, errsz, "a .grp and a .svc have changed since boot; a changed .svc takes effect at next boot, "
+             "so re-exec is refused");
+    return -1;
+}
+
+/* the blob is read first: what the old image loaded decides what a relative
+ * exec= and a .svc changed since boot keep */
 static int reexec_load_config(void) {
     service_relexec_keep = relexec_in_blob;
+    service_src_keep = src_in_blob;
     int cycles = engine_load(engine_paths.svc_dir);
     service_relexec_keep = NULL;
+    service_src_keep = NULL;
     return cycles;
 }
 
@@ -4547,7 +4593,7 @@ static int reexec_validate(int blob_fd, reexec_global_t *g, int *nrs,
         snprintf(err, errsz, "no services loaded from %s", engine_paths.svc_dir);
         return -1;
     }
-    return reexec_compare(reexec_svcs, *nrs, services, svc_count, err, errsz);
+    return reexec_agree(g, *nrs, services, svc_count, groups, grp_count, err, errsz);
 }
 
 /* --reexec-check: run by the old image as a plain child, never as PID 1. */
@@ -4622,6 +4668,29 @@ static void reexec_close_strays(const int *keep, int nkeep) {
     fd_close_detached(strays, n);
 }
 
+/* "; 2 keep their old settings until the next boot: a b; 1 new waits too", or "" */
+static void reexec_kept_note(char *out, size_t sz) {
+    char names[160] = "";
+    int n = 0, cut = 0;
+    size_t o = 0;
+    for (int i = 0; i < svc_count; i++) {
+        if (!services[i].src_kept) continue;
+        n++;
+        size_t l = strlen(services[i].name);
+        if (o + l + 6 >= sizeof names) { cut = 1; continue; }
+        names[o++] = ' ';
+        memcpy(names + o, services[i].name, l + 1);
+        o += l;
+    }
+    if (cut) strcat(names, " ...");
+    out[0] = '\0';
+    if (n) snprintf(out, sz, "; %d keep%s old settings until %s:%s", n, n == 1 ? "s its" : " their",
+                    engine_reload_integrity ? "the next boot" : "the next reload", names);
+    o = strlen(out);
+    if (n && service_new_held)
+        snprintf(out + o, sz - o, "; %d new wait%s too", service_new_held, service_new_held == 1 ? "s" : "");
+}
+
 void engine_reexec_adopt(int blob_fd, int oldexe_fd) {
     reexec_global_t g;
     eviction_t ev[MAX_EVICTIONS];
@@ -4645,7 +4714,7 @@ void engine_reexec_adopt(int blob_fd, int oldexe_fd) {
         int cycles = reexec_load_config();
         if (cycles > 0)
             fprintf(stderr, "[%s] re-exec fallback: dependency cycle in %s, adopting anyway\n", engine_paths.tag, engine_paths.svc_dir);
-        if (reexec_compare(reexec_svcs, nrs, services, svc_count, err, sizeof err) < 0)
+        if (reexec_agree(&g, nrs, services, svc_count, groups, grp_count, err, sizeof err) < 0)
             fprintf(stderr, "[%s] re-exec fallback: adopting despite: %s\n", engine_paths.tag, err);
     }
 
@@ -4751,8 +4820,10 @@ void engine_reexec_adopt(int blob_fd, int oldexe_fd) {
     if (engine_reexec_lock_fd >= 0) fcntl(engine_reexec_lock_fd, F_SETFD, FD_CLOEXEC);
     engine_hooks.reexec_restore_host(&g);
 
-    printf("[%s] re-exec %s -> %s: %d adopted, %d new\n", engine_paths.tag,
-           g.version, SCHEMA_INIT_VERSION, adopted, fresh);
+    char kept[256];
+    reexec_kept_note(kept, sizeof kept);
+    printf("[%s] re-exec %s -> %s: %d adopted, %d new%s\n", engine_paths.tag,
+           g.version, SCHEMA_INIT_VERSION, adopted, fresh, kept);
     if (g.fd_client >= 0) {
         fcntl(g.fd_client, F_SETFD, FD_CLOEXEC);
         reexec_reply_fd = g.fd_client;
@@ -4762,9 +4833,11 @@ void engine_reexec_adopt(int blob_fd, int oldexe_fd) {
                      SCHEMA_INIT_VERSION, adopted);
         else
             snprintf(reexec_reply, sizeof reexec_reply,
-                     "ok: re-executed into %s, %d services adopted, %d new\n",
-                     SCHEMA_INIT_VERSION, adopted, fresh);
+                     "ok: re-executed into %s, %d services adopted, %d new%s\n",
+                     SCHEMA_INIT_VERSION, adopted, fresh, kept);
     }
+    reexec_svcs_free(reexec_svcs, reexec_svcs_n);
+    reexec_svcs_n = 0;
     close(blob_fd);
     if (oldexe_fd >= 0) close(oldexe_fd);
 }
@@ -4788,6 +4861,7 @@ static int reexec_write_blob(int client, int oldexe, char *err, size_t errsz) {
     g.init_start = init_start;
     g.under_pressure = system_under_pressure;
     g.nofile_soft = (uint64_t)service_nofile_soft_at_boot();
+    g.groups_hash = groups_hash(groups, grp_count);
     g.fd_ctl = ctl_fd;
     g.fd_notify = notify_fd;
     g.fd_watchdog = watchdog_fd;
@@ -4929,10 +5003,12 @@ static int reexec_recheck(int blob, char *err, size_t errsz) {
     if (reexec_read_blob(blob, &g, &nrs, ev, &nev, NULL, 0, &nfs, err, errsz) < 0)
         return -1;
     service_relexec_keep = relexec_in_blob;
+    service_src_keep = src_in_blob;
     shadow_count = services_load(engine_paths.svc_dir, shadow_services, MAX_SERVICES);
     if (shadow_count == 0 && engine_paths.svc_fallback)
         shadow_count = services_load(engine_paths.svc_fallback, shadow_services, MAX_SERVICES);
     service_relexec_keep = NULL;
+    service_src_keep = NULL;
     shadow_grp_count = groups_load(engine_paths.svc_dir, shadow_groups, MAX_GROUPS);
     if (shadow_grp_count == 0 && engine_paths.svc_fallback)
         shadow_grp_count = groups_load(engine_paths.svc_fallback, shadow_groups, MAX_GROUPS);
@@ -4941,7 +5017,7 @@ static int reexec_recheck(int blob, char *err, size_t errsz) {
         snprintf(err, errsz, "dependency cycle in %s", engine_paths.svc_dir);
         rc = -1;
     } else {
-        rc = reexec_compare(reexec_svcs, nrs, shadow_services, shadow_count, err, errsz);
+        rc = reexec_agree(&g, nrs, shadow_services, shadow_count, shadow_groups, shadow_grp_count, err, errsz);
     }
     for (int k = 0; k < shadow_count; k++)
         for (int m = 1; m < MAX_ARGV; m++)
