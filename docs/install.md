@@ -35,6 +35,8 @@ The stock systemd boot entries stay in the GRUB menu as a fallback. SELinux is o
 
 The reboot after the relabel comes back to the systemd entry you picked, not to the default entry ([#722](https://github.com/ajax80/schema-init/issues/722)). In a few cases it can't, and says so on the console: an armed boot guard, another one-shot boot already set, `/boot` on RAID or LVM, or a relabel that didn't clear its mark three times running. Then pick the systemd entry again when the menu comes back; it shows for about 5 seconds.
 
+The current live ISOs carry schema-init 0.4.41, from before this fix. Until you have run `sudo dnf upgrade` and restarted, pick the systemd entry twice in a row: once from the menu, and again when the menu comes back after the relabel.
+
 After the first login a wizard offers the *optional* **guided udev cutover** — that step retires `systemd-udevd` and hands `/dev` to schema-udev. schema-udev names network interfaces the way systemd does (`enp3s0`, `wlo1`, from the same `.link` files), so Wi-Fi and wired profiles keep working across the switch. Once that's confirmed healthy, it offers a second optional step on its own reboot: switching both the system and session bus to **schema-dbus**, with the same automatic rollback if the bus doesn't come up.
 
 > ⚠️ **What the udev flip does:** it kills `systemd-udevd` and makes **schema-udev** authoritative over device management. This is the whole point — watching your init own `/dev` — but it *is* a real change to how the box handles hardware. It's optional and guided; skip it and you still get schema-init as PID 1 with stock udev underneath.
