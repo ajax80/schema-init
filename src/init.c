@@ -1636,6 +1636,7 @@ int main(int argc, char **argv) {
          * must not touch live cgroups */
         service_cgroup_root_low(services, svc_count);
         run_tmpfiles_wait(&run_tmpfiles, RUN_TMPFILES_LIMIT_MS);
+        chmod("/run/lock", 01777);   /* Fedora's legacy.conf just made it root's alone */
         modules_wait();   /* before the watchdog too: its driver may be in the list */
         watchdog_init();
     }

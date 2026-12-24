@@ -7,7 +7,9 @@ ip addr add ::1/128 dev lo 2>/dev/null
 hostname "$(head -n 1 "$R/etc/hostname")"
 swapon -a
 # systemd-tmpfiles-setup's job; /dev is PID 1's (static nodes)
-systemd-tmpfiles --create --remove --boot --exclude-prefix=/dev
+systemd-tmpfiles --create --remove --boot --exclude-prefix=/dev --exclude-prefix=/run
+# /run is new each boot and services already use it: --remove would empty their folders
+systemd-tmpfiles --create --boot --prefix=/run
 # systemd-nologin.conf just created it and systemd-user-sessions would remove it: non-root logins are refused until then
 rm -f "$R/run/nologin"
 # a failed step here must not fail the boot

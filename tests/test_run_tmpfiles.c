@@ -41,7 +41,7 @@ int main(void) {
     FILE *f = fopen(out, "r");
     assert(f && fgets(got, sizeof got, f));
     fclose(f);
-    assert(!strcmp(got, "--create --boot --prefix=/run --exclude-prefix=/run/nologin log=err\n"));
+    assert(!strcmp(got, "--create --boot --prefix=/run --exclude-prefix=/run/nologin --exclude-prefix=/run/systemd/seats log=err\n"));
 
     assert(run("exit 65", 5000) == 0);
     assert(run("exit 73", 5000) == 0);

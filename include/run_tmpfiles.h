@@ -35,9 +35,10 @@ static inline void run_tmpfiles_start(struct run_tmpfiles *rt, const char *bin) 
     if (rt->pid == 0) {
         /* its notes about legacy /var/run paths would land on the boot screen */
         char *env[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "SYSTEMD_LOG_LEVEL=err", NULL };
-        /* /run/nologin refuses every non-root login until something removes it */
+        /* /run/nologin refuses every non-root login until something removes it.
+         * /run/systemd/seats is the login daemon's: units wait on it as its ready_path= */
         execle(bin, "systemd-tmpfiles", "--create", "--boot", "--prefix=/run",
-               "--exclude-prefix=/run/nologin", (char *)NULL, env);
+               "--exclude-prefix=/run/nologin", "--exclude-prefix=/run/systemd/seats", (char *)NULL, env);
         _exit(127);
     }
     if (rt->pid < 0)
