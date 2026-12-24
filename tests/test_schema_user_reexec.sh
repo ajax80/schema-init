@@ -69,6 +69,31 @@ kill -KILL "$A"
 until_ok '[ -n "$(pid_of a)" ] && [ "$(pid_of a)" != 0 ] && [ "$(pid_of a)" != '"$A"' ]' || { st; fail "a not respawned after re-exec"; }
 A=$(pid_of a)
 
+# a .svc changed since it was loaded: the re-exec goes through, and the service
+# keeps its old settings until a reload, over a second re-exec too
+cp "$S/a.svc" "$T/a.orig"
+printf 'env=CHANGED=1\n' >> "$S/a.svc"
+for i in 1 2; do
+    r=$(rx "$T/su-new")
+    echo "$r" | grep -Eq "^ok: re-executed into .*, 1 services adopted, 0 new; 1 keeps its old settings until the next reload: a$" ||
+        fail "changed .svc, re-exec $i: $r"
+    [ "$(pid_of a)" = "$A" ] || fail "a moved, re-exec $i with a changed .svc"
+done
+respawn() {
+    kill -KILL "$A"
+    until_ok '[ -n "$(pid_of a)" ] && [ "$(pid_of a)" != 0 ] && [ "$(pid_of a)" != '"$A"' ]' || { st; fail "a not respawned"; }
+    A=$(pid_of a)
+}
+respawn
+tr '\0' '\n' < "/proc/$A/environ" | grep -qx CHANGED=1 && fail "a took the changed .svc before a reload"
+./schema-ctl --user reload > /dev/null || fail "reload of the changed .svc"
+respawn
+tr '\0' '\n' < "/proc/$A/environ" | grep -qx CHANGED=1 || fail "a did not take the changed .svc after the reload"
+cp "$T/a.orig" "$S/a.svc"
+./schema-ctl --user reload > /dev/null || fail "reload back"
+r=$(rx "$T/su-new")
+echo "$r" | grep -Eq "^ok: re-executed into .*, 1 services adopted, 0 new$" || fail "re-exec after the reload: $r"
+
 # a binary that fails its dry run: refused, nothing moves
 r=$(rx "$T/bad")
 echo "$r" | grep -q "^err:" || fail "bad binary accepted: $r"

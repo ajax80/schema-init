@@ -70,6 +70,9 @@ int main(void) {
     svcs[2].timer_next.tv_sec = 1759300000; svcs[2].timer_next.tv_nsec = 999999999;
     svcs[2].ready_stale_dev = 66306; svcs[2].ready_stale_ino = UINT64_MAX;
 
+    assert(service_src_add(&svcs[0].src, &svcs[0].src_len, "/s/dbus.svc", "exec=/bin/d\nargs=50% a\tb\n") == 0);
+    assert(service_src_add(&svcs[0].src, &svcs[0].src_len, "/s/dbus.svc.d/1 0.conf", "") == 0);
+
     ev[0].pid = 4411; ev[0].deadline = 1759284000;
     strcpy(ev[0].cgroup, "/sys/fs/cgroup/schema-init/old one");
     ev[1].pid = 4412; ev[1].deadline = 1759284001; ev[1].reaped = 1; ev[1].killed = 1;
@@ -126,6 +129,28 @@ int main(void) {
     assert(pev[0].reaped == 0 && pev[1].pid == 4412 && pev[1].reaped == 1);
     assert(pev[0].killed == 0 && pev[1].killed == 1);
 
+    /* the loaded text, drop-ins in order, an empty file included */
+    assert(out[0].src_len == svcs[0].src_len && !memcmp(out[0].src, svcs[0].src, svcs[0].src_len));
+    assert(!out[1].src && !out[2].src);
+    reexec_svcs_free(out, nsvc);
+    assert(!out[0].src && !out[0].src_len);
+    {
+        static const char *const bad[] = {
+            "src svc=b path=/x text=y", "src svc=a text=y", "src svc=a path=/x", "src path=/x text=y",
+            "src svc=a path=/x text=%4", "src svc=a path=%ZZ text=y",
+        };
+        char t[256];
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            snprintf(t, sizeof t, "schema-init-state 1\nsvc name=a\nsrc svc=a path=/ok text=k\n%s\nend\n", bad[i]);
+            assert(parse_text(t, &pg, &nsvc, pev, &nev, err, sizeof err) == -1 && strstr(err, "src record"));
+            assert(nsvc == 1);
+            reexec_svcs_free(out, nsvc);
+        }
+    }
+    free(svcs[0].src);
+    svcs[0].src = NULL;
+    svcs[0].src_len = 0;
+
     /* a single escaped line: no raw space, newline or '=' leaks into a value */
     assert(strstr(buf, "notify_status=100%25%20ready%20%3D%20yes%09ok%0A "));
 
@@ -140,6 +165,7 @@ int main(void) {
         *strstr(t, "end\n") = '\0';
         assert(parse_text(t, &pg, &nsvc, pev, &nev, err, sizeof err) == -1);
         assert(strstr(err, "truncated"));
+        reexec_svcs_free(out, nsvc);
         free(t);
     }
 

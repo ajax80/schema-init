@@ -2604,29 +2604,6 @@ static uint32_t fnv1a_bytes(uint32_t h, const void *p, size_t n) {
     return h;
 }
 
-static uint32_t fnv1a_file_from(uint32_t h, const char *path) {
-    FILE *f = fopen(path, "r");
-    int c;
-    if (!f) return 0;
-    while ((c = fgetc(f)) != EOF) {
-        h ^= (uint32_t)(unsigned char)c;
-        h *= 16777619u;
-    }
-    fclose(f);
-    return h;
-}
-
-/* The base file's bytes alone (unchanged from before drop-ins, so a host
- * with none keeps the same hash), then each drop-in's path, NUL, bytes. */
-static uint32_t svc_content_hash(const char *path, char (*dropins)[SVC_DROPIN_PATH], int n) {
-    uint32_t h = fnv1a_file_from(2166136261u, path);
-    for (int i = 0; i < n && h; i++) {
-        h = fnv1a_bytes(h, dropins[i], strlen(dropins[i]) + 1);
-        h = fnv1a_file_from(h, dropins[i]);
-    }
-    return h;
-}
-
 /* ── service file parser ─────────────────────────────────────────────
  *
  * Simple format — one key=value per line:
@@ -3237,6 +3214,9 @@ void service_free_landlock(service_t *svc) {
     }
     svc->landlock_count = 0;
     svc->landlock_rw = 0;
+    free(svc->src);
+    svc->src = NULL;
+    svc->src_len = 0;
     rw_path_clear(svc);
     for (int k = 0; k < EXEC_DIR_KINDS; k++) exec_dir_clear(svc, k);
 }
@@ -4254,9 +4234,8 @@ int service_open_trusted(const char *path) {
     return fd;
 }
 
-static int svc_parse_file(service_t *svc, struct parse_ctx *pc, const char *path) {
-    char line[512];
-    pc->cal_file = 0;
+/* the whole file, NUL-terminated, or NULL */
+static char *svc_read_file(const char *path, size_t *len) {
     int fd = service_open_trusted(path);
     if (fd < 0) {
         if (errno == EPERM) {
@@ -4264,10 +4243,33 @@ static int svc_parse_file(service_t *svc, struct parse_ctx *pc, const char *path
                     "writable only by its owner — service not loaded (chown root:root; chmod go-w)\n", path);
             svc_refused++;
         }
-        return -1;
+        return NULL;
     }
-    FILE *f = fdopen(fd, "r");
-    if (!f) { close(fd); return -1; }
+    char *buf = NULL;
+    size_t cap = 0, n = 0;
+    ssize_t r;
+    do {
+        if (cap - n < 2) {
+            char *nb = realloc(buf, cap = cap ? cap * 2 : 1024);
+            if (!nb) { r = -1; break; }
+            buf = nb;
+        }
+        r = read(fd, buf + n, cap - n - 1);
+        if (r > 0) n += (size_t)r;
+    } while (r > 0 || (r < 0 && errno == EINTR));
+    close(fd);
+    if (r < 0) { free(buf); return NULL; }
+    buf[n] = '\0';
+    *len = n;
+    return buf;
+}
+
+static int svc_parse_text(service_t *svc, struct parse_ctx *pc, const char *path, const char *text, size_t len) {
+    char line[512];
+    pc->cal_file = 0;
+    if (!len) return 0;
+    FILE *f = fmemopen((void *)text, len, "r");
+    if (!f) return -1;
     int r;
     while ((r = svc_read_line(f, line, sizeof(line))) != 0) {
         if (r < 0) {
@@ -4371,6 +4373,7 @@ static int sc_deny_finalize(service_t *svc) {
 }
 
 int (*service_relexec_keep)(const char *name);
+const char *(*service_src_keep)(const char *name, size_t *len, uint32_t *hash);
 
 static int svc_finalize(service_t *svc, struct parse_ctx *pc, const char *path) {
     if (hardening_finalize(svc) != 0) return -1;
@@ -4517,6 +4520,38 @@ static int svc_finalize(service_t *svc, struct parse_ctx *pc, const char *path) 
     return 0;
 }
 
+/* One file: parse it, hash it, keep its text. The hash is of the base file's
+ * bytes alone (unchanged from before drop-ins, so a host with none keeps the
+ * same hash), then each drop-in's path, NUL, bytes. */
+static int svc_take_file(service_t *svc, struct parse_ctx *pc, const char *path, const char *text, size_t len,
+                         int *keep) {
+    if (svc_parse_text(svc, pc, path, text, len) != 0) return -1;
+    uint32_t h = pc->dropin ? fnv1a_bytes(svc->content_hash, path, strlen(path) + 1) : 2166136261u;
+    svc->content_hash = fnv1a_bytes(h, text, len);
+    /* a NUL inside can't be handed on; without the text a re-exec refuses, as before */
+    if (*keep && (strlen(text) != len || service_src_add(&svc->src, &svc->src_len, path, text) < 0)) *keep = 0;
+    return 0;
+}
+
+/* From the text a previous image handed on, not from disk. Nothing to check on
+ * owner or mode: PID 1 did when it read the files */
+static int svc_load_src(const char *src, size_t len, service_t *svc) {
+    struct parse_ctx pc = { 1, 0, 0, 0 };
+    int keep = 1;
+    svc_init_defaults(svc);
+    for (const char *p = src; p < src + len; pc.dropin = 1) {
+        const char *text = p + strlen(p) + 1;
+        size_t n = strlen(text);
+        if (svc_take_file(svc, &pc, p, text, n, &keep) != 0) goto bad;
+        p = text + n + 1;
+    }
+    if (!keep || svc_finalize(svc, &pc, src) != 0) goto bad;
+    return 0;
+bad:
+    svc_free_strings(svc);
+    return -1;
+}
+
 static int svc_load_file(const char *path, service_t *svc) {
     struct parse_ctx pc = { 1, 0, 0, 0 };
     /* `systemctl mask` leaves an empty <name>.svc.masked twin; here, so that
@@ -4535,17 +4570,49 @@ static int svc_load_file(const char *path, service_t *svc) {
         svc_refused++;
         return -1;
     }
+    int keep = 1;
     svc_init_defaults(svc);
-    if (svc_parse_file(svc, &pc, path) != 0) goto bad;
-    pc.dropin = 1;
-    for (int i = 0; i < nd; i++)
-        if (svc_parse_file(svc, &pc, dropins[i]) != 0) goto bad;
+    for (int i = -1; i < nd; i++) {
+        const char *p = i < 0 ? path : dropins[i];
+        size_t len;
+        char *text = svc_read_file(p, &len);
+        if (!text) goto bad;
+        pc.dropin = i >= 0;
+        int r = svc_take_file(svc, &pc, p, text, len, &keep);
+        free(text);
+        if (r != 0) goto bad;
+    }
     if (svc_finalize(svc, &pc, path) != 0) goto bad;
-    svc->content_hash = svc_content_hash(path, dropins, nd);
+    if (!keep) {
+        free(svc->src);
+        svc->src = NULL;
+        svc->src_len = 0;
+    }
     return 0;
 bad:
     svc_free_strings(svc);
     return -1;
+}
+
+/* A .svc changed since boot takes effect at the next one: go on with the text
+ * the old image loaded. If that is missing or does not hash to what the old
+ * image had, the disk's version stays and reexec_compare refuses it. */
+static int svc_load_kept(const char *path, service_t *svc) {
+    size_t len;
+    uint32_t hash;
+    const char *src = service_src_keep ? service_src_keep(svc->name, &len, &hash) : NULL;
+    if (!src || hash == svc->content_hash) return 0;
+    char name[sizeof svc->name];
+    memcpy(name, svc->name, sizeof name);
+    svc_free_strings(svc);
+    if (svc_load_src(src, len, svc) == 0) {
+        if (svc->content_hash == hash && !strcmp(svc->name, name)) {
+            svc->src_kept = 1;
+            return 0;
+        }
+        svc_free_strings(svc);
+    }
+    return svc_load_file(path, svc);
 }
 
 static int svc_dir_chain_trusted(const char *dir) {
@@ -4599,7 +4666,7 @@ int services_load(const char *dir, service_t *table, int max) {
         }
 
         snprintf(path, sizeof(path), "%s/%s", dir, dn);
-        if (svc_load_file(path, &table[count]) != 0)
+        if (svc_load_file(path, &table[count]) != 0 || svc_load_kept(path, &table[count]) != 0)
             continue;
         /* two files with one name= would share a cgroup and a log, and every
          * lookup by name would find only the first */

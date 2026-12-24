@@ -4494,13 +4494,15 @@ __attribute__((constructor)) static void svc_tables_alloc(void) {
 }
 static int reexec_svcs_n;
 static int reexec_reply_fd = -1;
-static char reexec_reply[160];
+static char reexec_reply[512];
 
 static int reexec_read_blob(int fd, reexec_global_t *g, int *nrs,
                             eviction_t *ev, int *nev, fdstore_ent *fs, int maxfs, int *nfs,
                             char *err, size_t errsz) {
     int d;
     FILE *f;
+    reexec_svcs_free(reexec_svcs, reexec_svcs_n);
+    reexec_svcs_n = 0;
     if (lseek(fd, 0, SEEK_SET) < 0 || (d = dup(fd)) < 0) {
         snprintf(err, errsz, "state fd %d: %s", fd, strerror(errno));
         return -1;
@@ -4512,6 +4514,7 @@ static int reexec_read_blob(int fd, reexec_global_t *g, int *nrs,
     }
     int rc = state_parse(f, g, reexec_svcs, MAX_SERVICES, nrs, ev, nev, fs, maxfs, nfs, err, errsz);
     fclose(f);
+    if (rc < 0) reexec_svcs_free(reexec_svcs, *nrs);
     reexec_svcs_n = rc < 0 ? 0 : *nrs;
     return rc;
 }
@@ -4524,11 +4527,24 @@ static int relexec_in_blob(const char *name) {
     return 0;
 }
 
-/* the blob is read first: what the old image loaded decides what a relative exec= keeps */
+static const char *src_in_blob(const char *name, size_t *len, uint32_t *hash) {
+    for (int j = 0; j < reexec_svcs_n; j++)
+        if (!strcmp(reexec_svcs[j].name, name)) {
+            *len = reexec_svcs[j].src_len;
+            *hash = reexec_svcs[j].hash;
+            return reexec_svcs[j].src;
+        }
+    return NULL;
+}
+
+/* the blob is read first: what the old image loaded decides what a relative
+ * exec= and a .svc changed since boot keep */
 static int reexec_load_config(void) {
     service_relexec_keep = relexec_in_blob;
+    service_src_keep = src_in_blob;
     int cycles = engine_load(engine_paths.svc_dir);
     service_relexec_keep = NULL;
+    service_src_keep = NULL;
     return cycles;
 }
 
@@ -4620,6 +4636,25 @@ static void reexec_close_strays(const int *keep, int nkeep) {
     }
     closedir(d);
     fd_close_detached(strays, n);
+}
+
+/* "; 2 keep their old settings until the next boot: a b", or "" */
+static void reexec_kept_note(char *out, size_t sz) {
+    char names[160] = "";
+    int n = 0;
+    size_t o = 0;
+    for (int i = 0; i < svc_count; i++) {
+        if (!services[i].src_kept) continue;
+        n++;
+        size_t l = strlen(services[i].name);
+        if (o + l + 6 < sizeof names)
+            o += (size_t)snprintf(names + o, sizeof names - o, " %s", services[i].name);
+        else if (o && names[o - 1] != '.')
+            o += (size_t)snprintf(names + o, sizeof names - o, " ...");
+    }
+    out[0] = '\0';
+    if (n) snprintf(out, sz, "; %d keep%s old settings until %s:%s", n, n == 1 ? "s its" : " their",
+                    engine_reload_integrity ? "the next boot" : "the next reload", names);
 }
 
 void engine_reexec_adopt(int blob_fd, int oldexe_fd) {
@@ -4751,8 +4786,10 @@ void engine_reexec_adopt(int blob_fd, int oldexe_fd) {
     if (engine_reexec_lock_fd >= 0) fcntl(engine_reexec_lock_fd, F_SETFD, FD_CLOEXEC);
     engine_hooks.reexec_restore_host(&g);
 
-    printf("[%s] re-exec %s -> %s: %d adopted, %d new\n", engine_paths.tag,
-           g.version, SCHEMA_INIT_VERSION, adopted, fresh);
+    char kept[256];
+    reexec_kept_note(kept, sizeof kept);
+    printf("[%s] re-exec %s -> %s: %d adopted, %d new%s\n", engine_paths.tag,
+           g.version, SCHEMA_INIT_VERSION, adopted, fresh, kept);
     if (g.fd_client >= 0) {
         fcntl(g.fd_client, F_SETFD, FD_CLOEXEC);
         reexec_reply_fd = g.fd_client;
@@ -4762,9 +4799,11 @@ void engine_reexec_adopt(int blob_fd, int oldexe_fd) {
                      SCHEMA_INIT_VERSION, adopted);
         else
             snprintf(reexec_reply, sizeof reexec_reply,
-                     "ok: re-executed into %s, %d services adopted, %d new\n",
-                     SCHEMA_INIT_VERSION, adopted, fresh);
+                     "ok: re-executed into %s, %d services adopted, %d new%s\n",
+                     SCHEMA_INIT_VERSION, adopted, fresh, kept);
     }
+    reexec_svcs_free(reexec_svcs, reexec_svcs_n);
+    reexec_svcs_n = 0;
     close(blob_fd);
     if (oldexe_fd >= 0) close(oldexe_fd);
 }
@@ -4929,10 +4968,12 @@ static int reexec_recheck(int blob, char *err, size_t errsz) {
     if (reexec_read_blob(blob, &g, &nrs, ev, &nev, NULL, 0, &nfs, err, errsz) < 0)
         return -1;
     service_relexec_keep = relexec_in_blob;
+    service_src_keep = src_in_blob;
     shadow_count = services_load(engine_paths.svc_dir, shadow_services, MAX_SERVICES);
     if (shadow_count == 0 && engine_paths.svc_fallback)
         shadow_count = services_load(engine_paths.svc_fallback, shadow_services, MAX_SERVICES);
     service_relexec_keep = NULL;
+    service_src_keep = NULL;
     shadow_grp_count = groups_load(engine_paths.svc_dir, shadow_groups, MAX_GROUPS);
     if (shadow_grp_count == 0 && engine_paths.svc_fallback)
         shadow_grp_count = groups_load(engine_paths.svc_fallback, shadow_groups, MAX_GROUPS);

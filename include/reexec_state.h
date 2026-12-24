@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <errno.h>
 #include "service.h"
+#include "svc_dropins.h"
 #include "fdstore.h"
 
 #define MAX_EVICTIONS     16
@@ -150,6 +151,8 @@ typedef struct {
     char      name[64];
     uint32_t  hash;
     int       timer;
+    char     *src;         /* the .svc text the writer loaded, as service_t.src; malloc'd */
+    size_t    src_len;
     service_t rt;
 } reexec_svc_t;
 
@@ -300,10 +303,55 @@ static inline void state_write(FILE *out, const reexec_global_t *g,
         rx_put_STR(out, "name", fs[i].name);
         fprintf(out, " fd=%d\n", fs[i].fd);
     }
+    /* after every svc record; an image without this record skips it */
+    for (int i = 0; i < nsvc; i++)
+        for (const char *p = svcs[i].src; p && p < svcs[i].src + svcs[i].src_len; ) {
+            const char *text = p + strlen(p) + 1;
+            fprintf(out, "src");
+            rx_put_STR(out, "svc", svcs[i].name);
+            rx_put_STR(out, "path", p);
+            rx_put_STR(out, "text", text);
+            fputc('\n', out);
+            p = text + strlen(text) + 1;
+        }
     fprintf(out, "end\n");
 }
 
-/* Returns 0 and fills the outputs, or -1 with a reason in err. svcs holds up
+static inline void reexec_svcs_free(reexec_svc_t *svcs, int n) {
+    for (int i = 0; i < n; i++) {
+        free(svcs[i].src);
+        svcs[i].src = NULL;
+        svcs[i].src_len = 0;
+    }
+}
+
+/* one src record's tokens, appended to its service's text */
+static inline int rx_take_src(char *save, reexec_svc_t *svcs, int n) {
+    char name[64] = "", path[SVC_DROPIN_PATH] = "", *text = NULL, *tok;
+    int rc = -1;
+    while ((tok = strtok_r(NULL, " ", &save))) {
+        if (!strncmp(tok, "svc=", 4)) {
+            if (rx_unescape(tok + 4, name, sizeof name)) goto out;
+        } else if (!strncmp(tok, "path=", 5)) {
+            if (rx_unescape(tok + 5, path, sizeof path)) goto out;
+        } else if (!strncmp(tok, "text=", 5) && !text) {
+            size_t sz = strlen(tok + 5) + 1;
+            if (!(text = malloc(sz)) || rx_unescape(tok + 5, text, sz)) goto out;
+        }
+    }
+    if (!path[0] || !text) goto out;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(svcs[i].name, name)) {
+            rc = service_src_add(&svcs[i].src, &svcs[i].src_len, path, text);
+            break;
+        }
+out:
+    free(text);
+    return rc;
+}
+
+/* Returns 0 and fills the outputs, or -1 with a reason in err; either way the
+ * caller frees *nsvc entries with reexec_svcs_free. svcs holds up
  * to maxsvc entries; evictions up to MAX_EVICTIONS. */
 static inline int state_parse(FILE *in, reexec_global_t *g,
                               reexec_svc_t *svcs, int maxsvc, int *nsvc,
@@ -356,6 +404,9 @@ static inline int state_parse(FILE *in, reexec_global_t *g,
             fe = &fs[*nfs];
             memset(fe, 0, sizeof *fe);
             fe->fd = -1;
+        } else if (!strcmp(rec, "src")) {
+            if (rx_take_src(save, svcs, *nsvc)) FAIL("line %d: bad src record", lineno);
+            continue;
         } else if (strcmp(rec, "global") && strcmp(rec, "fd")) {
             continue;                                   /* unknown record: newer writer */
         }
@@ -430,7 +481,8 @@ out:
  * child, the old image's commit-time re-check and the new image, so all three
  * refuse the same things: a duplicate name, a running service with no .svc
  * (it would be lost), and the reload integrity rule (a .svc changed since
- * boot waits for the next boot). Returns 0 or -1 with err. */
+ * boot waits for the next boot: loaded from the handed-on text it compares
+ * equal, without one it is refused). Returns 0 or -1 with err. */
 static inline int reexec_compare(const reexec_svc_t *b, int nb,
                                  const service_t *loaded, int nl,
                                  char *err, size_t errsz) {
