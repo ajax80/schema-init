@@ -813,9 +813,13 @@ extern int svc_refused;
 /* set while re-exec or reload parses: a service already loaded whose exec= is
  * relative is kept (with a warning) rather than refused */
 extern int (*service_relexec_keep)(const char *name);
-/* set while re-exec parses: the text the old image loaded for a service, with
+/* set while re-exec parses, with service_relexec_keep: the text the old image
+ * loaded from this path, else for this name (NULL: the file does not load), with
  * its length and hash; NULL if it has none */
-extern const char *(*service_src_keep)(const char *name, size_t *len, uint32_t *hash);
+extern const char *(*service_src_keep)(const char *path, const char *name, size_t *len, uint32_t *hash);
+/* .svc files the last services_load left out: new, while another one is kept
+ * on its old text */
+extern int service_new_held;
 /* append one file to a src buffer; 0, or -1 (out of memory) with it unchanged */
 static inline int service_src_add(char **src, size_t *len, const char *path, const char *text) {
     size_t p = strlen(path) + 1, t = strlen(text) + 1;

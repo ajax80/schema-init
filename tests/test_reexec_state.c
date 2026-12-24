@@ -33,6 +33,7 @@ int main(void) {
     memset(ev, 0, sizeof ev);
 
     strcpy(g.version, "0.4.0-1.973.git abc");
+    g.groups_hash = UINT32_MAX;
     strcpy(g.argv0, "/sbin/schema-init");
     strcpy(g.booted_version, "0.4.27-1.fc44");
     strcpy(g.booted_image, "64769:1234");
@@ -90,7 +91,7 @@ int main(void) {
     assert(strcmp(pg.booted_image, "64769:1234") == 0);
     assert(pg.init_start.tv_sec == 12 && pg.init_start.tv_nsec == 345678901);
     assert(pg.under_pressure == 1 && pg.last_stall_ms == 98765 && pg.last_reclaim_ms == 4321);
-    assert(pg.nofile_soft == 1024);
+    assert(pg.nofile_soft == 1024 && pg.groups_hash == UINT32_MAX);
     assert(out[0].rt.flags & SVC_NO_RESTART);
     assert(!(out[2].rt.flags & SVC_NO_RESTART));
     assert(pg.fd_ctl == 3 && pg.fd_notify == 4 && pg.fd_watchdog == -1 && pg.fd_client == 6 && pg.fd_oldexe == 7);
@@ -289,6 +290,11 @@ int main(void) {
         ld[0].content_hash = 0;                               /* unhashed parse: reload's exemption */
         assert(reexec_compare(b, 2, ld, 2, err, sizeof err) == 0);
         ld[0].content_hash = 11;
+
+        ld[1].src_kept = 1;                                   /* one kept: a stopped one may not vanish */
+        assert(reexec_compare(b, 1, ld, 2, err, sizeof err) == 0);
+        assert(reexec_compare(b, 2, ld, 2, err, sizeof err) == -1 && strstr(err, "'gone'"));
+        ld[1].src_kept = 0;
 
         strcpy(b[2].name, "a");                               /* duplicate */
         assert(reexec_compare(b, 3, ld, 2, err, sizeof err) == -1 && strstr(err, "twice"));

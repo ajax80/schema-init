@@ -79,6 +79,26 @@ for i in 1 2; do
         fail "changed .svc, re-exec $i: $r"
     [ "$(pid_of a)" = "$A" ] || fail "a moved, re-exec $i with a changed .svc"
 done
+# the rest of the old config stays with it: a new .svc waits, a changed .grp or a
+# service gone from disk refuses
+printf 'name=n\nexec=/bin/sleep\nargs=99\n' > "$S/n.svc"
+chmod 600 "$S/n.svc"
+r=$(rx "$T/su-new")
+echo "$r" | grep -Eq "0 new; 1 keeps its old settings until the next reload: a; 1 new waits too$" || fail "new beside a kept one: $r"
+st | grep -Eq "^ +n " && fail "a new service started beside a kept one"
+rm "$S/n.svc"
+printf 'name=g\nmember=a\n' > "$S/g.grp"
+chmod 600 "$S/g.grp"
+r=$(rx "$T/su-new")
+echo "$r" | grep -q "^err: a .grp and a .svc have changed" || fail "changed .grp beside a kept .svc: $r"
+rm "$S/g.grp"
+# broken on disk: still kept, not lost
+cp "$S/a.svc" "$T/a.changed"
+echo 'mem_limit=junk' >> "$S/a.svc"
+r=$(rx "$T/su-new")
+echo "$r" | grep -Eq "^ok: .*; 1 keeps its old settings until the next reload: a$" || fail "broken .svc: $r"
+[ "$(pid_of a)" = "$A" ] || fail "a moved with a broken .svc"
+cp "$T/a.changed" "$S/a.svc"
 respawn() {
     kill -KILL "$A"
     until_ok '[ -n "$(pid_of a)" ] && [ "$(pid_of a)" != 0 ] && [ "$(pid_of a)" != '"$A"' ]' || { st; fail "a not respawned"; }

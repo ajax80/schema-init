@@ -4373,7 +4373,7 @@ static int sc_deny_finalize(service_t *svc) {
 }
 
 int (*service_relexec_keep)(const char *name);
-const char *(*service_src_keep)(const char *name, size_t *len, uint32_t *hash);
+const char *(*service_src_keep)(const char *path, const char *name, size_t *len, uint32_t *hash);
 
 static int svc_finalize(service_t *svc, struct parse_ctx *pc, const char *path) {
     if (hardening_finalize(svc) != 0) return -1;
@@ -4594,25 +4594,25 @@ bad:
     return -1;
 }
 
-/* A .svc changed since boot takes effect at the next one: go on with the text
- * the old image loaded. If that is missing or does not hash to what the old
- * image had, the disk's version stays and reexec_compare refuses it. */
+/* A re-exec is the same config under new code, so a .svc changed since boot,
+ * now broken or masked included, goes on with the text the old image loaded.
+ * Text that is missing or does not hash to what the old image had leaves the
+ * disk's version, which reexec_compare refuses. */
 static int svc_load_kept(const char *path, service_t *svc) {
     size_t len;
     uint32_t hash;
-    const char *src = service_src_keep ? service_src_keep(svc->name, &len, &hash) : NULL;
-    if (!src || hash == svc->content_hash) return 0;
-    char name[sizeof svc->name];
-    memcpy(name, svc->name, sizeof name);
-    svc_free_strings(svc);
+    int r = svc_load_file(path, svc);
+    const char *src = service_src_keep ? service_src_keep(path, r == 0 ? svc->name : NULL, &len, &hash) : NULL;
+    if (!src || (r == 0 && hash == svc->content_hash)) return r;
+    if (r == 0) svc_free_strings(svc);
     if (svc_load_src(src, len, svc) == 0) {
-        if (svc->content_hash == hash && !strcmp(svc->name, name)) {
+        if (svc->content_hash == hash) {
             svc->src_kept = 1;
             return 0;
         }
         svc_free_strings(svc);
     }
-    return svc_load_file(path, svc);
+    return r == 0 ? svc_load_file(path, svc) : -1;
 }
 
 static int svc_dir_chain_trusted(const char *dir) {
@@ -4629,7 +4629,10 @@ static int svc_dir_chain_trusted(const char *dir) {
     }
 }
 
-int services_load(const char *dir, service_t *table, int max) {
+int service_new_held;
+
+/* skip_new: leave out what the old image had not loaded */
+static int services_load_pass(const char *dir, service_t *table, int max, int skip_new) {
     DIR *d = opendir(dir);
     svc_refused = 0;
     if (d && !svc_dir_chain_trusted(dir)) {
@@ -4666,8 +4669,13 @@ int services_load(const char *dir, service_t *table, int max) {
         }
 
         snprintf(path, sizeof(path), "%s/%s", dir, dn);
-        if (svc_load_file(path, &table[count]) != 0 || svc_load_kept(path, &table[count]) != 0)
+        if (svc_load_kept(path, &table[count]) != 0)
             continue;
+        if (skip_new && !service_relexec_keep(table[count].name)) {
+            service_new_held++;
+            svc_free_strings(&table[count]);
+            continue;
+        }
         /* two files with one name= would share a cgroup and a log, and every
          * lookup by name would find only the first */
         int k;
@@ -4702,6 +4710,20 @@ int services_load(const char *dir, service_t *table, int max) {
     }
 
     return count;
+}
+
+int services_load(const char *dir, service_t *table, int max) {
+    int n = services_load_pass(dir, table, max, 0), kept = 0, fresh = 0;
+    service_new_held = 0;
+    if (!service_src_keep || !service_relexec_keep) return n;
+    for (int i = 0; i < n; i++) {
+        kept += table[i].src_kept;
+        fresh += !service_relexec_keep(table[i].name);
+    }
+    if (!kept || !fresh) return n;
+    /* a new .svc may take over a port or a job from a changed one: it waits with it */
+    for (int i = 0; i < n; i++) svc_free_strings(&table[i]);
+    return services_load_pass(dir, table, max, 1);
 }
 
 /* ── single service file loader ─────────────────────────────────────── */

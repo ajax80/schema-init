@@ -40,17 +40,21 @@ static service_t old;
 static char *kept;
 static size_t kept_len;
 static uint32_t kept_hash;
-static const char *keep_src(const char *name, size_t *len, uint32_t *hash) {
-    if (strcmp(name, "k")) return NULL;
+static const char *keep_src(const char *path, const char *name, size_t *len, uint32_t *hash) {
+    if (!(old.src && !strcmp(path, old.src)) && !(name && !strcmp(name, "k"))) return NULL;
     *len = kept_len;
     *hash = kept_hash;
     return kept;
 }
 
+static int in_old(const char *name) { return !strcmp(name, "k") || !strcmp(name, "j"); }
+
 static int load_dir(service_t *t) {
     service_src_keep = keep_src;
+    service_relexec_keep = in_old;
     int n = services_load(dir, t, 8);
     service_src_keep = NULL;
+    service_relexec_keep = NULL;
     return n;
 }
 
@@ -83,6 +87,36 @@ static void test_kept_src(void) {
     assert(!strcmp(t[1].exec, "/bin/k") && !strcmp(t[1].argv[1], "old") && !t[1].argv[2] && t[1].dep_idx[0] == 0);
     assert(t[1].src_len == kept_len && !memcmp(t[1].src, kept, kept_len));
     drop(&t[0]); drop(&t[1]);
+
+    /* a new .svc waits with it, and with nothing kept it loads */
+    put("a.svc", "name=a\nexec=/bin/a\n");
+    assert(load_dir(t) == 2 && service_new_held == 1 && !strcmp(t[0].name, "j") && t[1].src_kept && t[1].dep_idx[0] == 0);
+    drop(&t[0]); drop(&t[1]);
+    {
+        const char *k = kept;
+        service_t was = old;
+        kept = NULL; old.src = NULL;
+        assert(load_dir(t) == 3 && service_new_held == 0 && !strcmp(t[0].name, "a"));
+        kept = (char *)k; old = was;
+        drop(&t[0]); drop(&t[1]); drop(&t[2]);
+    }
+    snprintf(conf, sizeof conf, "%s/a.svc", dir);
+    assert(unlink(conf) == 0);
+
+    /* changed so that it no longer loads, goes by another name, or is masked */
+    put("k.svc", "name=k\nexec=/bin/k2\nmem_limit=junk\n");
+    assert(load("k.svc", &t[2]) != 0);
+    assert(load_dir(t) == 2 && t[1].src_kept && !strcmp(t[1].exec, "/bin/k"));
+    drop(&t[0]); drop(&t[1]);
+    put("k.svc", "name=other\nexec=/bin/k2\n");
+    assert(load_dir(t) == 2 && t[1].src_kept && !strcmp(t[1].name, "k"));
+    drop(&t[0]); drop(&t[1]);
+    put("k.svc", "name=k\nexec=/bin/k2\nargs=new\n");
+    put("k.svc.masked", "");
+    assert(load_dir(t) == 2 && t[1].src_kept && !strcmp(t[1].exec, "/bin/k"));
+    drop(&t[0]); drop(&t[1]);
+    snprintf(conf, sizeof conf, "%s/k.svc.masked", dir);
+    assert(unlink(conf) == 0);
 
     /* text that does not hash to what the old image had: disk, for reexec_compare to refuse */
     kept_hash++;

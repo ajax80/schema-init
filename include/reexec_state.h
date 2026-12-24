@@ -140,6 +140,7 @@ typedef struct {
     int             under_pressure;
     uint64_t        last_stall_ms;
     uint64_t        last_reclaim_ms;
+    uint32_t        groups_hash;     /* of the loaded .grp set; 0 = an older writer */
     uint64_t        nofile_soft;     /* soft RLIMIT_NOFILE the kernel gave PID 1 at boot */
     int             fd_ctl, fd_notify, fd_watchdog, fd_client, fd_oldexe;
     int             fd_lock;         /* schema-user's instance lock; -1 for PID 1 */
@@ -272,8 +273,9 @@ static inline void state_write(FILE *out, const reexec_global_t *g,
     rx_put_STR(out, "booted_image", g->booted_image);
     rx_put_TS(out, "init_start", &g->init_start);
     rx_put_INT(out, "under_pressure", &g->under_pressure);
-    fprintf(out, " last_stall_ms=%" PRIu64 " last_reclaim_ms=%" PRIu64 " nofile_soft=%" PRIu64 "\n",
-            g->last_stall_ms, g->last_reclaim_ms, g->nofile_soft);
+    fprintf(out, " last_stall_ms=%" PRIu64 " last_reclaim_ms=%" PRIu64 " nofile_soft=%" PRIu64
+            " groups_hash=%" PRIu32 "\n",
+            g->last_stall_ms, g->last_reclaim_ms, g->nofile_soft, g->groups_hash);
     fprintf(out, "fd ctl=%d notify=%d watchdog=%d client=%d oldexe=%d lock=%d\n",
             g->fd_ctl, g->fd_notify, g->fd_watchdog, g->fd_client, g->fd_oldexe, g->fd_lock);
     for (int i = 0; i < nsvc; i++) {
@@ -449,6 +451,7 @@ static inline int state_parse(FILE *in, reexec_global_t *g,
                 else if (!strcmp(k, "under_pressure")) bad = rx_get_INT(v, &g->under_pressure, 0);
                 else if (!strcmp(k, "last_stall_ms"))  { bad = rx_ll(v, &x) || x < 0; if (!bad) g->last_stall_ms = (uint64_t)x; }
                 else if (!strcmp(k, "last_reclaim_ms")){ bad = rx_ll(v, &x) || x < 0; if (!bad) g->last_reclaim_ms = (uint64_t)x; }
+                else if (!strcmp(k, "groups_hash"))    { bad = rx_ll(v, &x) || x < 0 || x > UINT32_MAX; if (!bad) g->groups_hash = (uint32_t)x; }
                 else if (!strcmp(k, "nofile_soft"))    { bad = rx_ll(v, &x) || x < 0; if (!bad) g->nofile_soft = (uint64_t)x; }
             } else {
                 int *fd = !strcmp(k, "ctl") ? &g->fd_ctl : !strcmp(k, "notify") ? &g->fd_notify :
@@ -482,10 +485,14 @@ out:
  * refuse the same things: a duplicate name, a running service with no .svc
  * (it would be lost), and the reload integrity rule (a .svc changed since
  * boot waits for the next boot: loaded from the handed-on text it compares
- * equal, without one it is refused). Returns 0 or -1 with err. */
+ * equal, without one it is refused). With a service kept on its old text the
+ * rest of the old config stays too, so then a stopped one may not be gone
+ * either. Returns 0 or -1 with err. */
 static inline int reexec_compare(const reexec_svc_t *b, int nb,
                                  const service_t *loaded, int nl,
                                  char *err, size_t errsz) {
+    int kept = 0;
+    for (int i = 0; i < nl; i++) kept |= loaded[i].src_kept;
     for (int i = 0; i < nb; i++) {
         int j;
         for (j = 0; j < i; j++)
@@ -500,6 +507,11 @@ static inline int reexec_compare(const reexec_svc_t *b, int nb,
                 snprintf(err, errsz, "'%.63s' is running (pid %d) but has no .svc on disk; "
                          "run schema-ctl reload --evict first", b[i].name,
                          (int)(b[i].rt.child_pid > 0 ? b[i].rt.child_pid : b[i].rt.failsafe_pid));
+                return -1;
+            }
+            if (kept) {
+                snprintf(err, errsz, "'%.63s' has no .svc on disk and another .svc has changed; a changed .svc "
+                         "takes effect at next boot, so re-exec is refused", b[i].name);
                 return -1;
             }
             continue;
