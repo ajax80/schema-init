@@ -4671,17 +4671,18 @@ static void reexec_close_strays(const int *keep, int nkeep) {
 /* "; 2 keep their old settings until the next boot: a b; 1 new waits too", or "" */
 static void reexec_kept_note(char *out, size_t sz) {
     char names[160] = "";
-    int n = 0;
+    int n = 0, cut = 0;
     size_t o = 0;
     for (int i = 0; i < svc_count; i++) {
         if (!services[i].src_kept) continue;
         n++;
         size_t l = strlen(services[i].name);
-        if (o + l + 6 < sizeof names)
-            o += (size_t)snprintf(names + o, sizeof names - o, " %s", services[i].name);
-        else if (o && names[o - 1] != '.')
-            o += (size_t)snprintf(names + o, sizeof names - o, " ...");
+        if (o + l + 6 >= sizeof names) { cut = 1; continue; }
+        names[o++] = ' ';
+        memcpy(names + o, services[i].name, l + 1);
+        o += l;
     }
+    if (cut) strcat(names, " ...");
     out[0] = '\0';
     if (n) snprintf(out, sz, "; %d keep%s old settings until %s:%s", n, n == 1 ? "s its" : " their",
                     engine_reload_integrity ? "the next boot" : "the next reload", names);
