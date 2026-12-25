@@ -58,11 +58,13 @@ def check_verify():
 def check_failed():
     rc, out, err = run("schema-ctl", "status", "--kv")
     kv = dict(re.findall(r"^([^=\n]+)=(.*)$", out, re.M))
-    if rc or "services_count" not in kv:
-        say("WARN", "cannot read the services from PID 1: " + (err.strip() or "unexpected output"))
+    flags = {k[8:-7]: v for k, v in kv.items() if k.startswith("service.") and k.endswith(".failed")}
+    # a reply cut short must not read as "nothing failed"
+    if rc or kv.get("services_count") != str(len(flags)) or not set(flags.values()) <= {"0", "1"}:
+        say("WARN", "cannot read the services from PID 1: " + (err.strip() or "incomplete or unexpected output"))
         return
     # PID 1 decides: a stopped or waiting service is not a failed one
-    failed = [k[8:-7] for k in kv if k.startswith("service.") and k.endswith(".failed") and kv[k] == "1"]
+    failed = [n for n, v in flags.items() if v == "1"]
     if failed:
         why = lambda n, f: kv.get("service.%s.%s" % (n, f), "?")
         say("WARN", "services failed on this boot: %d; `schema-ctl log NAME` may show why" % len(failed),
