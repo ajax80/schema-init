@@ -43,15 +43,7 @@ def gib(n):
     return "%.1fG" % (n / G)
 
 
-def check_system(n):
-    rel = dict(re.findall(r'^(\w+)="?([^"\n]*)', read("/etc/os-release") or "", re.M))
-    if rel.get("ID") != "fedora" or rel.get("VERSION_ID") != str(n - 1):
-        say("FAIL", "this is %s %s; Fedora %d is reached from Fedora %d, one release at a time"
-            % (rel.get("ID", "?"), rel.get("VERSION_ID", "?"), n, n - 1))
-    else:
-        say("PASS", "running Fedora %d" % (n - 1))
-    if (read("/proc/1/comm") or "").strip() != "schema-init":
-        say("FAIL", "PID 1 is not schema-init; use plain `dnf system-upgrade` on this boot")
+def check_verify():
     rc, out, err = run("schema-ctl", "verify", "--quiet")
     lines = [ln for ln in (out + err).splitlines() if ln.strip()][:12]
     if rc == 0:
@@ -61,6 +53,35 @@ def check_system(n):
     else:
         say("FAIL", "schema-ctl verify is not clean (exit %d); fix it or accept the changes first" % rc,
             *lines)
+
+
+def check_failed():
+    rc, out, err = run("schema-ctl", "status", "--kv")
+    kv = dict(re.findall(r"^([^=\n]+)=(.*)$", out, re.M))
+    if rc or "services_count" not in kv:
+        say("WARN", "cannot read the services from PID 1: " + (err.strip() or "unexpected output"))
+        return
+    # PID 1 decides: a stopped or waiting service is not a failed one
+    failed = [k[8:-7] for k in kv if k.startswith("service.") and k.endswith(".failed") and kv[k] == "1"]
+    if failed:
+        why = lambda n, f: kv.get("service.%s.%s" % (n, f), "?")
+        say("WARN", "services failed on this boot: %d; `schema-ctl log NAME` may show why" % len(failed),
+            *["%s: %s" % (n, why(n, "last_exit") if why(n, "excise_reason") == "none" else why(n, "excise_reason"))
+              for n in failed])
+    else:
+        say("PASS", "no service has failed on this boot")
+
+
+def check_system(n):
+    rel = dict(re.findall(r'^(\w+)="?([^"\n]*)', read("/etc/os-release") or "", re.M))
+    if rel.get("ID") != "fedora" or rel.get("VERSION_ID") != str(n - 1):
+        say("FAIL", "this is %s %s; Fedora %d is reached from Fedora %d, one release at a time"
+            % (rel.get("ID", "?"), rel.get("VERSION_ID", "?"), n, n - 1))
+    else:
+        say("PASS", "running Fedora %d" % (n - 1))
+    if (read("/proc/1/comm") or "").strip() != "schema-init":
+        say("FAIL", "PID 1 is not schema-init; use plain `dnf system-upgrade` on this boot")
+    check_verify()
 
 
 def check_staged(target=None):
@@ -630,6 +651,7 @@ def stage(a):
     if not backup.exists():
         write(backup, grubenv.read_bytes())
     print(f"The next boot installs Fedora {a.n}. Don't power off.")
+    print("Afterwards, schema-upgrade status shows how it went.")
     stamp = name.split("-")[3]
     print(f"If confirmation fails, a restart can boot {name}. /home returns to its contents at {stamp[:2]}:{stamp[2:4]}.")
     print("Later files remain on disk but will not appear there.")
@@ -764,6 +786,8 @@ def recover(a, volume):
         settings = dict(os.environ, SCHEMA_UPGRADE_DIR=str(directory), SCHEMA_OS_RELEASE=str(base / "etc/os-release"),
                         SCHEMA_DNF5_STATE=str(offline / "offline-transaction-state.toml"))
         print(subprocess.check_output([verdict], env=settings, text=True).strip())
+        check_failed()
+        check_verify()
     if local["phase"] in ("finished", "rolled-back", "cancelled"):
         require(status or (local["phase"] == "finished" and a.finish) or
                 (local["phase"] == "rolled-back" and a.for_good), "run already closed")
