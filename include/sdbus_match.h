@@ -45,6 +45,11 @@ static inline int sdbus__argn_key(const char *k, size_t klen) {
     return i == klen || (klen - i == 4 && !strncmp(k + i, "path", 4));
 }
 
+/* the whitespace dbus-daemon skips around a key; no \v or \f */
+static inline int sdbus__rule_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
 /* parse "key='value',key='value'" into r; returns 0 ok, -1 malformed. strict
    refuses keys the spec doesn't define (AddMatch); a restored rule, which an
    older broker accepted, isn't strict. */
@@ -52,12 +57,13 @@ static inline int sdbus__parse_rule(const char *rule, sdbus_match_rule *r, int s
     memset(r, 0, sizeof *r);
     const char *p = rule;
     while (*p) {
-        while (*p == ' ' || *p == ',') p++;
+        while (sdbus__rule_space(*p) || *p == ',') p++;
         if (!*p) break;
         const char *k = p;
-        while (*p && *p != '=' && *p != ',') p++;
-        if (*p != '=') { sdbus__rule_clear(r); return -1; }
+        while (*p && *p != '=' && *p != ',' && !sdbus__rule_space(*p)) p++;
         size_t klen = (size_t)(p - k);
+        while (sdbus__rule_space(*p)) p++;
+        if (*p != '=') { sdbus__rule_clear(r); return -1; }
         p++;                                   /* skip '=' */
         if (*p != '\'') { sdbus__rule_clear(r); return -1; }
         p++;                                   /* skip opening quote */

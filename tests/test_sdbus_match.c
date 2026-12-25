@@ -37,6 +37,18 @@ int main(void) {
     assert(sdbus_match_signal(m2, "i", "M", "/org/example", "s", NULL, 0, NULL) == 1);
     assert(sdbus_match_signal(m2, "i", "M", "/org/other", "s", NULL, 0, NULL) == 0);
 
+    /* PipeWire's portal module indents its rule with tabs; dbus-daemon takes them */
+    sdbus_matchset *mw = sdbus_match_new();
+    assert(sdbus_match_add(mw, "type='signal',\t\t\t   sender='org.freedesktop.DBus',\t\t\t   interface='org.freedesktop.DBus',"
+                               "\t\t\t   member='NameOwnerChanged',\t\t\t   arg0='org.freedesktop.portal.Desktop'") == 0);
+    assert(!strcmp(mw->rules[0].member, "NameOwnerChanged"));
+    assert(!strcmp(mw->rules[0].arg0, "org.freedesktop.portal.Desktop"));
+    assert(sdbus_match_add(mw, "\ttype \t='signal',\r\n member='A',\t") == 0);
+    assert(!strcmp(mw->rules[1].type, "signal") && !strcmp(mw->rules[1].member, "A"));
+    assert(sdbus_match_add(mw, "type='signal',\vmember='A'") == -1);
+    assert(sdbus_match_add(mw, "type\t") == -1);
+    sdbus_match_free(mw);
+
     /* malformed rules -> -1 */
     sdbus_matchset *m3 = sdbus_match_new();
     assert(sdbus_match_add(m3, "type signal") == -1);          /* no '=' */
