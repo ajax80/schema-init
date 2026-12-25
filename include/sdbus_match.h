@@ -60,10 +60,11 @@ static inline int sdbus__parse_rule(const char *rule, sdbus_match_rule *r, int s
         while (sdbus__rule_space(*p) || *p == ',') p++;
         if (!*p) break;
         const char *k = p;
-        while (*p && *p != '=' && *p != ',' && !sdbus__rule_space(*p)) p++;
-        size_t klen = (size_t)(p - k);
-        while (sdbus__rule_space(*p)) p++;
+        while (*p && *p != '=' && *p != ',') p++;
         if (*p != '=') { sdbus__rule_clear(r); return -1; }
+        size_t klen = (size_t)(p - k);
+        /* trim, don't stop at whitespace: a restored rule may have some inside an unknown key */
+        while (klen && sdbus__rule_space(k[klen - 1])) klen--;
         p++;                                   /* skip '=' */
         if (*p != '\'') { sdbus__rule_clear(r); return -1; }
         p++;                                   /* skip opening quote */

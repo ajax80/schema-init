@@ -47,6 +47,9 @@ int main(void) {
     assert(!strcmp(mw->rules[1].type, "signal") && !strcmp(mw->rules[1].member, "A"));
     assert(sdbus_match_add(mw, "type='signal',\vmember='A'") == -1);
     assert(sdbus_match_add(mw, "type\t") == -1);
+    /* whitespace inside a key: refused, but a rule an older broker took still restores */
+    assert(sdbus_match_add(mw, "foo bar='x',member='M'") == -1);
+    assert(sdbus__match_append(mw, "foo bar='x',member='M'", 0) == 0 && !strcmp(mw->rules[2].member, "M"));
     sdbus_match_free(mw);
 
     /* malformed rules -> -1 */
