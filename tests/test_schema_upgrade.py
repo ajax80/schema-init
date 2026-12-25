@@ -538,9 +538,11 @@ esac""")
     b.put("/kv", kv % (0, 0))
     out = stage("status", success=True)
     assert "no service has failed" in out and "verify: nothing failing" in out, out
-    b.put("/kv", "")
-    out = stage("status", success=True)
-    assert "cannot read the services" in out and "no service has failed" not in out, out
+    full = kv % (0, 0)
+    for bad in ("", full[:full.index("service.d.state")], full[:-2], full.replace("d.failed=0", "d.failed=?")):
+        b.put("/kv", bad)
+        out = stage("status", success=True)
+        assert "cannot read the services" in out and "no service has failed" not in out, out
     assert "failed" in stage("status", success=True)
     assert state.read_bytes() == before and not (root / "writes").exists()
     decide("--retry", success=False)
