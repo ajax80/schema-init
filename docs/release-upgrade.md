@@ -56,8 +56,10 @@ transaction stays on disk. If the offline state file is empty, check
 
 ## After a restart
 
-Run `schema-upgrade status` to check the evidence again. It cannot confirm the
-upgrade. Automatic confirmation requires the expected transaction, release,
+Run `schema-upgrade status` to check the evidence again. It also lists services
+that failed on this boot and what `schema-ctl verify` finds. Neither affects the
+confirmation, so look even if the desktop came up. The command cannot confirm
+the upgrade. Automatic confirmation requires the expected transaction, release,
 kernel and a working desktop. Check tty1 or the desktop notice if confirmation
 fails. If the desktop times out, the notice is repeated on a fresh text console,
 once per boot. It is not switched to while a session that died, with no display

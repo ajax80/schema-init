@@ -524,6 +524,23 @@ esac""")
         assert not (root / "writes").exists() and before == state.read_bytes(), damage
     env = recovery()
     before = state.read_bytes()
+    kv = ("services_count=3\nservice.a.b.state=EXCISED\nservice.a.b.last_exit=exit 1\nservice.a.b.excise_reason=start-timeout\n"
+          "service.a.b.failed=%d\nservice.off.state=EXCISED\nservice.off.excise_reason=none\nservice.off.failed=0\n"
+          "service.d.state=DORMANT\nservice.d.last_exit=signal 9\nservice.d.excise_reason=none\nservice.d.failed=%d\n")
+    ctl = 'case "$1" in status) cat "$R/kv";; verify) test ! -e "$R/unclean" || { echo "[CHANGE] fstab"; exit 2; };; esac'
+    b.stub("schema-ctl", ctl)
+    b.put("/kv", kv % (1, 1))
+    b.put("/unclean", "")
+    out = stage("status", success=True)
+    assert "failed on this boot: 2" in out and "a.b: start-timeout" in out and "d: signal 9" in out and "off:" not in out, out
+    assert "exit 2" in out and "[CHANGE] fstab" in out and "--rollback" in out, out
+    (root / "unclean").unlink()
+    b.put("/kv", kv % (0, 0))
+    out = stage("status", success=True)
+    assert "no service has failed" in out and "verify: nothing failing" in out, out
+    b.put("/kv", "")
+    out = stage("status", success=True)
+    assert "cannot read the services" in out and "no service has failed" not in out, out
     assert "failed" in stage("status", success=True)
     assert state.read_bytes() == before and not (root / "writes").exists()
     decide("--retry", success=False)
