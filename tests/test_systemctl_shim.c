@@ -40,6 +40,13 @@ static void test_supported(void) {
 
 static char sandbox[256];
 
+/* time(NULL) differences count second boundaries, not elapsed time */
+static long long now_ms(void) {
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
 static void setup_sandbox(void) {
     /* the template runner refuses group-writable templates: Fedora's user
      * umask 0002 would make every test template one */
@@ -885,9 +892,9 @@ static void test_instance_run(void) {
     }
     close(pfd[1]);
     char drain[256];
-    time_t t0 = time(NULL);
+    long long t0 = now_ms();
     while (read(pfd[0], drain, sizeof drain) > 0) ;
-    assert(time(NULL) - t0 < 2);
+    assert(now_ms() - t0 < 2000);
     close(pfd[0]);
     assert(waitpid(nb, &bst, 0) == nb && WEXITSTATUS(bst) == 0);
 
@@ -926,11 +933,9 @@ static void test_instance_run(void) {
         _exit(run3("restart", "--no-block", "job@nb5"));
     }
     close(pfd[1]);
-    struct timespec m0, m1;
-    clock_gettime(CLOCK_MONOTONIC, &m0);
+    t0 = now_ms();
     while (read(pfd[0], drain, sizeof drain) > 0) ;
-    clock_gettime(CLOCK_MONOTONIC, &m1);
-    assert(m1.tv_sec - m0.tv_sec < 5);
+    assert(now_ms() - t0 < 5000);
     close(pfd[0]);
     assert(waitpid(nb, &bst, 0) == nb && WEXITSTATUS(bst) == 0);
     setenv("SCHEMA_INSTANCE_STOP_SEC", "5", 1);
@@ -1045,9 +1050,9 @@ static void test_instance_wants_stop(void) {
     int sp = 0;
     assert(f && fscanf(f, "%d", &sp) == 1 && sp > 1);
     fclose(f);
-    time_t t0 = time(NULL);
+    long long t0 = now_ms();
     assert(run("stop", "job@s") == 0);
-    assert(time(NULL) - t0 < 5);
+    assert(now_ms() - t0 < 5000);
     assert(kill(sp, 0) != 0);
     usleep(200000);
     assert(!slurp_has(mark, "post"));
@@ -1067,9 +1072,9 @@ static void test_instance_wants_stop(void) {
     if (bg == 0) _exit(run("start", "job@b"));
     snprintf(p, sizeof p, "%s/job@b.service.pid", rdir);
     for (tries = 0; tries < 100 && access(p, F_OK) != 0; tries++) usleep(20000);
-    t0 = time(NULL);
+    t0 = now_ms();
     assert(run("stop", "job@b") == 0);
-    assert(time(NULL) - t0 < 5);
+    assert(now_ms() - t0 < 5000);
     assert(waitpid(bg, &st, 0) == bg && WIFEXITED(st) && WEXITSTATUS(st) == 1);
 
     /* a template others can write is refused: its commands run as root */
@@ -1124,9 +1129,9 @@ static void test_instance_wants_stop(void) {
     f = fopen(pidf, "r");
     assert(f && fscanf(f, "%d", &sp) == 1 && sp > 1);
     fclose(f);
-    t0 = time(NULL);
+    t0 = now_ms();
     assert(run3("stop", "--no-block", "job@t") == 0);
-    assert(time(NULL) - t0 < 1);
+    assert(now_ms() - t0 < 1000);
     for (tries = 0; tries < 150 && kill(sp, 0) == 0; tries++) usleep(20000);
     assert(kill(sp, 0) != 0);
     unsetenv("SCHEMA_INSTANCE_STOP_SEC");
@@ -1138,7 +1143,11 @@ static void test_instance_wants_stop(void) {
          "ExecStart=/bin/sh -c 'echo $$$$ > %s; exec sleep 30'\n", pidf);
     bg = fork();
     assert(bg >= 0);
-    if (bg == 0) _exit(run("start", "job@c"));
+    if (bg == 0) {
+        /* a suite started with & inherits SIGINT ignored */
+        signal(SIGINT, SIG_DFL);
+        _exit(run("start", "job@c"));
+    }
     for (tries = 0; tries < 100 && !slurp_has(pidf, "\n"); tries++) usleep(20000);
     f = fopen(pidf, "r");
     assert(f && fscanf(f, "%d", &sp) == 1 && sp > 1);
