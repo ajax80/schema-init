@@ -72,9 +72,14 @@ record() {
 } 2>/dev/null
 # a sha256, not cut short
 whole() { [ ${#1} = 64 ] && case "$1" in *[!0-9a-f]*) false ;; esac; }
+# booting on: their own services mount them, and would fail on a mounted one. Only
+# with no updater running: it would go on under the mountpoint
+mounted=
+unmount_boot() { for m in $mounted; do ${SCHEMA_SYSUPD_UMOUNT:-umount} "$m"; done; }
 # the link goes and the boot carries on, without a reboot
 boot_on() {
     say "$1"
+    unmount_boot
     rm -f "$LINK"
     [ -L "$LINK" ] && exit 1
     exit 0
@@ -110,34 +115,44 @@ select_upgrade_kernel() {
     say "next boot uses $entry"
 }
 
-# system-update.svc orders after the stock mount services only. A box that mounts
-# /boot some other way has that held, and a new kernel would land out of sight
-# under the mountpoint (Optiplex, 2026-12-25)
-mounted=
+# A box that mounts /boot by its own service has that held here, and a new kernel
+# would land out of sight under the mountpoint (Optiplex, 2026-12-25). fstab's
+# options don't matter: whatever kept /boot away, nothing may be installed without it
+mnt() { ${SCHEMA_SYSUPD_MOUNTPOINT:-mountpoint -q} "$1"; }
 mount_boot() {
-    while read -r mnt opts; do
-        [ -n "$mnt" ] || continue
-        ${SCHEMA_SYSUPD_MOUNTPOINT:-mountpoint -q} "$mnt" && continue
-        case ",$opts," in *,x-systemd.automount,*) ;; *,noauto,*) continue ;; esac
-        # its device may still be on the way
-        n=0
-        until ${SCHEMA_SYSUPD_MOUNT:-mount} "$mnt"; do
-            n=$((n+1))
-            [ $n -lt "${SCHEMA_SYSUPD_MOUNT_WAIT:-30}" ] && { sleep 1; continue; }
-            case ",$opts," in *,nofail,*|*,noauto,*) continue 2 ;; esac
-            # an old fstab line for a /boot that is part of / now
-            [ "$mnt" = /boot ] && [ -e "${SCHEMA_SYSUPD_BOOT:-/boot}/vmlinuz-$(uname -r)" ] && continue 2
-            return 1
-        done
-        mounted="$mnt $mounted"
-    done <<EOF
-$(awk '$1 !~ /^#/ && ($2 == "/boot" || $2 == "/boot/efi" || $2 == "/efi") { print $2, $4 }' "${SCHEMA_FSTAB:-/etc/fstab}" 2>/dev/null | sort)
-EOF
+    boot=${SCHEMA_SYSUPD_BOOT:-/boot}
+    # nofail: no rescue shell in an unattended update. The /tmp line keeps tmp.mount out of it
+    rows=$(awk '$1 !~ /^#/ && NF >= 3 {
+        t = $2; if (t != "/") sub(/\/+$/, "", t)
+        if (t != "/boot" && t != "/boot/efi" && t != "/efi") next
+        o = "," (NF >= 4 ? $4 : "defaults") ","; gsub(/,noauto,/, ",", o); gsub(/^,|,$/, "", o)
+        print $1, t, $3, (o == "" ? "" : o ",") "nofail,x-systemd.device-timeout=30", 0, (NF >= 6 ? $6 : 0)
+    }' "${SCHEMA_FSTAB:-/etc/fstab}" 2>/dev/null)
+    missing=
+    for m in /boot /boot/efi /efi; do
+        case "$rows" in *" $m "*) mnt "$m" || missing="$missing $m" ;; esac
+    done
+    if [ -n "$missing" ] && f=$(mktemp "${SCHEMA_RUN:-/run}/schema-update-fstab.XXXXXX"); then
+        printf '%s\nnone /tmp none noauto 0 0\n' "$rows" > "$f"
+        SCHEMA_FSTAB=$f ${SCHEMA_SYSUPD_MOUNT:-"${0%/*}/schema-mount-fstab"}
+        rm -f "$f"
+    fi
+    why=
+    for m in $missing; do
+        if mnt "$m"; then mounted="$m $mounted"
+        elif [ "$m" = /boot ]; then why="/boot is in fstab but cannot be mounted"
+        else say "$m is in fstab but cannot be mounted; a bootloader update will not reach it"; fi
+    done
+    [ -z "$why" ] || return 1
+    # mounted by a service alone: an empty directory is a mountpoint
+    if ! mnt /boot && [ -d "$boot" ] &&
+        [ -z "$(find "$boot" -mindepth 1 -maxdepth 1 ! -name efi ! -name lost+found 2>/dev/null)" ]; then
+        why="/boot is empty and not mounted"; return 1
+    fi
 }
-# booting on: their own services mount them, and would fail on a mounted one
-unmount_boot() { for m in $mounted; do ${SCHEMA_SYSUPD_UMOUNT:-umount} "$m"; done; }
-trap unmount_boot EXIT
-mount_boot || boot_on "$mnt is in fstab but cannot be mounted; nothing installed. Mount it, then stage the update again"
+case "${target%/}" in */PackageKit/prepared-update|*/PackageKit/prepared-upgrade|*/libdnf5/offline)
+    mount_boot || boot_on "$why; nothing installed. Correct that (and its line in /etc/fstab), then stage the update again" ;;
+esac
 
 # read before running: both updaters may delete their state when done
 after=reboot
@@ -232,15 +247,15 @@ rm -f "$LINK"
 if [ -L "$LINK" ]; then
     say "could not remove $LINK; not rebooting into the same update again, booting on"
     unsplash
+    unmount_boot
     exit 1
 fi
 if [ "$upgrade" = skip ]; then say "${after}ing"
 elif [ "$rc" = 0 ]; then say "updates installed; ${after}ing"
 else say "update failed (exit $rc); ${after}ing"; fi
 if [ "$after" = poweroff ]; then ${SCHEMA_POWEROFF:-poweroff}; else ${SCHEMA_REBOOT:-reboot}; fi ||
-    { say "could not $after; booting on"; unsplash; exit 1; }
+    { say "could not $after; booting on"; unsplash; unmount_boot; exit 1; }
 # that only asks PID 1 and returns: exiting now would finish this oneshot and
 # start the desktop ordered after it while the box shuts down
-trap - EXIT
 eval "${SCHEMA_SYSUPD_HOLD:-exec sleep infinity}"
 exit "$rc"
