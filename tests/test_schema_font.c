@@ -41,6 +41,7 @@ int main(void) {
             if (!schema_font_has(cp)) { fprintf(stderr, "font alphabet U+%04X has no glyph\n", cp); return 1; }
         }
     for (uint32_t c = 0x20; c <= 0x7e; c++) assert(schema_font_has(c));
+    assert(schema_font_has(0x2014)); /* PID 1's own messages are full of em dashes */
     for (uint32_t c = 0xa0; c <= 0xff; c++) assert(schema_font_has(c));
 
     v = ab_strings(&rail_ascii_ab, &n);

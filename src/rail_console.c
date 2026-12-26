@@ -77,6 +77,14 @@ rc_font_result_t rc_font_load(int fd) {
     return bad ? RC_FONT_FAILED_UNRESTORED : RC_FONT_FAILED_RESTORED;
 }
 
+int rc_font_has(int fd, unsigned short cp) {
+    struct unimapdesc map = { .entry_ct = sizeof saved_map / sizeof *saved_map, .entries = saved_map };
+    if (xioctl(fd, GIO_UNIMAP, &map) < 0) return 0;
+    for (unsigned i = 0; i < map.entry_ct; i++)
+        if (saved_map[i].unicode == cp) return 1;
+    return 0;
+}
+
 /* the purples lean blue-violet, the blues deeper: Jonathan picked it live 2026-11-20 */
 const unsigned char rc_schema_palette[48] = {
     0x07, 0x06, 0x0b,  0xff, 0x4d, 0x5e,  0x3d, 0xdc, 0x84,  0xff, 0xd2, 0x3f,
