@@ -298,7 +298,10 @@ def check_offline_reboot():
         say("PASS", "dnf can ask for the offline reboot")
         return
     svc = "/etc/schema-init/services/schema-systemd1.svc"
-    fix = ["`schema-ctl log schema-systemd1` may show why"] if os.path.exists(ROOT + svc) else [
+    # it may run under another name (%posttrans looks for the same line); a second copy would fight it
+    runs = [os.path.basename(f)[:-4] for f in sorted(glob.glob(ROOT + "/etc/schema-init/services/*.svc"))
+            if re.search(r"^exec=.*/schema-systemd1(\.py)?$", read(f[len(ROOT):]) or "", re.M)]
+    fix = ["`schema-ctl log %s` may show why" % runs[0]] if runs else [
         "cp /usr/share/schema-init/schema-systemd1.svc " + svc,
         "schema-ctl add %s && schema-ctl verify --accept" % svc,
         "it needs python3-dbus and python3-gobject-base"]
@@ -662,6 +665,9 @@ def stage(a):
         require(not counts["FAIL"], "insufficient snapshot space")
         snapshot(s)
         save(s, phase="arming")
+    # again: a resumed run is past check(), and the shim may have died since
+    check_offline_reboot()
+    require(not counts["FAIL"], "nothing was armed; fix this, then run this command again")
     name = s["name"]
     require(not os.path.lexists(link), "offline reboot already scheduled; let the update finish before resuming")
     fallback, counter = guard()

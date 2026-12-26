@@ -143,7 +143,11 @@ check("akmods to rebuild", lambda b: b.stub("rpm", 'case "$*" in *akmod*) echo a
 nobus = lambda b: b.stub("busctl", "echo 'Call failed: name has no owner' >&2; exit 1")
 check("dnf cannot ask for the offline reboot: no service", nobus, 1, "cp /usr/share/schema-init/schema-systemd1.svc")
 check("dnf cannot ask for the offline reboot: service there", lambda b: (nobus(b),
-      b.put("/etc/schema-init/services/schema-systemd1.svc", "name=schema-systemd1\n")), 1, "schema-ctl log schema-systemd1")
+      b.put("/etc/schema-init/services/schema-systemd1.svc", "name=schema-systemd1\nexec=/usr/local/bin/schema-systemd1.py\n")), 1,
+      "schema-ctl log schema-systemd1", absent="cp /usr")
+check("dnf cannot ask for the offline reboot: runs under another name", lambda b: (nobus(b),
+      b.put("/etc/schema-init/services/mine.svc", "name=mine\nexec=/usr/local/bin/schema-systemd1.py\n")), 1,
+      "schema-ctl log mine", absent="cp /usr")
 check("truncated grubenv", lambda b: b.put("/boot/grub2/grubenv", ""), 1, "damaged")
 check("new python", lambda b: b.stub("rpm", 'case "$*" in *akmod*) ;; *) printf 3.14.2 ;; esac'), 0, "python goes 3.14 -> 3.15")
 
@@ -288,6 +292,11 @@ try:
     b.put("/wrong", "1")
     stage("46", answers="y\n")
     (root / "wrong").unlink()
+    # a run resumed here has its preflight behind it: still nothing is armed without the shim
+    b.stub("busctl", "exit 1")
+    assert "does not answer" in stage("46", answers="y\n")
+    assert "arm --id" not in (root / "calls").read_text() and not (root / "env").exists()
+    b.stub("busctl", "exit 0")
     b.put("/cut-arm", "")
     stage("46", answers="y\n")
     (root / "cut-arm").unlink()

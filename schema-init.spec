@@ -594,6 +594,7 @@ if [ -f "$svcd/dbus.svc" ]; then
        ! grep -qsE '^exec=.*/schema-systemd1(\.py)?$' "$svcd"/*.svc &&
        cp %{_datadir}/%{name}/schema-systemd1.svc "$svcd/schema-systemd1.svc"; then
         touch "$st/rail-systemd1-added"
+        echo "schema-init: added schema-systemd1 (org.freedesktop.systemd1, for dnf's offline updates); delete its .svc to go without, it is not added again"
         if [ "$(cat /proc/1/comm 2>/dev/null)" = schema-init ] && [ /proc/1/root -ef / ] && [ -S /run/schema-init.sock ]; then
             %{_bindir}/schema-ctl add "$svcd/schema-systemd1.svc" >/dev/null ||
                 echo "schema-init: org.freedesktop.systemd1 (schema-systemd1) starts at next boot"
