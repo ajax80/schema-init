@@ -60,5 +60,9 @@ check("no dbus.svc: not added", run(mk("sysprep.svc"))[0] is False)
 check("python deps missing: not added", run(mk("sysprep.svc", "dbus.svc"), pyok=False)[0] is False)
 check("already runs the shim under another name: not added",
       run(mk("sysprep.svc", "dbus.svc", other="exec=/usr/local/bin/schema-systemd1.py\n"))[0] is False)
-check("not a schema rail (no sysprep.svc): untouched", run(mk("dbus.svc")) == (False, False))
+# Optiplex, 2026-12-25: migrated by hand, so no sysprep.svc; dnf5 offline reboot failed there
+if pyok:
+    check("hand-migrated rail (no sysprep.svc): added, marked", run(mk("dbus.svc")) == (True, True))
+check("hand-migrated rail that has it: marked", run(mk("dbus.svc", "schema-systemd1.svc")) == (True, True))
+check("no rail: untouched", run(mk()) == (False, False))
 print("PASS" if all(res) else "FAIL"); sys.exit(0 if all(res) else 1)

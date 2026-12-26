@@ -582,16 +582,19 @@ fi
 # org.freedesktop.systemd1, so dnf5 offline reboot fails (#694). Add it once:
 # the marker keeps a deleted copy deleted. Only beside a dbus.svc, with the
 # shim's Python modules importable, and when nothing already runs the shim.
+# Not gated on sysprep.svc like the blocks above: a rail migrated by hand has
+# none and needs the shim just as much.
 svcd=%{_sysconfdir}/schema-init/services
 st=%{_sharedstatedir}/schema-init
-if [ -f "$svcd/sysprep.svc" ]; then
+if [ -f "$svcd/dbus.svc" ]; then
     mkdir -p "$st"
     [ -e "$svcd/schema-systemd1.svc" ] && touch "$st/rail-systemd1-added"
-    if [ ! -e "$st/rail-systemd1-added" ] && [ -f "$svcd/dbus.svc" ] &&
+    if [ ! -e "$st/rail-systemd1-added" ] &&
        python3 -c 'import dbus, dbus.service; from gi.repository import GLib' 2>/dev/null &&
        ! grep -qsE '^exec=.*/schema-systemd1(\.py)?$' "$svcd"/*.svc &&
        cp %{_datadir}/%{name}/schema-systemd1.svc "$svcd/schema-systemd1.svc"; then
         touch "$st/rail-systemd1-added"
+        echo "schema-init: added schema-systemd1 (org.freedesktop.systemd1, for dnf's offline updates); delete its .svc to go without, it is not added again"
         if [ "$(cat /proc/1/comm 2>/dev/null)" = schema-init ] && [ /proc/1/root -ef / ] && [ -S /run/schema-init.sock ]; then
             %{_bindir}/schema-ctl add "$svcd/schema-systemd1.svc" >/dev/null ||
                 echo "schema-init: org.freedesktop.systemd1 (schema-systemd1) starts at next boot"
