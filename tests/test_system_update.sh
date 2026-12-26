@@ -22,11 +22,28 @@ printf '#!/bin/sh\n[ "$1" = --ping ] && { [ -e "%s/ply.up" ]; exit; }\necho "ply
 chmod +x "$T/bin"/*
 echo "root=/dev/x quiet" > "$T/cmdline"
 PLY=$T/nobin
+# $T/mnt lists what is mounted; the mount stub stands in for schema-mount-fstab, STUB_NOMOUNT names what fails
+: > "$T/mnt"; : > "$T/fstab"
+cat > "$T/mount" <<EOF
+#!/bin/sh
+cp "\$SCHEMA_FSTAB" "$T/given"
+while read -r _ m _ o _; do
+    case ",\$o," in *,noauto,*) continue ;; esac
+    grep -qx "\$m" "$T/mnt" && continue
+    [ "\$m" != "\$STUB_NOMOUNT" ] || continue
+    echo "mount \$m" >> "$T/calls"; echo "\$m" >> "$T/mnt"
+done < "\$SCHEMA_FSTAB"
+EOF
+printf '#!/bin/sh\necho "umount $1" >> "%s/calls"\ngrep -vx "$1" "%s/mnt" > "%s/mnt.new"; mv "%s/mnt.new" "%s/mnt"\n' "$T" "$T" "$T" "$T" "$T" > "$T/umount"
+printf '#!/bin/sh\ngrep -qx "$1" "%s/mnt"\n' "$T" > "$T/mountpoint"
+chmod +x "$T/mount" "$T/umount" "$T/mountpoint"
 run() {
     : > "$T/calls"
     SCHEMA_SYSUPD_LINK="$T/system-update" SCHEMA_SYSUPD_CONSOLE="$T/console" \
     SCHEMA_SYSUPD_TTY="$T/tty" SCHEMA_SYSUPD_PLYMOUTH="$PLY" SCHEMA_SYSUPD_CMDLINE="$T/cmdline" \
     SCHEMA_PK_OFFLINE="$T/pk" SCHEMA_PK_ACTION="$T/action" SCHEMA_PK_RESULTS="$T/results" SCHEMA_DNF5="$T/dnf5" \
+    SCHEMA_FSTAB="$T/fstab" SCHEMA_SYSUPD_BOOT="$T/boot" SCHEMA_RUN="$T" SCHEMA_SYSUPD_MOUNT="$T/mount" \
+    SCHEMA_SYSUPD_UMOUNT="$T/umount" SCHEMA_SYSUPD_MOUNTPOINT="$T/mountpoint" \
     SCHEMA_DNF5_STATE="$T/libdnf5/offline/offline-transaction-state.toml" \
     SCHEMA_REBOOT="$T/reboot" SCHEMA_POWEROFF="$T/poweroff" SCHEMA_SYSUPD_HOLD="echo held >> $T/calls" \
         ${WRAP:-} sh scripts/schema-system-update > "$T/out" 2>&1 && rc=0 || rc=$?
@@ -40,6 +57,51 @@ run
 ok "PackageKit link: pk-offline-update runs, then reboot" '[ "$(cat "$T/calls")" = "$(printf "pk \nreboot \nheld")" ]'
 ok "link removed so the next boot is normal" '[ ! -e "$T/system-update" ] && [ ! -L "$T/system-update" ]'
 ok "told the console" 'grep -q "do not power off" "$T/console"'
+
+# Optiplex, 2026-12-25: hand-made mount services are held in update mode, and a
+# Fedora upgrade wrote its kernel under the /boot mountpoint
+stage() { ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"; : > "$T/mnt"; }
+refused() { [ $rc = 0 ] && ! grep -q "^pk\|^reboot" "$T/calls" && [ ! -L "$T/system-update" ] && grep -q "nothing installed" "$T/console"; }
+printf 'UUID=c / btrfs defaults 0 0\nUUID=a /boot ext4 defaults 1 2\n#UUID=x /efi vfat defaults 0 0\nUUID=b /boot/efi vfat umask=0077 0 2\n' > "$T/fstab"
+stage; run
+ok "/boot and the ESP not mounted: mounted first" '[ "$(cat "$T/calls")" = "$(printf "mount /boot\nmount /boot/efi\npk \nreboot \nheld")" ]'
+ok "only they are given to the mount script, fsck pass kept, no rescue shell" '[ "$(grep -vc " /tmp " "$T/given")" = 2 ] && grep -q "^UUID=a /boot ext4 defaults,nofail,.* 0 2$" "$T/given"'
+stage; printf '/boot\n/boot/efi\n' > "$T/mnt"; run
+ok "already mounted: left alone" '! grep -q mount "$T/calls" && grep -q "^pk" "$T/calls"'
+: > "$T/console"; stage; STUB_NOMOUNT=/boot run
+ok "/boot can't be mounted: nothing installed, normal boot" refused
+ok "what was mounted goes again, for its own service" '[ "$(cat "$T/calls")" = "$(printf "mount /boot/efi\numount /boot/efi")" ]'
+stage; STUB_NOMOUNT=/boot/efi run
+ok "ESP can't be mounted (an old line, say): said, update runs" 'grep -q "^pk" "$T/calls" && grep -q "/boot/efi is in fstab" "$T/out"'
+printf 'UUID=a /boot/ ext4 noauto,nofail 0 0\n' > "$T/fstab"
+stage; run
+ok "/boot/ with noauto: mounted all the same" '[ "$(head -2 "$T/calls")" = "$(printf "mount /boot\npk ")" ]'
+: > "$T/console"; stage; STUB_NOMOUNT=/boot run
+ok "nofail does not let a kernel under the mountpoint" refused
+: > "$T/fstab"; mkdir -p "$T/boot/efi"
+: > "$T/console"; stage; run
+ok "no fstab line, /boot empty and not mounted: nothing installed" refused
+: > "$T/boot/vmlinuz-1"; stage; run
+ok "/boot part of /: update runs" 'grep -q "^pk" "$T/calls"'
+rm -r "$T/boot"
+: > "$T/fstab"
+if unshare -rm true 2>/dev/null && [ -d /boot ] && command -v findmnt >/dev/null; then
+    mkdir -p "$T/realboot"; : > "$T/realboot/seen"
+    echo "$T/realboot /boot none bind 0 0" > "$T/real"
+    printf '#!/bin/sh\n[ -e /boot/seen ] && echo saw-boot >> "%s/calls"\n' "$T" > "$T/pkreal"; chmod +x "$T/pkreal"
+    cat > "$T/ns" <<EOF
+mount --make-rprivate /
+while mountpoint -q /boot; do umount -l /boot || exit 9; done
+: > "$T/calls"
+SCHEMA_SYSUPD_LINK="$T/system-update" SCHEMA_SYSUPD_CONSOLE="$T/console" SCHEMA_SYSUPD_TTY="$T/tty" \
+SCHEMA_SYSUPD_PLYMOUTH="$T/nobin" SCHEMA_PK_OFFLINE="$T/pkreal" SCHEMA_PK_RESULTS="$T/results" SCHEMA_RUN="$T" \
+SCHEMA_FSTAB="$T/real" SCHEMA_REBOOT=false SCHEMA_SYSUPD_HOLD=: sh scripts/schema-system-update
+mountpoint -q /boot || echo unmounted >> "$T/calls"
+EOF
+    stage; unshare -rm sh "$T/ns" > "$T/out" 2>&1 && nsrc=0 || nsrc=$?
+    if [ $nsrc = 9 ]; then echo "  skip real mount script (/boot is locked here)"
+    else ok "real mount script: /boot is there for the updater, gone when booting on" '[ "$(cat "$T/calls")" = "$(printf "saw-boot\nunmounted")" ]'; fi
+fi
 
 ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
 echo power-off > "$T/action"
