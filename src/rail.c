@@ -124,7 +124,9 @@ size_t rail_fmt_banner(char *out, size_t sz, const char *word, const char *versi
     int halt = !strcmp(word, "HALT");
 
     out[0] = '\0';
-    put(&w, "\033[35m%s" RST " \033[95mS C H E M A\033[36m//\033[%sm", ab->banner_l, halt ? "91" : "92");
+    put(&w, "\033[35m%s" RST " ", ab->banner_l);
+    if (*ab->emblem) put(&w, "\033[34m%s" RST " ", ab->emblem);
+    put(&w, "\033[95mS C H E M A\033[36m//\033[%sm", halt ? "91" : "92");
     for (const char *c = word; *c; c++) put(&w, c[1] ? "%c " : "%c", *c);
     put(&w, RST " \033[35m%s" RST, ab->banner_r);
     if (version) {

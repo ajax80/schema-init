@@ -61,13 +61,13 @@ static void runtime_and_ascii(void) {
 
 static void banner_finish(void) {
     rail_fmt_banner(buf, sizeof buf, "INIT", "0.4.29", "blakbox", 67, 1);
-    EQ(buf, "\033[35m▓▒░\033[0m \033[95mS C H E M A\033[36m//\033[92mI N I T\033[0m \033[35m░▒▓\033[0m"
+    EQ(buf, "\033[35m▓▒░\033[0m \033[34m\xee\x80\x80\xee\x80\x81\xee\x80\x82\033[0m \033[95mS C H E M A\033[36m//\033[92mI N I T\033[0m \033[35m░▒▓\033[0m"
             "  \033[90mv0.4.29 · blakbox · 67 services\033[0m\n\033[35m┃\033[0m\n");
     rail_fmt_banner(buf, sizeof buf, "INIT", "v0.4.29-3-gabc", "blakbox", 1, 0);
     EQ(buf, "\033[35m==\033[0m \033[95mS C H E M A\033[36m//\033[92mI N I T\033[0m \033[35m==\033[0m"
             "  \033[90mv0.4.29-3-gabc - blakbox - 1 services\033[0m\n\033[35m|\033[0m\n");
     rail_fmt_banner(buf, sizeof buf, "HALT", NULL, NULL, 0, 1);
-    EQ(buf, "\033[35m▓▒░\033[0m \033[95mS C H E M A\033[36m//\033[91mH A L T\033[0m \033[35m░▒▓\033[0m\n");
+    EQ(buf, "\033[35m▓▒░\033[0m \033[34m\xee\x80\x80\xee\x80\x81\xee\x80\x82\033[0m \033[95mS C H E M A\033[36m//\033[91mH A L T\033[0m \033[35m░▒▓\033[0m\n");
 
     rail_counts_t c = { .online = 65, .friction = 1, .cut = 1 };
     rail_fmt_finish(buf, sizeof buf, &c, 2710, 0, 1);

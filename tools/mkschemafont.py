@@ -63,11 +63,46 @@ def square_outline():
     return g
 
 
-DRAWN = {0x254D: dash_heavy, 0x25C7: diamond_outline, 0x25A1: square_outline}
+# the airzdown emblem in front of the banner, one text row high: three cells side by side
+EMBLEM = [
+    '....................#.........',
+    '....................#.........',
+    '...................###........',
+    '.###..........###..###........',
+    '..###........###..#####.......',
+    '..###........###..#####.......',
+    '..####......###..#######......',
+    '...###......###..###.###......',
+    '...###########..####..###.....',
+    '....##########..###...###.....',
+    '....#########..####...####....',
+    '.....###..###..###.....###....',
+    '.....###.###..#############...',
+    '......######..#############...',
+    '......#####..###........####..',
+    '......#####..###.........###..',
+    '.......###..###..........####.',
+    '.......###..###...........###.',
+    '........#.....................',
+    '........#.....................',
+]
+
+
+def emblem(cell):
+    g = blank()
+    for y, row in enumerate(EMBLEM):
+        for x in range(W):
+            if row[cell * W + x] == '#':
+                setpx(g, x, y)
+    return g
+
+
+DRAWN = {0x254D: dash_heavy, 0x25C7: diamond_outline, 0x25A1: square_outline,
+         0xE000: lambda: emblem(0), 0xE001: lambda: emblem(1), 0xE002: lambda: emblem(2)}
 
 # what the rail emits beyond ASCII/Latin-1 (keep in step with rail_glyphs.h)
 RAIL = [0x2501, 0x2503, 0x2523, 0x2517, 0x254D, 0x25C6, 0x25C7, 0x25B2, 0x25A0, 0x25A1,
-        0x25BA, 0x2026, 0x2593, 0x2592, 0x2591]
+        0x25BA, 0x2026, 0x2593, 0x2592, 0x2591, 0xE000, 0xE001, 0xE002]
 LIGHT_BOX = [0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518, 0x251C, 0x2524, 0x252C, 0x2534, 0x253C]
 # filler up to 256, most useful first
 EXTRA = [0xFFFD, 0x2588, 0x2580, 0x2584, 0x258C, 0x2590, 0x25CF, 0x25CB, 0x2190, 0x2191, 0x2192,

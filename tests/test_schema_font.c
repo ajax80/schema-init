@@ -23,7 +23,7 @@ static const char *const *ab_strings(const struct rail_alphabet *a, int *n) {
     int k = 0;
     v[k++] = a->track_v; v[k++] = a->branch; v[k++] = a->branch_rt; v[k++] = a->finish;
     v[k++] = a->g_on; v[k++] = a->g_start; v[k++] = a->g_warn; v[k++] = a->g_cut; v[k++] = a->g_stop;
-    v[k++] = a->sep; v[k++] = a->trunc; v[k++] = a->banner_l; v[k++] = a->banner_r;
+    v[k++] = a->sep; v[k++] = a->trunc; v[k++] = a->banner_l; v[k++] = a->banner_r; v[k++] = a->emblem;
     *n = k;
     return v;
 }

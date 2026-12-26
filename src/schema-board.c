@@ -331,6 +331,7 @@ enum { STYLE_PLAIN = 0, STYLE_ASCII, STYLE_FONT };
 #define MAXLN  128
 
 static int style = STYLE_PLAIN;
+static int has_emblem; /* a VT keeps the font from boot: after an upgrade it may predate the emblem */
 static int scr_cols = 80, scr_rows = 24;
 
 /* Plain for pipes, --once and serial: vmtest and the recorder test read that. */
@@ -345,14 +346,18 @@ static int font_is_schema(int fd) {
         struct console_font_op f = { .op = KD_FONT_OP_GET, .width = 32, .height = 32, .charcount = 512 };
         return errno == EPERM && ioctl(fd, KDFONTOP, &f) == 0 && f.width == 10 && f.height == 20;
     }
-    for (unsigned i = 0; i < d.entry_ct; i++)
-        if (e[i].unicode == 0x254D) return 1;
-    return 0;
+    int found = 0;
+    for (unsigned i = 0; i < d.entry_ct; i++) {
+        if (e[i].unicode == 0x254D) found = 1;
+        if (e[i].unicode == 0xE000) has_emblem = 1;
+    }
+    return found;
 }
 
 static int board_style(int once) {
     const char *e = getenv("SCHEMA_BOARD_STYLE");
     int m = -1;
+    has_emblem = e != NULL;
     if (e) return !strcmp(e, "font") ? STYLE_FONT : !strcmp(e, "ascii") ? STYLE_ASCII : STYLE_PLAIN;
     if (once || ioctl(STDOUT_FILENO, KDGETMODE, &m) < 0 || m != KD_TEXT) return STYLE_PLAIN;
     return font_is_schema(STDOUT_FILENO) ? STYLE_FONT : STYLE_ASCII;
@@ -516,8 +521,9 @@ static void render_styled(const schema_shm_t *s) {
     nlines = 0;
 
     b = newline();
-    sput(&b, "\033[35m%s\033[0m \033[95mS C H E M A\033[36m//\033[92mB O A R D\033[0m \033[35m%s\033[0m  \033[90m",
-         ab->banner_l, ab->banner_r);
+    sput(&b, "\033[35m%s\033[0m ", ab->banner_l);
+    if (has_emblem && *ab->emblem) sput(&b, "\033[34m%s\033[0m ", ab->emblem);
+    sput(&b, "\033[95mS C H E M A\033[36m//\033[92mB O A R D\033[0m \033[35m%s\033[0m  \033[90m", ab->banner_r);
     put_name(&b, host, (int)strnlen(host, 32), ab);
     sput(&b, " %s %s %s %d services %s seq %u\033[0m", ab->sep, sys_name(s->system_state), ab->sep, valid, ab->sep,
          s->seq);
