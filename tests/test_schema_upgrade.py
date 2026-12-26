@@ -593,6 +593,9 @@ esac""")
             b.put("/cut", str(point))
             decide("--rollback", success=False)
             (root / "cut").unlink()
+            # the verdict reads this: a boot check must not clear a half-written guard
+            boot = (root / "proc/sys/kernel/random/boot_id").read_text().strip()
+            assert "rollback_boot=" + boot in state.read_text(), (phase, point)
             # until the last write GRUB must still boot the original root
             assert "boot_counter=0" not in env.read_text() or all(line in env.read_text() for line in guard)
             decide("--rollback")

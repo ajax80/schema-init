@@ -853,7 +853,10 @@ def recover(a, volume):
                 and (not snapshot or record(original / "var/lib/schema-upgrade/run") == s),
                 "boot or run changed during confirmation")
         recovery_pair(volume, s, finishing)
-        if not intent:
+        if action == "rollback":
+            # before GRUB: the verdict needs it even if this is cut off
+            local["rollback_boot"] = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
+        if not intent or action == "rollback":
             save(local, intent=action)
         require(environment(path) == env, "GRUB changed before writing")
         if a.for_good and env["saved_entry"] != name:
@@ -864,8 +867,6 @@ def recover(a, volume):
                 change(path, "schema_fallback_id", name)
             change(path, "boot_success", "0")
             change(path, "boot_counter", "2" if a.retry else "0")
-            if action == "rollback":
-                local["rollback_boot"] = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
             local.pop("intent")
             save(local)
             print("Restart when ready.")
