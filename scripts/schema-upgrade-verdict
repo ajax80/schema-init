@@ -26,8 +26,12 @@ unreadable() { is "unconfirmed the upgrade's record can't be read"; }
 id=$(val run id) phase=$(val run phase) target=$(val run target) orig=$(val run root_uuid)
 kernel=$(val run kernel) manifest=$(val run manifest)
 [ -n "$id" ] && [ -n "$target" ] && [ -n "$orig" ] || unreadable
+chosen="unconfirmed rollback selected for next boot"
+[ "$(val run rollback_boot)" = "$(cat /proc/sys/kernel/random/boot_id)" ] && rollback=1 || rollback=
 case "$phase" in
-confirmed|kept|rolled-back|cancelled|finished) is none ;;
+# a later check in this boot would clear the guard the rollback set
+confirmed|kept) [ -z "$rollback" ] || is "$chosen"; is none ;;
+rolled-back|cancelled|finished) is none ;;
 esac
 
 # before the phase: the snapshot's own copy of the run is from before the install
@@ -40,7 +44,7 @@ if [ "$uuid" != "$orig" ]; then
     is "unconfirmed this isn't the system the upgrade ran on"
 fi
 
-[ "$(val run rollback_boot)" != "$(cat /proc/sys/kernel/random/boot_id)" ] || is "unconfirmed rollback selected for next boot"
+[ -z "$rollback" ] || is "$chosen"
 [ -z "$(val run intent)" ] || is "unconfirmed finish the pending recovery decision"
 case "$phase" in
 check|update|download|modules|snapshot) is clean ;;

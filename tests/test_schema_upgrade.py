@@ -563,6 +563,56 @@ esac""")
     assert "phase=finished" in state.read_text() and not (root / "top" / (name+"-home")).exists()
     assert not backup.exists()
     print("  ok  recovery on both GRUB layouts, mismatches and interrupted writes")
+    for phase in ("confirmed", "kept"):
+        def accepted(snapshot=False, separate=False):
+            env = recovery(snapshot, separate)
+            path = root / "top/system/var/lib/schema-upgrade/run" if snapshot else state
+            path.write_text(path.read_text().replace("phase=armed", "phase=" + phase))
+            text = env.read_text().replace("boot_counter=1\n", "").replace("boot_success=0", "boot_success=1")
+            if phase == "kept" and not snapshot:
+                text = text.replace(f"schema_fallback_id={name}\n", "")
+            env.write_text(text)
+            return env
+
+        guard = (f"schema_fallback_id={name}", "boot_counter=0", "boot_success=0")
+        env = accepted()
+        assert "--rollback" in stage("status", success=True)
+        out = decide("--rollback")
+        assert all(line in env.read_text() for line in guard) and "phase=" + phase in state.read_text(), env.read_text()
+        assert "Restart to boot the snapshot" in stage("status", success=True)
+        decide("--keep")
+        assert "boot_counter" not in env.read_text() and "schema_fallback_id" not in env.read_text()
+        assert "phase=" + phase in state.read_text() and "rollback_boot" not in state.read_text()
+        assert "Restart to boot" not in stage("status", success=True)
+        decide("--rollback")
+        assert all(line in env.read_text() for line in guard)
+        decide("--finish")
+        assert "phase=finished" in state.read_text() and "boot_counter" not in env.read_text()
+        for point in range(4 if phase == "kept" else 3):
+            env = accepted()
+            b.put("/cut", str(point))
+            decide("--rollback", success=False)
+            (root / "cut").unlink()
+            # until the last write GRUB must still boot the original root
+            assert "boot_counter=0" not in env.read_text() or all(line in env.read_text() for line in guard)
+            decide("--rollback")
+            assert all(line in env.read_text() for line in guard) and "intent=" not in state.read_text()
+        env = accepted()
+        with env.open("a") as f:
+            f.write("schema_fallback_id=other\n")
+        decide("--rollback", success=False)
+        assert not (root / "writes").exists()
+        for separate in (True, False):
+            env = accepted(True, separate)
+            out = stage("status", success=True)
+            assert "--retry or --rollback --for-good" in out and "--finish" not in out, out
+            decide("--finish", success=False)
+            decide("--retry")
+            assert "boot_counter=2" in env.read_text()
+            env = accepted(True, separate)
+            decide("--rollback", "--for-good")
+            assert "saved_entry=" + name in env.read_text() and "phase=rolled-back" in state.read_text()
+    print("  ok  rollback after the upgrade was confirmed or kept")
 finally:
     shutil.rmtree(b.d)
 sys.exit(1 if fails else 0)

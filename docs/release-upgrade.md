@@ -69,15 +69,20 @@ After a successful install the updater selects the recorded kernel, even if an
 older release has a higher kernel version. It clears a matching kernel hold
 only after verifying the saved boot entry.
 
+An upgrade that confirmed itself, or that you accepted with `--keep`, can still
+be rolled back until `--finish` deletes the snapshot. `--rollback` arms the
+fallback again; `--keep` undoes that before the restart. The snapshot is as old
+as the upgrade: its packages, settings and /home are from that day.
+
 On the fallback snapshot, /home shows the earlier files. Newer files
 remain on the original home subvolume. Save changes from both before deleting
 either copy.
 
 | Where you are | Command | Effect |
 |---|---|---|
-| Original root | `schema-upgrade release --keep` | Accept this system as unconfirmed. Keep the snapshot pinned. |
+| Original root | `schema-upgrade release --keep` | Accept an unconfirmed system, or cancel a chosen rollback. Keep the snapshot pinned. |
 | Original root | `schema-upgrade release --rollback` | Use the snapshot on every restart until you decide. |
-| Snapshot | `schema-upgrade release --retry` | Give the upgraded system one more boot with the fallback armed. |
+| Snapshot | `schema-upgrade release --retry` | Return to the upgraded system for one boot with the fallback armed. A system that was confirmed or kept stays once its desktop is up. |
 | Snapshot | `schema-upgrade release --rollback --for-good` | Save the snapshot as the default and keep its root, home and boot files pinned. |
 | Confirmed or kept original root | `schema-upgrade release --finish` | Delete this run's snapshot and its home. |
 

@@ -100,6 +100,12 @@ for k in id phase target kernel manifest root_uuid; do
     setup; sed -i "/^$k=/d" "$T/upg/run"; want "run without $k" "$bad"
 done
 for p in confirmed kept rolled-back cancelled finished; do setup; runfile $p; want "$p" none; done
+# a rollback chosen on an accepted run must survive a boot check later in the same boot
+for p in confirmed kept; do
+    setup; runfile $p; echo "rollback_boot=$(cat /proc/sys/kernel/random/boot_id)" >> "$T/upg/run"
+    want "$p, rollback chosen" "unconfirmed rollback selected for next boot"
+    setup; runfile $p; echo rollback_boot=earlier >> "$T/upg/run"; want "$p, old rollback" none
+done
 # a closed run needs nothing else any more
 setup; runfile confirmed; U=; want "confirmed, no uuid" none
 for p in check update download modules snapshot; do
