@@ -14,6 +14,7 @@ int rc_font_wanted(const char *cmdline, const char *rail_conf, const char *vcons
 
 typedef enum { RC_FONT_OK, RC_FONT_SKIPPED, RC_FONT_FAILED_RESTORED, RC_FONT_FAILED_UNRESTORED } rc_font_result_t;
 rc_font_result_t rc_font_load(int fd);
+int rc_font_has(int fd, unsigned short cp); /* in the map of the font on fd right now */
 
 extern const unsigned char rc_schema_palette[48];
 /* saves the pre-schema palette to orig_path on the first apply only (a

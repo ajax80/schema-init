@@ -124,7 +124,9 @@ size_t rail_fmt_banner(char *out, size_t sz, const char *word, const char *versi
     int halt = !strcmp(word, "HALT");
 
     out[0] = '\0';
-    put(&w, "\033[35m%s" RST " \033[95mS C H E M A\033[36m//\033[%sm", ab->banner_l, halt ? "91" : "92");
+    put(&w, "\033[35m%s" RST " ", ab->banner_l);
+    if (fontmode != 2 && *ab->emblem) put(&w, "\033[34m%s" RST " ", ab->emblem);
+    put(&w, "\033[95mS C H E M A\033[36m//\033[%sm", halt ? "91" : "92");
     for (const char *c = word; *c; c++) put(&w, c[1] ? "%c " : "%c", *c);
     put(&w, RST " \033[35m%s" RST, ab->banner_r);
     if (version) {
@@ -452,10 +454,10 @@ int64_t rail_tick(const rail_svc_t *v, int n, int64_t now_ms) {
     return next;
 }
 
-void rail_shutdown_banner(void) {
+void rail_shutdown_banner(int emblem) {
     char b[256];
     R.shutdown = 1;
-    emit(b, rail_fmt_banner(b, sizeof b, "HALT", NULL, NULL, 0, R.font));
+    emit(b, rail_fmt_banner(b, sizeof b, "HALT", NULL, NULL, 0, R.font && !emblem ? 2 : R.font));
 }
 
 void rail_shutdown_outcome(const char *name, rail_chip_t chip) {

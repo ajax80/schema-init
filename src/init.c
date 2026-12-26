@@ -1033,7 +1033,8 @@ static void shut_console_open(void) {
         rail_shut_styled = shut_fd >= 0 && rc_styled(shut_fd, rail_cmdline, rail_conf);
         if (rail_shut_styled) {
             rail_out_fd = shut_fd;
-            rail_shutdown_banner();
+            /* another VT than boot's, or a font from before an upgrade */
+            rail_shutdown_banner(rc_font_has(shut_fd, 0xE000));
         } else {
             service_log_hook = NULL;
             rail_on = 0;

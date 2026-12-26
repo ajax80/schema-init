@@ -61,6 +61,8 @@ mk 10
 O=$(SCHEMA_BOARD_STYLE=font SCHEMA_BOARD_SIZE=80x60 board) || fail "font exit"
 echo "$O" | grep -q "S C H E M A" || fail "no banner: $O"
 echo "$O" | grep -q "B O A R D" || fail "no BOARD word"
+EMBLEM=$(printf '\356\200\200')
+echo "$O" | head -1 | grep -q "$EMBLEM" || fail "no emblem in the banner"
 echo "$O" | grep -q "┣━" || fail "no branch glyph"
 echo "$O" | grep -q "${ESC}\[30;45m" || fail "no PERFECT chip"
 echo "$O" | grep -q "${ESC}\[30;41m" || fail "no EXCISED chip"
@@ -71,6 +73,7 @@ echo "$O" | grep -q "evil?\[2Jname" || fail "ESC not shown as ?"
 
 O=$(SCHEMA_BOARD_STYLE=ascii SCHEMA_BOARD_SIZE=80x60 board) || fail "ascii exit"
 echo "$O" | grep -q "+-" || fail "ascii lacks +-"
+echo "$O" | grep -q "$EMBLEM" && fail "emblem without the font"
 echo "$O" | grep -q "==>" || fail "ascii lacks ==>"
 echo "$O" | grep -q "a-very-long-service-n~" || fail "ascii long name not cut with ~"
 echo "$O" | LC_ALL=C grep -q '[^ -~[:cntrl:]]' && fail "ascii output has non-ASCII bytes"

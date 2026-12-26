@@ -59,7 +59,7 @@ void rail_event(const rail_svc_t *s, int idx, const char *event);
 int64_t rail_tick(const rail_svc_t *svcs, int n, int64_t now_ms);
 void rail_arm_settle(void);
 void rail_shutdown_begin(void);
-void rail_shutdown_banner(void);
+void rail_shutdown_banner(int emblem);
 void rail_shutdown_outcome(const char *name, rail_chip_t chip);
 void rail_shutdown_note(const char *text);
 void rail_shutdown_end(int64_t ms, int reboot);

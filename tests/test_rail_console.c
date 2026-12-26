@@ -90,6 +90,12 @@ static void font_fail_each_step(void) {
     assert(rc_font_load(3) == RC_FONT_SKIPPED);
     assert(called(KDFONTOP, KD_FONT_OP_SET) == 0);
 
+    reset();
+    assert(rc_font_has(3, 0x41) == 1);
+    assert(rc_font_has(3, 0xE000) == 0);
+    reset(); fail_req = GIO_UNIMAP; fail_n = 1;
+    assert(rc_font_has(3, 0x41) == 0);
+
     reset(); fail_req = GIO_UNIMAP; fail_n = 1;
     assert(rc_font_load(3) == RC_FONT_SKIPPED);
     assert(called(KDFONTOP, KD_FONT_OP_SET) == 0);
