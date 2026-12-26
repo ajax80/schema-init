@@ -289,6 +289,23 @@ def check_services():
             "without a working one the next boot may have no desktop")
 
 
+def check_offline_reboot():
+    # `dnf5 offline reboot` makes this call first and gives up without an answer: after
+    # the download and the snapshot, with the fallback already armed (Optiplex, 2026-12-25)
+    rc, _, err = run("busctl", "--system", "--timeout=10", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                     "org.freedesktop.systemd1.Manager", "LoadUnit", "s", "system-update.target")
+    if rc == 0:
+        say("PASS", "dnf can ask for the offline reboot")
+        return
+    svc = "/etc/schema-init/services/schema-systemd1.svc"
+    fix = ["`schema-ctl log schema-systemd1` may show why"] if os.path.exists(ROOT + svc) else [
+        "cp /usr/share/schema-init/schema-systemd1.svc " + svc,
+        "schema-ctl add %s && schema-ctl verify --accept" % svc,
+        "it needs python3-dbus and python3-gobject-base"]
+    say("FAIL", "org.freedesktop.systemd1 does not answer; dnf needs it to start the installation",
+        *err.strip().splitlines()[:1], *fix)
+
+
 def check_boot():
     p = ROOT + "/boot/grub2/grubenv"
     try:
@@ -395,6 +412,7 @@ def check(a):
     t, size = check_transaction(a.n, a.enablerepo, a.yes) or ({}, None)
     check_space(size)
     check_services()
+    check_offline_reboot()
     check_boot()
     check_python(t)
     require(not counts["FAIL"], "preflight failed")
@@ -957,6 +975,7 @@ def main():
     t, download = got or ({}, None)
     check_space(download)
     check_services()
+    check_offline_reboot()
     check_boot()
     check_python(t)
     print("\nResult: %d fail, %d warn" % (counts["FAIL"], counts["WARN"]))

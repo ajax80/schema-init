@@ -30,6 +30,7 @@ class Box:
         self.put("/usr/share/dnf5/repos.d/fusion.repo", "[fusion]\nname=f\nenabled=1\n[off]\nenabled=0\n")
         self.stub("schema-ctl", "exit 0")
         self.stub("findmnt", "echo btrfs")
+        self.stub("busctl", "exit 0")
         self.dnf()
         self.btrfs(free=60 * G, unalloc=20 * G)
         self.stub("rpm", 'case "$*" in *akmod*) ;; *) printf 3.15.0 ;; esac')
@@ -139,6 +140,10 @@ check("current akmods import", lambda b: b.put("/etc/schema-init/services/akmods
       "0 fail, 0 warn")
 check("other old import only warns", lambda b: b.put("/etc/schema-init/services/foo.svc", SVC % "foo"), 0, "90 s start limit: foo")
 check("akmods to rebuild", lambda b: b.stub("rpm", 'case "$*" in *akmod*) echo akmod-nvidia ;; *) printf 3.15.0 ;; esac'), 0, "akmod-nvidia")
+nobus = lambda b: b.stub("busctl", "echo 'Call failed: name has no owner' >&2; exit 1")
+check("dnf cannot ask for the offline reboot: no service", nobus, 1, "cp /usr/share/schema-init/schema-systemd1.svc")
+check("dnf cannot ask for the offline reboot: service there", lambda b: (nobus(b),
+      b.put("/etc/schema-init/services/schema-systemd1.svc", "name=schema-systemd1\n")), 1, "schema-ctl log schema-systemd1")
 check("truncated grubenv", lambda b: b.put("/boot/grub2/grubenv", ""), 1, "damaged")
 check("new python", lambda b: b.stub("rpm", 'case "$*" in *akmod*) ;; *) printf 3.14.2 ;; esac'), 0, "python goes 3.14 -> 3.15")
 

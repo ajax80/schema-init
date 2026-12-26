@@ -12,6 +12,7 @@ with exit 0 if nothing stands in the way, 1 otherwise.
 | Transaction | dnf finds no solution, or it removes packages (`--yes` accepts that) |
 | Space | less than 3× the download + 25 GB on `/`, under 4 GB unallocated on btrfs, or a full or unmounted `/boot` or ESP |
 | akmods | `akmods.svc` has no `start_timeout_sec=`, so the module build would be killed after 90 s |
+| Offline reboot | `org.freedesktop.systemd1` (`schema-systemd1.svc`) does not answer: dnf asks it for the reboot that starts the installation |
 | GRUB | `grubenv` is damaged or has no `saved_entry` |
 
 The oldest kernel going, as in any kernel update, is not counted as a removal.
