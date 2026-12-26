@@ -745,6 +745,8 @@ def inspect_boot(s, path, finishing):
     return env
 
 
+# the snapshot exists and nothing has settled which system stays
+OPEN = ("armed", "confirmed", "kept")
 OPTIONS = {"finish": "--finish", "permanent": "--rollback --for-good", "retry": "--retry", "keep": "--keep",
            "rollback": "--rollback"}
 
@@ -757,12 +759,15 @@ def report(s, snapshot, env, local):
     boot = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
     if local.get("intent"):
         print("Interrupted decision. Complete it with schema-upgrade release", OPTIONS[local["intent"]])
-    elif s["phase"] == "armed" and not snapshot and local.get("rollback_boot") == boot:
+    elif not snapshot and s["phase"] in OPEN and local.get("rollback_boot") == boot:
         print("Restart to boot the snapshot, or stay with schema-upgrade release --keep")
+    elif s["phase"] in OPEN and snapshot:
+        print("schema-upgrade release --retry or --rollback --for-good" if env and env.get("schema_fallback_id")
+              else "Restart to return to the original root.")
     elif s["phase"] == "armed":
-        print("schema-upgrade release", "--retry or --rollback --for-good" if snapshot else "--keep or --rollback")
-    elif s["phase"] in ("confirmed", "kept"):
-        print("schema-upgrade release --finish deletes the snapshot")
+        print("schema-upgrade release --keep or --rollback")
+    elif s["phase"] in OPEN:
+        print("schema-upgrade release --rollback returns to the snapshot, --finish deletes it")
 
 
 def recovery_pair(volume, s, finishing):
@@ -796,7 +801,7 @@ def recover(a, volume):
         return
     current = identity(base)
     snapshot = current != local["root_uuid"]
-    if status and not snapshot and local["phase"] not in ("armed", "confirmed", "kept"):
+    if status and not snapshot and local["phase"] not in OPEN:
         return
     original = original_root(volume, local["root_uuid"])
     s = record(original / "var/lib/schema-upgrade/run") if snapshot else local
@@ -808,7 +813,8 @@ def recover(a, volume):
     require(not s.get("cancelling") and not os.path.lexists(link), "installation or cancellation pending")
     if not status:
         require(snapshot == (a.retry or a.for_good), "wrong running root for this decision")
-        require(s["phase"] in (("confirmed", "kept") if a.finish else ("armed",)), "wrong upgrade phase")
+        require(s["phase"] in OPEN, "the upgrade is not at a point where this can be decided: " + s["phase"])
+        require(not a.finish or s["phase"] != "armed", "the upgrade is unconfirmed; use --keep first")
     action = None if status else ("finish" if a.finish else "permanent" if a.for_good else
                                    "retry" if a.retry else "keep" if a.keep else "rollback")
     intent = local.get("intent")
@@ -826,7 +832,7 @@ def recover(a, volume):
                 require(all(evidence[k] == s[k] for k in ("id", "manifest")), "unrelated result")
                 print("Original install:", evidence["state"])
         return
-    if a.retry or (a.rollback and not a.for_good):
+    if a.retry:
         require(env.get("schema_fallback_id") == name, "missing fallback")
     if not a.for_good:
         saved = env["saved_entry"]
@@ -838,7 +844,7 @@ def recover(a, volume):
         require(env.get("schema_fallback_id") == name or (intent and env["saved_entry"] == name),
                 "missing fallback")
     print({"finish": "Delete the snapshot and its home", "permanent": "Keep the snapshot as the default",
-           "retry": "Try the upgraded root once", "keep": "Accept this unconfirmed system",
+           "retry": "Try the upgraded root once", "keep": "Stay on this system and disarm the fallback",
            "rollback": "Boot the snapshot with its earlier /home on every restart"}[action])
     ask("Continue?")
     with (base / "run/schema-snapshot.lock").open("a") as lock:
@@ -847,16 +853,20 @@ def recover(a, volume):
                 and (not snapshot or record(original / "var/lib/schema-upgrade/run") == s),
                 "boot or run changed during confirmation")
         recovery_pair(volume, s, finishing)
-        if not intent:
+        if action == "rollback":
+            # before GRUB: the verdict needs it even if this is cut off
+            local["rollback_boot"] = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
+        if not intent or action == "rollback":
             save(local, intent=action)
         require(environment(path) == env, "GRUB changed before writing")
         if a.for_good and env["saved_entry"] != name:
             change(path, "saved_entry", name)
         if action in ("rollback", "retry"):
+            # --keep removed it. The counter is what arms the guard, so it goes last
+            if env.get("schema_fallback_id") is None:
+                change(path, "schema_fallback_id", name)
             change(path, "boot_success", "0")
             change(path, "boot_counter", "2" if a.retry else "0")
-            if action == "rollback":
-                local["rollback_boot"] = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
             local.pop("intent")
             save(local)
             print("Restart when ready.")
@@ -875,7 +885,9 @@ def recover(a, volume):
             command("schema-snapshot", "delete", "--uuid", s["snap_uuid"], s["home_uuid"], name)
         require(not root.exists() and not home.exists(), "snapshot deletion incomplete")
     local.pop("intent")
-    save(local, phase={"permanent": "rolled-back", "finish": "finished", "keep": "kept"}[action])
+    local.pop("rollback_boot", None)
+    kept = "confirmed" if local["phase"] == "confirmed" else "kept"
+    save(local, phase={"permanent": "rolled-back", "finish": "finished", "keep": kept}[action])
     (base / "run/schema-upgrade-unconfirmed").unlink(missing_ok=True)
     if a.finish or a.for_good:
         esp_backup(s).unlink(missing_ok=True)
