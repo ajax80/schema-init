@@ -110,6 +110,35 @@ select_upgrade_kernel() {
     say "next boot uses $entry"
 }
 
+# system-update.svc orders after the stock mount services only. A box that mounts
+# /boot some other way has that held, and a new kernel would land out of sight
+# under the mountpoint (Optiplex, 2026-12-25)
+mounted=
+mount_boot() {
+    while read -r mnt opts; do
+        [ -n "$mnt" ] || continue
+        ${SCHEMA_SYSUPD_MOUNTPOINT:-mountpoint -q} "$mnt" && continue
+        case ",$opts," in *,x-systemd.automount,*) ;; *,noauto,*) continue ;; esac
+        # its device may still be on the way
+        n=0
+        until ${SCHEMA_SYSUPD_MOUNT:-mount} "$mnt"; do
+            n=$((n+1))
+            [ $n -lt "${SCHEMA_SYSUPD_MOUNT_WAIT:-30}" ] && { sleep 1; continue; }
+            case ",$opts," in *,nofail,*|*,noauto,*) continue 2 ;; esac
+            # an old fstab line for a /boot that is part of / now
+            [ "$mnt" = /boot ] && [ -e "${SCHEMA_SYSUPD_BOOT:-/boot}/vmlinuz-$(uname -r)" ] && continue 2
+            return 1
+        done
+        mounted="$mnt $mounted"
+    done <<EOF
+$(awk '$1 !~ /^#/ && ($2 == "/boot" || $2 == "/boot/efi" || $2 == "/efi") { print $2, $4 }' "${SCHEMA_FSTAB:-/etc/fstab}" 2>/dev/null | sort)
+EOF
+}
+# booting on: their own services mount them, and would fail on a mounted one
+unmount_boot() { for m in $mounted; do ${SCHEMA_SYSUPD_UMOUNT:-umount} "$m"; done; }
+trap unmount_boot EXIT
+mount_boot || boot_on "$mnt is in fstab but cannot be mounted; nothing installed. Mount it, then stage the update again"
+
 # read before running: both updaters may delete their state when done
 after=reboot
 rc=0
@@ -212,5 +241,6 @@ if [ "$after" = poweroff ]; then ${SCHEMA_POWEROFF:-poweroff}; else ${SCHEMA_REB
     { say "could not $after; booting on"; unsplash; exit 1; }
 # that only asks PID 1 and returns: exiting now would finish this oneshot and
 # start the desktop ordered after it while the box shuts down
+trap - EXIT
 eval "${SCHEMA_SYSUPD_HOLD:-exec sleep infinity}"
 exit "$rc"

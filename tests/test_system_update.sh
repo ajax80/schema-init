@@ -22,11 +22,23 @@ printf '#!/bin/sh\n[ "$1" = --ping ] && { [ -e "%s/ply.up" ]; exit; }\necho "ply
 chmod +x "$T/bin"/*
 echo "root=/dev/x quiet" > "$T/cmdline"
 PLY=$T/nobin
+# mount/umount/mountpoint stubs: $T/mnt lists what is mounted, STUB_NOMOUNT names one that fails
+: > "$T/mnt"; : > "$T/fstab"
+cat > "$T/mount" <<EOF
+#!/bin/sh
+[ "\$1" != "\$STUB_NOMOUNT" ] || exit 32
+echo "mount \$1" >> "$T/calls"; echo "\$1" >> "$T/mnt"
+EOF
+printf '#!/bin/sh\necho "umount $1" >> "%s/calls"\ngrep -vx "$1" "%s/mnt" > "%s/mnt.new"; mv "%s/mnt.new" "%s/mnt"\n' "$T" "$T" "$T" "$T" "$T" > "$T/umount"
+printf '#!/bin/sh\ngrep -qx "$1" "%s/mnt"\n' "$T" > "$T/mountpoint"
+chmod +x "$T/mount" "$T/umount" "$T/mountpoint"
 run() {
     : > "$T/calls"
     SCHEMA_SYSUPD_LINK="$T/system-update" SCHEMA_SYSUPD_CONSOLE="$T/console" \
     SCHEMA_SYSUPD_TTY="$T/tty" SCHEMA_SYSUPD_PLYMOUTH="$PLY" SCHEMA_SYSUPD_CMDLINE="$T/cmdline" \
     SCHEMA_PK_OFFLINE="$T/pk" SCHEMA_PK_ACTION="$T/action" SCHEMA_PK_RESULTS="$T/results" SCHEMA_DNF5="$T/dnf5" \
+    SCHEMA_FSTAB="$T/fstab" SCHEMA_SYSUPD_BOOT="$T/boot" SCHEMA_SYSUPD_MOUNT_WAIT=1 SCHEMA_SYSUPD_MOUNT="$T/mount" \
+    SCHEMA_SYSUPD_UMOUNT="$T/umount" SCHEMA_SYSUPD_MOUNTPOINT="$T/mountpoint" \
     SCHEMA_DNF5_STATE="$T/libdnf5/offline/offline-transaction-state.toml" \
     SCHEMA_REBOOT="$T/reboot" SCHEMA_POWEROFF="$T/poweroff" SCHEMA_SYSUPD_HOLD="echo held >> $T/calls" \
         ${WRAP:-} sh scripts/schema-system-update > "$T/out" 2>&1 && rc=0 || rc=$?
@@ -40,6 +52,27 @@ run
 ok "PackageKit link: pk-offline-update runs, then reboot" '[ "$(cat "$T/calls")" = "$(printf "pk \nreboot \nheld")" ]'
 ok "link removed so the next boot is normal" '[ ! -e "$T/system-update" ] && [ ! -L "$T/system-update" ]'
 ok "told the console" 'grep -q "do not power off" "$T/console"'
+
+# Optiplex, 2026-12-25: hand-made mount services are held in update mode, and a
+# Fedora upgrade wrote its kernel under the /boot mountpoint
+stage() { ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"; : > "$T/mnt"; }
+printf 'UUID=c / btrfs defaults 0 0\nUUID=b /boot/efi vfat umask=0077 0 2\n#UUID=x /efi vfat defaults 0 0\nUUID=a /boot ext4 defaults 1 2\n' > "$T/fstab"
+stage; run
+ok "/boot and the ESP not mounted: mounted first, parent before child" '[ "$(cat "$T/calls")" = "$(printf "mount /boot\nmount /boot/efi\npk \nreboot \nheld")" ]'
+stage; printf '/boot\n/boot/efi\n' > "$T/mnt"; run
+ok "already mounted: left alone" '! grep -q mount "$T/calls" && grep -q "^pk" "$T/calls"'
+stage; STUB_NOMOUNT=/boot run
+ok "/boot can't be mounted: nothing installed, normal boot" '[ $rc = 0 ] && [ ! -s "$T/calls" ] && [ ! -L "$T/system-update" ] && grep -q "nothing installed" "$T/console"'
+stage; STUB_NOMOUNT=/boot/efi run
+ok "ESP can't be mounted: what was mounted goes again, for its own service" '[ $rc = 0 ] && [ "$(cat "$T/calls")" = "$(printf "mount /boot\numount /boot")" ]'
+mkdir -p "$T/boot"; : > "$T/boot/vmlinuz-$(uname -r)"
+stage; STUB_NOMOUNT=/boot run
+ok "stale fstab line, the running kernel is in /boot: update runs" 'grep -q "^pk" "$T/calls"'
+rm -r "$T/boot"
+printf 'UUID=a /boot ext4 noauto 0 0\nUUID=b /boot/efi vfat nofail 0 2\n' > "$T/fstab"
+stage; STUB_NOMOUNT=/boot/efi run
+ok "noauto is not mounted, nofail may fail" '! grep -q mount "$T/calls" && grep -q "^pk" "$T/calls"'
+: > "$T/fstab"
 
 ln -sfn "$T/PackageKit/prepared-update" "$T/system-update"
 echo power-off > "$T/action"
