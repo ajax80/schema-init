@@ -1040,7 +1040,17 @@ static int shut_rail_off;
 static void shut_rail_try(void) {
     int font;
 
-    if (shut_rail_off || rail_shut_styled || shut_fd < 0) return;
+    if (shut_rail_off || shut_fd < 0) return;
+    if (rail_shut_styled) {
+        /* our first text brings the real console up after a splash boot, and udev
+         * answers that with vconsole-setup too */
+        if (rail_font && rc_font_keep(shut_fd) < 0) {
+            rail_font = 0;
+            rail_init(&rail_io, 0, 0, rail_shut_start);
+            rail_shutdown_begin();
+        }
+        return;
+    }
     switch (rc_style_late(shut_fd, rail_cmdline, rail_conf, rail_vfont, RAIL_ORIG, &font)) {
     case RC_LATE_NOT_YET: return;
     case RC_LATE_OFF: shut_rail_off = 1; return;
@@ -1051,6 +1061,7 @@ static void shut_rail_try(void) {
     if (!rail_on) (void)!write(shut_fd, "\033[H\033[2J", 7);
     rail_init(&rail_io, font, 0, rail_shut_start);
     rail_on = rail_shut_styled = 1;
+    rail_font = font;
     service_log_hook = rail_hook;
     rail_shutdown_banner(font);
 }
@@ -1776,6 +1787,7 @@ int main(int argc, char **argv) {
             if (cfd > 2) close(cfd);
         }
         remount_all_ro();
+        shut_rail_try();
         if (rail_shut_styled)
             rail_shutdown_end((int64_t)monotonic_ms() - rail_shut_start, engine_do_reboot);
         /* whatever the shutdown console was: the palette lives on the VTs */
