@@ -313,6 +313,18 @@ def install_image_service(manifest, name):
     manifest.add_file(rel)
 
 
+def install_text_login(manifest):
+    # systemd starts these on demand (autovt@), so --enabled never carries one, and
+    # a box whose desktop won't start would have no way in from its own keyboard.
+    d = P("etc/schema-init/services")
+    for name in os.listdir(d) if os.path.isdir(d) else ():
+        if name.endswith(".svc"):
+            with open(os.path.join(d, name), errors="replace") as f:
+                if re.search(r"^exec=.*getty$", f.read(), re.M):
+                    return
+    install_image_service(manifest, "getty-tty2")
+
+
 GATE_DIR = "etc/systemd/system/"
 GATE_UNITS = {"schema-first-account-gate.service": "schema-first-account-gate.service",
               "plasma-setup.conf": "plasma-setup.service.d/50-schema-first-account.conf",
@@ -1626,6 +1638,7 @@ def _deploy_image_profile(profile, run, flip):
     install_unit_helpers(m)
     install_session_support(profile, m)
     import_enabled_units(m, run=run)
+    install_text_login(m)
     install_image_service(m, "desktop-groups")
     _add_unit_dep("plasma-autologin", "desktop-groups")
     # Fedora orders both livesys units Before=display-manager: livesys creates
@@ -1675,6 +1688,8 @@ def do_deploy(run=subprocess.run, dry_run=False, prebuilt=False):
     install_session_support(profile, m, dry_run=dry_run)
     install_packages(m, run=run, dry_run=dry_run)
     import_enabled_units(m, run=run, dry_run=dry_run)
+    if not dry_run:
+        install_text_login(m)
     # grub2-mkconfig FIRST: Fedora's BLS sync rewrites every loader entry's
     # options from the canonical cmdline, so it must run before the schema
     # entry is written or it strips the init= override we just added.

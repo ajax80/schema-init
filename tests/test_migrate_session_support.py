@@ -32,6 +32,13 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 m.main(["--deploy", "--prebuilt"], run=lambda *a, **k: type("R", (), {"returncode": 0, "stdout": ""})())
 check("wizard skips desktop-groups", not os.path.exists(os.path.join(root, "etc/schema-init/services/desktop-groups.svc")))
 
+getty = os.path.join(root, "etc/schema-init/services/getty-tty2.svc")
+check("text login on tty2", "args=tty2" in open(getty).read().splitlines())
+os.rename(getty, os.path.join(os.path.dirname(getty), "mine.svc"))
+m.install_text_login(m.Manifest())
+check("a getty under another name counts", not os.path.exists(getty))
+os.rename(os.path.join(os.path.dirname(getty), "mine.svc"), getty)
+
 def mode(rel):
     return stat.S_IMODE(os.stat(os.path.join(root, rel)).st_mode)
 
@@ -47,6 +54,7 @@ check("wizard autostart in the user's ~/.config/autostart", os.path.exists(ua))
 mf = open(os.path.join(root, m.Manifest.PATH)).read()
 check("session files recorded for uninstall", "/usr/local/lib/schema/schema-autostart-runner.sh" in mf
       and "/home/jandoe/.config/autostart/schema-wizard.desktop" in mf)
+check("text login recorded for uninstall", "/etc/schema-init/services/getty-tty2.svc" in mf)
 
 m.teardown(root)
 check("teardown removes the user autostart", not os.path.exists(ua))
