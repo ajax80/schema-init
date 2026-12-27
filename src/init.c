@@ -25,7 +25,6 @@
 #include "coredump.h"
 #include "rail.h"
 #include "rail_console.h"
-#include <linux/fb.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <linux/capability.h>
@@ -856,9 +855,9 @@ static int shut_fd = -1;
 /* ── the styled rail (text VT only; rail.log keeps the plain line) ──── */
 
 #define RAIL_ORIG "/run/schema-init/console-orig"
-static int rail_on, rail_shut_styled, rail_out_fd = STDOUT_FILENO;
+static int rail_on, rail_font, rail_shut_styled, rail_out_fd = STDOUT_FILENO;
 static int64_t rail_shut_start;
-static char rail_cmdline[4096], rail_conf[256];
+static char rail_cmdline[4096], rail_conf[256], rail_vfont[64];
 
 static int rail_write_out(const char *b, size_t n) {
     if (rail_out_fd == STDOUT_FILENO) {
@@ -943,14 +942,6 @@ static void rail_vconsole_font(char *out, size_t sz) {
     }
 }
 
-static int rail_fb_xres(void) {
-    struct fb_var_screeninfo vi;
-    int fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC), x = -1;
-    if (fd >= 0 && ioctl(fd, FBIOGET_VSCREENINFO, &vi) == 0) x = (int)vi.xres;
-    if (fd >= 0) close(fd);
-    return x;
-}
-
 static void rail_fill(rail_svc_t *r, const service_t *s) {
     r->name = s->name;
     r->state = s->inst.state;
@@ -961,6 +952,16 @@ static void rail_fill(rail_svc_t *r, const service_t *s) {
     r->restart_count = s->restart_count;
 }
 
+/* udev's coldplug runs systemd-vconsole-setup about a second into the boot, and
+ * its font turns our glyphs to garbage. Only during the boot: /dev/console
+ * follows the foreground VT, where someone may set a font of their own later. */
+static void rail_font_keep(void) {
+    if (!rail_font || !rail_booting() || rc_font_keep(STDOUT_FILENO) >= 0) return;
+    service_rail_note("console font lost and not loaded again; styled rail off");
+    rail_on = 0;
+    service_log_hook = NULL;
+}
+
 static void rail_hook(const service_t *svc, const char *event, const char *line, size_t n) {
     long i = svc - services;
     rail_svc_t r;
@@ -969,18 +970,24 @@ static void rail_hook(const service_t *svc, const char *event, const char *line,
         return;
     }
     rail_fill(&r, svc);
+    rail_font_keep();
+    if (!rail_on) {
+        rail_write_out(line, n);
+        return;
+    }
     rail_event(&r, (int)i, event);
 }
 
 static void rail_setup(int reexeced) {
-    char vf[64], host[128];
+    char host[128];
     int font = 0;
 
     read_small("/proc/cmdline", rail_cmdline, sizeof rail_cmdline);
     read_small("/etc/schema-init/rail", rail_conf, sizeof rail_conf);
+    /* read for shutdown too, which must not touch a disk that may be dead by then */
+    rail_vconsole_font(rail_vfont, sizeof rail_vfont);
     if (!rc_styled(STDOUT_FILENO, rail_cmdline, rail_conf)) return;
-    rail_vconsole_font(vf, sizeof vf);
-    if (rc_font_wanted(rail_cmdline, rail_conf, vf, rail_fb_xres())) {
+    if (rc_font_wanted(rail_cmdline, rail_conf, rail_vfont, rc_vt_xres(STDOUT_FILENO))) {
         rc_font_result_t fr = rc_font_load(STDOUT_FILENO);
         if (fr == RC_FONT_OK) font = 1;
         else {
@@ -997,6 +1004,7 @@ static void rail_setup(int reexeced) {
     }
     rail_init(&rail_io, font, reexeced, (int64_t)init_start.tv_sec * 1000 + init_start.tv_nsec / 1000000);
     rail_on = 1;
+    rail_font = font;
     service_log_hook = rail_hook;
     gethostname(host, sizeof host);
     rail_banner(SCHEMA_INIT_VERSION, host, svc_count);
@@ -1006,12 +1014,17 @@ static int64_t rail_wake(int64_t now_m) {
     static rail_svc_t v[MAX_SERVICES];
     if (!rail_on) return WAKE_NONE;
     for (int i = 0; i < svc_count; i++) rail_fill(&v[i], &services[i]);
+    rail_font_keep();
+    if (!rail_on) return WAKE_NONE;
     return rail_tick(v, svc_count, now_m);
 }
+
+static void shut_rail_try(void);
 
 static void pid1_shut_outcome(int idx, int outcome) {
     static const rail_chip_t chip[] = { [SHUT_STOPPED] = CHIP_STOPPED, [SHUT_KILLED] = CHIP_KILLED,
                                         [SHUT_EXITED] = CHIP_EXITED, [SHUT_STUCK] = CHIP_STUCK };
+    shut_rail_try();
     if (rail_shut_styled && idx >= 0 && idx < svc_count && outcome >= 0 && outcome <= SHUT_STUCK)
         rail_shutdown_outcome(services[idx].name, chip[outcome]);
 }
@@ -1020,25 +1033,51 @@ static char shut_buf[SHUT_LOG_MAX];
 static size_t shut_len = 0;
 static size_t shut_flushed = 0;
 
+/* Boot's decision doesn't carry over: /dev/console may be the serial line now,
+ * and a splash that kept boot plain is long gone. The desktop can hold the VT
+ * until its service stops, so every shutdown line asks again. */
+static int shut_rail_off;
+static void shut_rail_try(void) {
+    int font;
+
+    if (shut_rail_off || shut_fd < 0) return;
+    if (rail_shut_styled) {
+        /* our first text brings the real console up after a splash boot, and udev
+         * answers that with vconsole-setup too */
+        if (rail_font && rc_font_keep(shut_fd) < 0) {
+            rail_font = 0;
+            rail_init(&rail_io, 0, 0, rail_shut_start);
+            rail_shutdown_begin();
+        }
+        return;
+    }
+    switch (rc_style_late(shut_fd, rail_cmdline, rail_conf, rail_vfont, RAIL_ORIG, &font)) {
+    case RC_LATE_NOT_YET: return;
+    case RC_LATE_OFF: shut_rail_off = 1; return;
+    case RC_LATE_ON: break;
+    }
+    rail_out_fd = shut_fd;
+    /* started late: the plain lines above are the whole boot's; the logs have them */
+    if (!rail_on) (void)!write(shut_fd, "\033[H\033[2J", 7);
+    rail_init(&rail_io, font, 0, rail_shut_start);
+    rail_on = rail_shut_styled = 1;
+    rail_font = font;
+    service_log_hook = rail_hook;
+    rail_shutdown_banner(font);
+}
+
 static void shut_console_open(void) {
     time_t now = time(NULL);
     struct tm tm;
 
     shut_fd = open("/dev/console", O_WRONLY | O_NONBLOCK | O_NOCTTY);
     if (shut_fd >= 0) tcflow(shut_fd, TCOON);
-    if (rail_on) {
-        rail_shutdown_begin();
-        rail_shut_start = (int64_t)monotonic_ms();
-        /* the decision is per sink: /dev/console may be the serial line */
-        rail_shut_styled = shut_fd >= 0 && rc_styled(shut_fd, rail_cmdline, rail_conf);
-        if (rail_shut_styled) {
-            rail_out_fd = shut_fd;
-            /* another VT than boot's, or a font from before an upgrade */
-            rail_shutdown_banner(rc_font_has(shut_fd, 0xE000));
-        } else {
-            service_log_hook = NULL;
-            rail_on = 0;
-        }
+    rail_shut_start = (int64_t)monotonic_ms();
+    rail_shutdown_begin();
+    shut_rail_try();
+    if (!rail_shut_styled) {
+        service_log_hook = NULL;
+        rail_on = 0;
     }
 
     if (localtime_r(&now, &tm))
@@ -1049,6 +1088,7 @@ static void shut_console_open(void) {
 static void shut_write(const char *s) {
     size_t n = strlen(s);
 
+    shut_rail_try();
     if (shut_fd >= 0 && rail_shut_styled) {
         /* the console gets a dim track line; shutdown.log keeps the text as is */
         char t[384];
@@ -1747,9 +1787,11 @@ int main(int argc, char **argv) {
             if (cfd > 2) close(cfd);
         }
         remount_all_ro();
+        shut_rail_try();
         if (rail_shut_styled)
             rail_shutdown_end((int64_t)monotonic_ms() - rail_shut_start, engine_do_reboot);
         /* whatever the shutdown console was: the palette lives on the VTs */
+        shut_rail_off = 1;   /* too late to start: it would undo the restore */
         rc_palette_restore(RAIL_ORIG, "/dev/tty0");
         if (engine_do_reboot) {
             shut_write("[schema-init] PID 1 reboot\n");

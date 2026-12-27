@@ -9,12 +9,27 @@ void rc_set_ioctl(rc_ioctl_fn f);   /* tests inject failures; default ioctl(2) *
 
 /* fd is a VT in KD_TEXT and nothing switched the styling off */
 int rc_styled(int fd, const char *cmdline, const char *rail_conf);
-/* fb_xres -1: no /dev/fb0 yet */
+/* the console's width in pixels, asked of the VT itself: Fedora 45 kernels have no
+ * /dev/fb0. -1 when it can't tell, errno ENOSYS
+ * on the dummy console before fbcon takes over */
+int rc_vt_xres(int fd);
+/* fb_xres -1: not known */
 int rc_font_wanted(const char *cmdline, const char *rail_conf, const char *vconsole_font, int fb_xres);
 
 typedef enum { RC_FONT_OK, RC_FONT_SKIPPED, RC_FONT_FAILED_RESTORED, RC_FONT_FAILED_UNRESTORED } rc_font_result_t;
 rc_font_result_t rc_font_load(int fd);
+/* our font again if something replaced it on a text VT; 1 when it had to,
+ * -1 when that failed */
+int rc_font_keep(int fd);
 int rc_font_has(int fd, unsigned short cp); /* in the map of the font on fd right now */
+
+/* Style the shutdown console, asked again before each line until it is ON or OFF:
+ * boot may have left it plain because a splash held the VT. NOT_YET while the
+ * desktop still holds it in KD_GRAPHICS, or while fbcon is deferred (a `quiet`
+ * boot): the dummy console has no font to set until some text is printed. */
+typedef enum { RC_LATE_NOT_YET, RC_LATE_ON, RC_LATE_OFF } rc_late_t;
+rc_late_t rc_style_late(int fd, const char *cmdline, const char *rail_conf, const char *vconsole_font,
+                        const char *orig_path, int *font);
 
 extern const unsigned char rc_schema_palette[48];
 /* saves the pre-schema palette to orig_path on the first apply only (a
