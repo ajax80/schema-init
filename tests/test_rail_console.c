@@ -72,8 +72,8 @@ static void styled_rules(void) {
 
 static void font_wanted_rules(void) {
     assert(rc_font_wanted("", "", "", -1) == 0);
-    assert(rc_font_wanted("", "", "", 1279) == 0);
-    assert(rc_font_wanted("", "", "", 1280) == 1);
+    assert(rc_font_wanted("", "", "", 1023) == 0);
+    assert(rc_font_wanted("", "", "", 1024) == 1);   /* firmware's usual screen, until the real driver loads */
     assert(rc_font_wanted("", "", "ter-v32b", 1920) == 0);
     assert(rc_font_wanted("", "", "eurlatgr", 1920) == 1);
     assert(rc_font_wanted("", "", "schema-10x20", 1920) == 1);
