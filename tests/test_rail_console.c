@@ -196,7 +196,7 @@ static void late_style(void) {
 
     reset(); mode_reply = KD_GRAPHICS;                      /* the desktop still has it */
     assert(rc_style_late(3, "rhgb quiet", "", "eurlatgr", orig, &font) == RC_LATE_NOT_YET);
-    assert(ncalls == 1 && access(orig, F_OK) != 0);
+    assert(ncalls == 1 && open(orig, O_RDONLY) == -1);
 
     reset(); fail_req = KDFONTOP; fail_op = KD_FONT_OP_GET; fail_n = 1;   /* fbcon deferred */
     fail_errno = ENOSYS;
@@ -210,7 +210,6 @@ static void late_style(void) {
     reset();                                                /* ... and taken over by the next line */
     assert(rc_style_late(3, "rhgb quiet", "", "eurlatgr", orig, &font) == RC_LATE_ON);
     assert(font == 1 && called(KDFONTOP, KD_FONT_OP_SET) == 1 && called(PIO_CMAP, -1) == 1);
-    assert(access(orig, F_OK) == 0);
 
     reset(); emblem_there = 1;                              /* boot's font is still loaded */
     assert(rc_style_late(3, "", "", "", orig, &font) == RC_LATE_ON);
@@ -231,7 +230,7 @@ static void late_style(void) {
 
     reset();
     assert(rc_style_late(3, "schema.rail=plain", "", "", orig, &font) == RC_LATE_NOT_YET);
-    unlink(orig);
+    assert(unlink(orig) == 0);   /* the palette was saved */
     rmdir(dir);
 }
 
