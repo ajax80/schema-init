@@ -349,6 +349,8 @@ static struct {
     struct { int64_t spawn_at; char spawn_pending, online, perfect; char why[48]; } s[MAX_SERVICES];
 } R;
 
+void rail_set_font(int fontmode) { R.font = fontmode; }
+
 void rail_init(const rail_io_t *io, int fontmode, int reexeced, int64_t pid1_start_ms) {
     memset(&R, 0, sizeof R);
     R.io = io;

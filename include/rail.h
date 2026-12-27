@@ -54,6 +54,7 @@ typedef struct {
 } rail_io_t;
 
 void rail_init(const rail_io_t *io, int fontmode, int reexeced, int64_t pid1_start_ms);
+void rail_set_font(int fontmode);   /* for the lines from here on */
 void rail_banner(const char *version, const char *host, int nsvc);
 void rail_event(const rail_svc_t *s, int idx, const char *event);
 int64_t rail_tick(const rail_svc_t *svcs, int n, int64_t now_ms);

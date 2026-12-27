@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.46
+Version:        0.4.47
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -696,6 +696,11 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Sun Dec 27 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.47-1
+- The boot rail keeps its colours when the kernel swaps graphics drivers while
+  it draws; 0.4.46 (tagged, never released) went on in plain white, as on the
+  first boot of a new install (#769)
+
 * Sat Dec 26 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.46-1
 - The shutdown rail has its colours and font after a splash boot too, and the
   font loads on Fedora 45, whose kernel has no /dev/fb0. The emblem leads the
