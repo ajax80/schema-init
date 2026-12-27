@@ -1443,6 +1443,38 @@ def read_verify_status():
 
 # The desktop's Restart is not verify-gated (Plasma has ended the session before it
 # calls Reboot); the warning comes here instead, the moment a real verify run finds it
+class MigratePackage(Check):
+    name = "migrate-package"
+    summary = "schema-init-migrate is installed, so upgrades bring the service fixes"
+    grade = DEFERRED
+
+    def detect(self):
+        try:
+            with open(os.path.join(ROOT, "proc/1/comm")) as fh:
+                if fh.read().strip() != "schema-init":
+                    return None
+        except OSError:
+            return None
+        # Ask rpm, not the package's folder: make install-migrate fills that too. Only
+        # the RPMs are split this way; the deb and a source build have no such package.
+        try:
+            base, migrate = (
+                subprocess.run(["rpm", "-q", p], capture_output=True, timeout=20).returncode == 0
+                for p in ("schema-init", "schema-init-migrate"))
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if migrate or not base:
+            return None
+        return Finding(
+            detail="schema-init-migrate is not installed, so this box has no systemctl command for "
+                   "schema-init and upgrades add no service fixes — run: "
+                   "sudo dnf install schema-init-migrate",
+            healable=False, color=AMBER)   # a set colour puts the command in --status
+
+
+REGISTRY.append(MigratePackage())
+
+
 class VerifyStatus(Check):
     name = "verify"
     summary = "the last verify run found nothing that breaks the next boot"
