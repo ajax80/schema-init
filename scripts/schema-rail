@@ -7,6 +7,7 @@ set -eu
 CONF_ROOT="${SCHEMA_INIT_CONF_ROOT:-/etc/schema-init}"
 HOOK="${SCHEMA_INIT_KI_HOOK:-/usr/lib/kernel/install.d/99-schema-init.install}"
 FLAG="$CONF_ROOT/no-splash"
+ENTRIES="${KERNEL_INSTALL_BOOT_ROOT:-/boot}/loader/entries"
 
 usage() {
     echo "usage: schema-rail [status | show | splash]"
@@ -31,10 +32,24 @@ apply() {
     "$HOOK" reclone
 }
 
+still_splash() {
+    # the default entry when it kept its splash: the hook only rebuilds entries it
+    # made from a stock one, so a hand-made or pinned default is the owner's to edit
+    e="$(grub2-editenv - list 2>/dev/null | sed -n 's/^saved_entry=//p' | tail -n 1)"
+    e="$ENTRIES/${e%.conf}.conf"
+    grep -qsE '^options (.* )?(rhgb|splash|quiet)( |$)' "$e" && printf '%s\n' "$e"
+}
+
 case "${1:-status}" in
 status)
     if [ -f "$FLAG" ]; then echo "startup shows the rail"; else echo "startup keeps the distribution's setting (a splash, if it has one)"; fi ;;
-show) apply show; echo "The next boot shows the rail. Back: sudo schema-rail splash" ;;
+show)
+    apply show
+    if e="$(still_splash)"; then
+        echo "schema-rail: the entry that boots by default isn't one schema-init rebuilds. Remove 'rhgb', 'splash' and 'quiet' from its options line yourself: $e" >&2
+        exit 1
+    fi
+    echo "The next boot shows the rail. Back: sudo schema-rail splash" ;;
 splash) apply splash; echo "The next boot has the distribution's splash again." ;;
 -h|--help|help) usage ;;
 *) usage >&2; exit 64 ;;

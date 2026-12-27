@@ -20,6 +20,11 @@ env = dict(os.environ, SCHEMA_INIT_CONF_ROOT=CONF, SCHEMA_INIT_KI_HOOK=HOOK, KER
            SCHEMA_INIT_STATE_DIR=T, SCHEMA_INIT_PROC_CMDLINE="/dev/null", SCHEMA_INIT_SYSFS=T)
 def rail(*a):
     return subprocess.run(["sh", os.path.join(REPO, "scripts/schema-rail"), *a], env=env, capture_output=True, text=True)
+os.makedirs(T + "/bin")
+put(T + "/bin/grub2-editenv", '#!/bin/sh\n[ "$2" != list ] || echo "saved_entry=$(cat %s/saved)"\n' % T)
+os.chmod(T + "/bin/grub2-editenv", 0o755)
+env["PATH"] = T + "/bin:" + env["PATH"]
+put(T + "/saved", "schema-7.1.1")
 def hook(*a):
     subprocess.run(["sh", HOOK, *a], env=env, check=True, capture_output=True)
 
@@ -42,5 +47,8 @@ check("a later kernel follows", "rhgb" not in opts("schema-7.2.0") and "init=/us
 check("splash: exactly as before", rail("splash").returncode == 0 and opts("schema-7.1.1") == before)
 check("whole words only", "schema.quiet=1" in (entry("tok-7.3.0", "7.3.0", "ro schema.quiet=1 splash"), hook("add", "7.3.0"),
       rail("show"), opts("schema-7.3.0"))[-1] and "splash" not in opts("schema-7.3.0"))
+entry("schema-ssd-7.1.1", "7.1.1", "ro rhgb quiet init=/usr/bin/schema-init"); put(T + "/saved", "schema-ssd-7.1.1")
+r = rail("show")
+check("a hand-made default is named, not promised", r.returncode == 1 and "schema-ssd-7.1.1.conf" in r.stderr and "next boot" not in r.stdout)
 check("bad word: usage", rail("nope").returncode == 64)
 print("PASS" if all(res) else "FAIL"); sys.exit(0 if all(res) else 1)
