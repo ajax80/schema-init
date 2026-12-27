@@ -316,12 +316,21 @@ def install_image_service(manifest, name):
 def install_text_login(manifest):
     # systemd starts these on demand (autovt@), so --enabled never carries one, and
     # a box whose desktop won't start would have no way in from its own keyboard.
+    # The marker keeps a deleted copy deleted; %posttrans migrate reads it too.
+    marker = "var/lib/schema-init/rail-getty-added"
+    if os.path.exists(P(marker)):
+        return
+    os.makedirs(os.path.dirname(P(marker)), exist_ok=True)
+    open(P(marker), "w").close()
+    manifest.add_file("/" + marker)
     d = P("etc/schema-init/services")
     for name in os.listdir(d) if os.path.isdir(d) else ():
-        if name.endswith(".svc"):
+        if name.endswith((".svc", ".svc.disabled")):    # one switched off stays off
             with open(os.path.join(d, name), errors="replace") as f:
-                if re.search(r"^exec=.*getty$", f.read(), re.M):
-                    return
+                body = f.read()
+            # on a virtual console: a serial one is no use at the keyboard
+            if re.search(r"^exec=.*getty$", body, re.M) and re.search(r"^args=(.*[ /])?tty[0-9]", body, re.M):
+                return
     install_image_service(manifest, "getty-tty2")
 
 
