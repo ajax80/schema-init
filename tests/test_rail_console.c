@@ -17,14 +17,14 @@ static struct { unsigned long req; int op; } calls[64];
 static int ncalls, mode_reply = KD_TEXT, fail_n, fail_op = -1;
 static unsigned long fail_req;
 static unsigned char cmap_now[48];
-static int emblem_there, cols = 240;
+static int emblem_there, cols = 240, fail_errno = EIO;
 static unsigned set_w, set_h;   /* size of the last KD_FONT_OP_SET */
 
 static int fake(int fd, unsigned long req, void *arg) {
     (void)fd;
     int op = req == KDFONTOP ? (int)((struct console_font_op *)arg)->op : -1;
     if (ncalls < 64) { calls[ncalls].req = req; calls[ncalls].op = op; ncalls++; }
-    if (fail_n && req == fail_req && (fail_op < 0 || op == fail_op)) { fail_n--; errno = EIO; return -1; }
+    if (fail_n && req == fail_req && (fail_op < 0 || op == fail_op)) { fail_n--; errno = fail_errno; return -1; }
     switch (req) {
     case KDGETMODE: *(int *)arg = mode_reply; return 0;
     case KDFONTOP:
@@ -105,6 +105,8 @@ static void font_fail_each_step(void) {
     reset(); emblem_there = 1;
     assert(rc_font_keep(3) == 0 && called(KDFONTOP, -1) == 0);
     emblem_there = 0;
+    reset(); fail_req = PIO_UNIMAP; fail_n = 1;
+    assert(rc_font_keep(3) == -1);
     reset(); mode_reply = KD_GRAPHICS;
     assert(rc_font_keep(3) == 0 && called(KDFONTOP, -1) == 0);
 
@@ -197,8 +199,14 @@ static void late_style(void) {
     assert(ncalls == 1 && access(orig, F_OK) != 0);
 
     reset(); fail_req = KDFONTOP; fail_op = KD_FONT_OP_GET; fail_n = 1;   /* fbcon deferred */
+    fail_errno = ENOSYS;
     assert(rc_style_late(3, "rhgb quiet", "", "eurlatgr", orig, &font) == RC_LATE_NOT_YET);
     assert(called(PIO_CMAP, -1) == 0);
+    reset(); fail_errno = ENOSPC;                           /* a font too big to read: colours only */
+    fail_req = KDFONTOP; fail_op = KD_FONT_OP_GET; fail_n = 1;
+    assert(rc_style_late(3, "", "", "", orig, &font) == RC_LATE_ON);
+    assert(font == 0 && called(KDFONTOP, KD_FONT_OP_SET) == 0 && called(PIO_CMAP, -1) == 1);
+    fail_errno = EIO;
     reset();                                                /* ... and taken over by the next line */
     assert(rc_style_late(3, "rhgb quiet", "", "eurlatgr", orig, &font) == RC_LATE_ON);
     assert(font == 1 && called(KDFONTOP, KD_FONT_OP_SET) == 1 && called(PIO_CMAP, -1) == 1);

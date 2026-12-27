@@ -93,7 +93,8 @@ int rc_font_has(int fd, unsigned short cp) {
 }
 
 int rc_font_keep(int fd) {
-    return rc_styled(fd, "", "") && !rc_font_has(fd, 0xE000) && rc_font_load(fd) == RC_FONT_OK;
+    if (!rc_styled(fd, "", "") || rc_font_has(fd, 0xE000)) return 0;
+    return rc_font_load(fd) == RC_FONT_OK ? 1 : -1;
 }
 
 /* the purples lean blue-violet, the blues deeper: Jonathan picked it live 2026-11-20 */
@@ -160,7 +161,9 @@ rc_late_t rc_style_late(int fd, const char *cmdline, const char *rail_conf, cons
                         const char *orig_path, int *font) {
     int xres;
     *font = 0;
-    if (!rc_styled(fd, cmdline, rail_conf) || (xres = rc_vt_xres(fd)) < 0) return RC_LATE_NOT_YET;
+    if (!rc_styled(fd, cmdline, rail_conf)) return RC_LATE_NOT_YET;
+    /* any other failure (a font over 32 px reads as ENOSPC) is for good: colours only */
+    if ((xres = rc_vt_xres(fd)) < 0 && errno == ENOSYS) return RC_LATE_NOT_YET;
     if (rc_font_wanted(cmdline, rail_conf, vconsole_font, xres)) {
         /* boot's font is still on this VT, unless it is another VT or an older build's font */
         if (!rc_font_has(fd, 0xE000)) {

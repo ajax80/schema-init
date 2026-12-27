@@ -857,7 +857,7 @@ static int shut_fd = -1;
 #define RAIL_ORIG "/run/schema-init/console-orig"
 static int rail_on, rail_font, rail_shut_styled, rail_out_fd = STDOUT_FILENO;
 static int64_t rail_shut_start;
-static char rail_cmdline[4096], rail_conf[256];
+static char rail_cmdline[4096], rail_conf[256], rail_vfont[64];
 
 static int rail_write_out(const char *b, size_t n) {
     if (rail_out_fd == STDOUT_FILENO) {
@@ -956,7 +956,10 @@ static void rail_fill(rail_svc_t *r, const service_t *s) {
  * its font turns our glyphs to garbage. Only during the boot: /dev/console
  * follows the foreground VT, where someone may set a font of their own later. */
 static void rail_font_keep(void) {
-    if (rail_font && rail_booting()) rc_font_keep(STDOUT_FILENO);
+    if (!rail_font || !rail_booting() || rc_font_keep(STDOUT_FILENO) >= 0) return;
+    service_rail_note("console font lost and not loaded again; styled rail off");
+    rail_on = 0;
+    service_log_hook = NULL;
 }
 
 static void rail_hook(const service_t *svc, const char *event, const char *line, size_t n) {
@@ -968,18 +971,23 @@ static void rail_hook(const service_t *svc, const char *event, const char *line,
     }
     rail_fill(&r, svc);
     rail_font_keep();
+    if (!rail_on) {
+        rail_write_out(line, n);
+        return;
+    }
     rail_event(&r, (int)i, event);
 }
 
 static void rail_setup(int reexeced) {
-    char vf[64], host[128];
+    char host[128];
     int font = 0;
 
     read_small("/proc/cmdline", rail_cmdline, sizeof rail_cmdline);
     read_small("/etc/schema-init/rail", rail_conf, sizeof rail_conf);
+    /* read for shutdown too, which must not touch a disk that may be dead by then */
+    rail_vconsole_font(rail_vfont, sizeof rail_vfont);
     if (!rc_styled(STDOUT_FILENO, rail_cmdline, rail_conf)) return;
-    rail_vconsole_font(vf, sizeof vf);
-    if (rc_font_wanted(rail_cmdline, rail_conf, vf, rc_vt_xres(STDOUT_FILENO))) {
+    if (rc_font_wanted(rail_cmdline, rail_conf, rail_vfont, rc_vt_xres(STDOUT_FILENO))) {
         rc_font_result_t fr = rc_font_load(STDOUT_FILENO);
         if (fr == RC_FONT_OK) font = 1;
         else {
@@ -1007,6 +1015,7 @@ static int64_t rail_wake(int64_t now_m) {
     if (!rail_on) return WAKE_NONE;
     for (int i = 0; i < svc_count; i++) rail_fill(&v[i], &services[i]);
     rail_font_keep();
+    if (!rail_on) return WAKE_NONE;
     return rail_tick(v, svc_count, now_m);
 }
 
@@ -1029,12 +1038,10 @@ static size_t shut_flushed = 0;
  * until its service stops, so every shutdown line asks again. */
 static int shut_rail_off;
 static void shut_rail_try(void) {
-    char vf[64];
     int font;
 
     if (shut_rail_off || rail_shut_styled || shut_fd < 0) return;
-    rail_vconsole_font(vf, sizeof vf);
-    switch (rc_style_late(shut_fd, rail_cmdline, rail_conf, vf, RAIL_ORIG, &font)) {
+    switch (rc_style_late(shut_fd, rail_cmdline, rail_conf, rail_vfont, RAIL_ORIG, &font)) {
     case RC_LATE_NOT_YET: return;
     case RC_LATE_OFF: shut_rail_off = 1; return;
     case RC_LATE_ON: break;

@@ -10,14 +10,16 @@ void rc_set_ioctl(rc_ioctl_fn f);   /* tests inject failures; default ioctl(2) *
 /* fd is a VT in KD_TEXT and nothing switched the styling off */
 int rc_styled(int fd, const char *cmdline, const char *rail_conf);
 /* the console's width in pixels, asked of the VT itself: Fedora 45 kernels have no
- * /dev/fb0. -1 when it can't tell, as on the dummy console before fbcon takes over */
+ * /dev/fb0. -1 when it can't tell, errno ENOSYS
+ * on the dummy console before fbcon takes over */
 int rc_vt_xres(int fd);
 /* fb_xres -1: not known */
 int rc_font_wanted(const char *cmdline, const char *rail_conf, const char *vconsole_font, int fb_xres);
 
 typedef enum { RC_FONT_OK, RC_FONT_SKIPPED, RC_FONT_FAILED_RESTORED, RC_FONT_FAILED_UNRESTORED } rc_font_result_t;
 rc_font_result_t rc_font_load(int fd);
-/* our font again if something replaced it on a text VT; 1 when it had to */
+/* our font again if something replaced it on a text VT; 1 when it had to,
+ * -1 when that failed */
 int rc_font_keep(int fd);
 int rc_font_has(int fd, unsigned short cp); /* in the map of the font on fd right now */
 
