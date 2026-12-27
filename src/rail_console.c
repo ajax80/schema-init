@@ -93,8 +93,11 @@ int rc_font_has(int fd, unsigned short cp) {
 }
 
 int rc_font_keep(int fd) {
-    if (!rc_styled(fd, "", "") || rc_font_has(fd, 0xE000)) return 0;
-    return rc_font_load(fd) == RC_FONT_OK ? 1 : -1;
+    if (!rc_styled(fd, "", "")) return RC_KEEP_UNSEEN;
+    if (rc_font_has(fd, 0xE000)) return 0;
+    rc_font_result_t r = rc_font_load(fd);
+    if (r == RC_FONT_OK) return 1;
+    return r == RC_FONT_SKIPPED || rc_vt_xres(fd) < 0 ? RC_KEEP_LATER : -1;
 }
 
 /* the purples lean blue-violet, the blues deeper: Jonathan picked it live 2026-11-20 */

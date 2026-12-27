@@ -19,7 +19,10 @@ int rc_font_wanted(const char *cmdline, const char *rail_conf, const char *vcons
 typedef enum { RC_FONT_OK, RC_FONT_SKIPPED, RC_FONT_FAILED_RESTORED, RC_FONT_FAILED_UNRESTORED } rc_font_result_t;
 rc_font_result_t rc_font_load(int fd);
 /* our font again if something replaced it on a text VT; 1 when it had to,
- * -1 when that failed */
+ * -1 when that failed. RC_KEEP_LATER: the console takes no font right now (it
+ * sits on the dummy console while one graphics driver replaces another) */
+#define RC_KEEP_LATER 2
+#define RC_KEEP_UNSEEN 3   /* not a text VT now, so nothing checked */
 int rc_font_keep(int fd);
 int rc_font_has(int fd, unsigned short cp); /* in the map of the font on fd right now */
 

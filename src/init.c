@@ -956,7 +956,13 @@ static void rail_fill(rail_svc_t *r, const service_t *s) {
  * its font turns our glyphs to garbage. Only during the boot: /dev/console
  * follows the foreground VT, where someone may set a font of their own later. */
 static void rail_font_keep(void) {
-    if (!rail_font || !rail_booting() || rc_font_keep(STDOUT_FILENO) >= 0) return;
+    int r;
+    if (!rail_font || !rail_booting()) return;
+    r = rc_font_keep(STDOUT_FILENO);
+    if (r >= 0) {
+        if (r != RC_KEEP_UNSEEN) rail_set_font(r != RC_KEEP_LATER);
+        return;
+    }
     service_rail_note("console font lost and not loaded again; styled rail off");
     rail_on = 0;
     service_log_hook = NULL;
@@ -1044,10 +1050,13 @@ static void shut_rail_try(void) {
     if (rail_shut_styled) {
         /* our first text brings the real console up after a splash boot, and udev
          * answers that with vconsole-setup too */
-        if (rail_font && rc_font_keep(shut_fd) < 0) {
+        int r = rail_font ? rc_font_keep(shut_fd) : RC_KEEP_LATER;
+        if (r < 0) {
             rail_font = 0;
             rail_init(&rail_io, 0, 0, rail_shut_start);
             rail_shutdown_begin();
+        } else if (r != RC_KEEP_UNSEEN) {
+            rail_set_font(r != RC_KEEP_LATER);
         }
         return;
     }

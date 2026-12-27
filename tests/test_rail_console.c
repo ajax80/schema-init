@@ -107,8 +107,15 @@ static void font_fail_each_step(void) {
     emblem_there = 0;
     reset(); fail_req = PIO_UNIMAP; fail_n = 1;
     assert(rc_font_keep(3) == -1);
+    /* between two graphics drivers no font op works: later, not never */
+    reset(); fail_req = KDFONTOP; fail_n = 1; fail_errno = ENOSYS;
+    assert(rc_font_keep(3) == RC_KEEP_LATER && called(KDFONTOP, KD_FONT_OP_SET) == 0);
+    assert(rc_font_keep(3) == 1);
+    reset(); fail_req = KDFONTOP; fail_op = KD_FONT_OP_SET; fail_n = 1;   /* a console that refuses ours */
+    assert(rc_font_keep(3) == -1);
+    fail_errno = EIO;
     reset(); mode_reply = KD_GRAPHICS;
-    assert(rc_font_keep(3) == 0 && called(KDFONTOP, -1) == 0);
+    assert(rc_font_keep(3) == RC_KEEP_UNSEEN && called(KDFONTOP, -1) == 0);
 
     reset(); fail_req = GIO_UNIMAP; fail_n = 1;
     assert(rc_font_load(3) == RC_FONT_SKIPPED);
