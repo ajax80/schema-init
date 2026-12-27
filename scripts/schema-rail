@@ -1,0 +1,41 @@
+#!/bin/sh
+# schema-rail: show the boot rail at startup, or the distribution's splash.
+# Only the schema-init boot entries change, through the kernel-install hook, which
+# also applies the choice to every kernel installed later. The stock systemd
+# entries and the snapshots keep their splash.
+set -eu
+CONF_ROOT="${SCHEMA_INIT_CONF_ROOT:-/etc/schema-init}"
+HOOK="${SCHEMA_INIT_KI_HOOK:-/usr/lib/kernel/install.d/99-schema-init.install}"
+FLAG="$CONF_ROOT/no-splash"
+
+usage() {
+    echo "usage: schema-rail [status | show | splash]"
+    echo "  show    show the boot rail at startup, no splash"
+    echo "  splash  the distribution's splash again"
+    echo "Takes effect at the next boot."
+}
+
+apply() {
+    if [ "$(id -u)" != 0 ] && [ -z "${SCHEMA_INIT_CONF_ROOT:-}" ]; then
+        echo "schema-rail: run it as root: sudo schema-rail $1" >&2
+        exit 1
+    fi
+    if [ ! -f "$CONF_ROOT/boot-default" ] || [ ! -x "$HOOK" ]; then
+        echo "schema-rail: schema-init doesn't manage the boot entries here. Remove 'rhgb', 'splash' and 'quiet' from the kernel command line yourself." >&2
+        exit 1
+    fi
+    case "$1" in
+        show) : > "$FLAG" ;;
+        splash) rm -f "$FLAG" ;;
+    esac
+    "$HOOK" reclone
+}
+
+case "${1:-status}" in
+status)
+    if [ -f "$FLAG" ]; then echo "startup shows the rail"; else echo "startup keeps the distribution's setting (a splash, if it has one)"; fi ;;
+show) apply show; echo "The next boot shows the rail. Back: sudo schema-rail splash" ;;
+splash) apply splash; echo "The next boot has the distribution's splash again." ;;
+-h|--help|help) usage ;;
+*) usage >&2; exit 64 ;;
+esac

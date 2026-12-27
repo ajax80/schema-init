@@ -52,6 +52,8 @@ Watch the boot unfold on a text console. Each service gets a line and a colour s
   <img src="docs/images/rail-vt.webp" alt="Fedora 45 console recording showing schema-init starting services, then stopping them during shutdown.">
 </picture>
 
+Still seeing your distribution's splash at startup? `sudo schema-rail show` swaps it for the rail, `sudo schema-rail splash` brings it back.
+
 [Console setup](docs/operations.md#the-rail-on-the-console) · [Watch the boot and shutdown rail](https://cdn.jsdelivr.net/gh/ajax80/schema-init@66475ecb6efe31f2d16b4cc506b0ea1b43140fbf/assets/schema-init-rail.mp4) (25 s · Fedora 45 VM · still stretches shortened)
 
 ## Try it
