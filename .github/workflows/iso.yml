@@ -57,7 +57,8 @@ jobs:
           mkdir -p base
           if ! { [ -f "base/$BASE" ] && echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet; }; then
               for u in $BASE_URLS; do
-                  curl -fsSL --retry 5 --retry-all-errors -C - -o "base/$BASE" "$u/$BASE" &&
+                  # a mirror that hangs or crawls gives way to the next one
+                  curl -fsSL --connect-timeout 20 --speed-limit 200000 --speed-time 30 --retry 2 --retry-all-errors -C - -o "base/$BASE" "$u/$BASE" &&
                       echo "$BASE_SHA256  base/$BASE" | sha256sum -c --quiet && break
                   rm -f "base/$BASE"
               done
