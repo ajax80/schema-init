@@ -18,6 +18,7 @@ for d in ("distros/fedora-kde/scripts", "distros/fedora-installer/rail/services"
     os.makedirs(os.path.join(fakerepo, d))
 open(os.path.join(fakerepo, "distros/fedora-kde/scripts/plasma-session-start.sh"), "w").write("#!/bin/sh\n")
 open(os.path.join(fakerepo, "distros/fedora-installer/rail/services/dbus.svc"), "w").write("name=dbus\n")
+open(os.path.join(fakerepo, "distros/fedora-installer/rail/services/getty-tty2.svc"), "w").write("name=getty-tty2\n")
 open(os.path.join(fakerepo, "distros/fedora-installer/migrate/prevent-set.list"), "w").write(
     "script plasma-session-start.sh\nservice dbus\n")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
