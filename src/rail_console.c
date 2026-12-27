@@ -33,6 +33,13 @@ int rc_styled(int fd, const char *cmdline, const char *rail_conf) {
     return !has_word(cmdline, "schema.rail=plain") && !has_word(rail_conf, "plain");
 }
 
+int rc_vt_xres(int fd) {
+    struct console_font_op op = { .op = KD_FONT_OP_GET, .width = 32, .height = 32, .charcount = 512 };   /* no .data: sizes only */
+    struct winsize ws;
+    if (xioctl(fd, KDFONTOP, &op) < 0 || xioctl(fd, TIOCGWINSZ, &ws) < 0) return -1;
+    return (int)(op.width * ws.ws_col);
+}
+
 int rc_font_wanted(const char *cmdline, const char *rail_conf, const char *vconsole_font, int fb_xres) {
     if (fb_xres < 1280) return 0;
     if (has_word(cmdline, "schema.rail_font=off") || has_word(rail_conf, "nofont")) return 0;
@@ -83,6 +90,10 @@ int rc_font_has(int fd, unsigned short cp) {
     for (unsigned i = 0; i < map.entry_ct; i++)
         if (saved_map[i].unicode == cp) return 1;
     return 0;
+}
+
+int rc_font_keep(int fd) {
+    return rc_styled(fd, "", "") && !rc_font_has(fd, 0xE000) && rc_font_load(fd) == RC_FONT_OK;
 }
 
 /* the purples lean blue-violet, the blues deeper: Jonathan picked it live 2026-11-20 */
@@ -143,4 +154,21 @@ int rc_palette_restore(const char *orig_path, const char *vt_path) {
     r = xioctl(fd, PIO_CMAP, orig);
     close(fd);
     return r < 0 ? -1 : 0;
+}
+
+rc_late_t rc_style_late(int fd, const char *cmdline, const char *rail_conf, const char *vconsole_font,
+                        const char *orig_path, int *font) {
+    int xres;
+    *font = 0;
+    if (!rc_styled(fd, cmdline, rail_conf) || (xres = rc_vt_xres(fd)) < 0) return RC_LATE_NOT_YET;
+    if (rc_font_wanted(cmdline, rail_conf, vconsole_font, xres)) {
+        /* boot's font is still on this VT, unless it is another VT or an older build's font */
+        if (!rc_font_has(fd, 0xE000)) {
+            rc_font_result_t fr = rc_font_load(fd);
+            if (fr == RC_FONT_SKIPPED) return RC_LATE_NOT_YET;
+            if (fr != RC_FONT_OK) return RC_LATE_OFF;
+        }
+        *font = 1;
+    }
+    return rc_palette_apply(fd, orig_path) < 0 ? RC_LATE_OFF : RC_LATE_ON;
 }

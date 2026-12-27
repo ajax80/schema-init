@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,6 +17,7 @@ static struct { unsigned long req; int op; } calls[64];
 static int ncalls, mode_reply = KD_TEXT, fail_n, fail_op = -1;
 static unsigned long fail_req;
 static unsigned char cmap_now[48];
+static int emblem_there, cols = 240;
 static unsigned set_w, set_h;   /* size of the last KD_FONT_OP_SET */
 
 static int fake(int fd, unsigned long req, void *arg) {
@@ -37,10 +39,11 @@ static int fake(int fd, unsigned long req, void *arg) {
         return 0;
     case GIO_UNIMAP: {
         struct unimapdesc *u = arg;
-        if (u->entries) { u->entries[0].unicode = 0x41; u->entries[0].fontpos = 65; }
+        if (u->entries) { u->entries[0].unicode = emblem_there ? 0xE000 : 0x41; u->entries[0].fontpos = 65; }
         u->entry_ct = 1;
         return 0;
     }
+    case TIOCGWINSZ: ((struct winsize *)arg)->ws_col = (unsigned short)cols; return 0;
     case GIO_CMAP: memset(arg, 0x11, 48); return 0;
     case PIO_CMAP: memcpy(cmap_now, arg, 48); return 0;
     default: return 0;
@@ -95,6 +98,15 @@ static void font_fail_each_step(void) {
     assert(rc_font_has(3, 0xE000) == 0);
     reset(); fail_req = GIO_UNIMAP; fail_n = 1;
     assert(rc_font_has(3, 0x41) == 0);
+
+    /* vconsole-setup replaced it: loaded again; still there, or a desktop's VT: left alone */
+    reset();
+    assert(rc_font_keep(3) == 1 && called(KDFONTOP, KD_FONT_OP_SET) == 1);
+    reset(); emblem_there = 1;
+    assert(rc_font_keep(3) == 0 && called(KDFONTOP, -1) == 0);
+    emblem_there = 0;
+    reset(); mode_reply = KD_GRAPHICS;
+    assert(rc_font_keep(3) == 0 && called(KDFONTOP, -1) == 0);
 
     reset(); fail_req = GIO_UNIMAP; fail_n = 1;
     assert(rc_font_load(3) == RC_FONT_SKIPPED);
@@ -173,8 +185,51 @@ static void palette(void) {
     assert(called(PIO_CMAP, -1) == 0);
 }
 
+/* a splash kept boot plain; shutdown asks again until the VT is text and has a font */
+static void late_style(void) {
+    char dir[] = "/tmp/rclateXXXXXX", orig[128];
+    int font = 9;
+    assert(mkdtemp(dir));
+    snprintf(orig, sizeof orig, "%s/console-orig", dir);
+
+    reset(); mode_reply = KD_GRAPHICS;                      /* the desktop still has it */
+    assert(rc_style_late(3, "rhgb quiet", "", "eurlatgr", orig, &font) == RC_LATE_NOT_YET);
+    assert(ncalls == 1 && access(orig, F_OK) != 0);
+
+    reset(); fail_req = KDFONTOP; fail_op = KD_FONT_OP_GET; fail_n = 1;   /* fbcon deferred */
+    assert(rc_style_late(3, "rhgb quiet", "", "eurlatgr", orig, &font) == RC_LATE_NOT_YET);
+    assert(called(PIO_CMAP, -1) == 0);
+    reset();                                                /* ... and taken over by the next line */
+    assert(rc_style_late(3, "rhgb quiet", "", "eurlatgr", orig, &font) == RC_LATE_ON);
+    assert(font == 1 && called(KDFONTOP, KD_FONT_OP_SET) == 1 && called(PIO_CMAP, -1) == 1);
+    assert(access(orig, F_OK) == 0);
+
+    reset(); emblem_there = 1;                              /* boot's font is still loaded */
+    assert(rc_style_late(3, "", "", "", orig, &font) == RC_LATE_ON);
+    assert(font == 1 && called(KDFONTOP, KD_FONT_OP_SET) == 0);
+    emblem_there = 0;
+
+    reset();                                                /* the box's own font: colours only */
+    assert(rc_style_late(3, "", "", "ter-v32b", orig, &font) == RC_LATE_ON);
+    assert(font == 0 && called(KDFONTOP, KD_FONT_OP_SET) == 0);
+
+    reset(); cols = 100;                                    /* 800 px: too narrow for the font */
+    assert(rc_vt_xres(3) == 800);
+    assert(rc_style_late(3, "", "", "", orig, &font) == RC_LATE_ON && font == 0);
+    cols = 240;
+
+    reset(); fail_req = PIO_UNIMAP; fail_n = 1;             /* a real failure: no second try */
+    assert(rc_style_late(3, "", "", "", orig, &font) == RC_LATE_OFF);
+
+    reset();
+    assert(rc_style_late(3, "schema.rail=plain", "", "", orig, &font) == RC_LATE_NOT_YET);
+    unlink(orig);
+    rmdir(dir);
+}
+
 int main(void) {
     rc_set_ioctl(fake);
+    late_style();
     styled_rules();
     font_wanted_rules();
     font_fail_each_step();

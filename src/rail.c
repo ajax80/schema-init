@@ -419,6 +419,7 @@ void rail_event(const rail_svc_t *s, int idx, const char *event) {
 
 void rail_arm_settle(void) { R.armed = 1; }
 void rail_shutdown_begin(void) { R.shutdown = 1; }
+int rail_booting(void) { return R.io && !R.finished && !R.runtime_only && !R.shutdown; }
 
 int64_t rail_tick(const rail_svc_t *v, int n, int64_t now_ms) {
     int64_t next = INT64_MAX;
