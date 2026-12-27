@@ -95,6 +95,19 @@ extra_args() {
     done | tr '\n' ' ' | tr -s ' ' | sed 's/^ *//; s/ *$//'
 }
 
+no_splash() {
+    # stdin = an options line. loglevel=4 for quiet: kernel warnings still show,
+    # its chatter doesn't run through the rail
+    awk '{ out = ""
+           for (i = 1; i <= NF; i++) {
+               w = $i
+               if (w == "rhgb" || w == "splash") continue
+               if (w == "quiet") w = "loglevel=4"
+               out = out (out == "" ? "" : " ") w
+           }
+           print out }'
+}
+
 newest_schema_version() {
     # only entries this hook made (schema-<kernel> with a stock twin): sort -V
     # ranks schema-init.conf and schema-good-*.conf above any kernel version
@@ -266,6 +279,7 @@ clone() {
             "options "*)
                 # 10_linux writes a trailing space when GRUB_CMDLINE_LINUX_DEFAULT is empty
                 line="$(printf '%s' "$line" | sed 's/[[:space:]]*$//')"
+                [ ! -f "$CONF_ROOT/no-splash" ] || line="$(printf '%s\n' "$line" | no_splash)"   # schema-rail show
                 case "$line" in
                     *init=*schema-init*) : ;;   # already a schema-init entry, any path
                     *) line="$line init=$init" ;;

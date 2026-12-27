@@ -168,6 +168,7 @@ install: all fonts/schema-10x20.psfu.gz
 	install -D -m 0644 config/systemd/selinux-autorelabel.conf $(DESTDIR)/usr/lib/systemd/system/selinux-autorelabel.service.d/60-schema-init.conf
 	install -m 0755 scripts/schema-snapshot $(DESTDIR)$(BINDIR)/schema-snapshot
 	install -m 0755 scripts/schema-upgrade $(DESTDIR)$(BINDIR)/schema-upgrade
+	install -m 0755 scripts/schema-rail $(DESTDIR)$(BINDIR)/schema-rail
 	install -Dm0644 services/schema-bootok.svc.example $(DESTDIR)$(PREFIX)/share/schema-init/schema-bootok.svc.example
 	install -D -m 0755 scripts/schema-upgrade-verdict $(DESTDIR)/usr/libexec/schema-init/schema-upgrade-verdict
 	install -Dm0644 scripts/schema-upgrade-notice.desktop $(DESTDIR)$(SYSCONFDIR)/xdg/autostart/schema-upgrade-notice.desktop
@@ -502,6 +503,7 @@ test: schema-init schema-init-pi schema-coredump schema-recorder schema-ctl sche
 	sh tests/test_snapshot_identity.sh
 	python3 tests/test_akmod_test.py
 	python3 tests/test_schema_upgrade.py
+	python3 tests/test_schema_rail.py
 	$(CC) $(CFLAGS) tests/test_svc_audit0.c src/service.c src/watch.c src/seccomp.c src/schema.c src/group.c src/caps.c src/ns.c src/landlock.c -lrt -o $(TESTDIR)/audit0 && $(TESTDIR)/audit0
 	sh tests/test_zram_sizes.sh
 	sh tests/test_binfmt_apply.sh
