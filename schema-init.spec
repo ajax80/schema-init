@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.45
+Version:        0.4.46
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -696,6 +696,23 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Sat Dec 26 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.46-1
+- The shutdown rail has its colours and font after a splash boot too, and the
+  font loads on Fedora 45, whose kernel has no /dev/fb0. The emblem leads the
+  rail's banner (#763, #765)
+- schema-rail show: the boot rail at startup in place of the splash;
+  schema-rail splash brings the splash back (#767)
+- Boxes converted from Fedora get a password login on console 2
+  (Ctrl+Alt+F2), as installer ones have. Upgrades add it once, when nothing
+  uses that console; delete getty-tty2.svc to go without (#766)
+- Offline updates mount /boot and the EFI partition before installing, and
+  install nothing when that fails (#764)
+- Boxes migrated by hand get the org.freedesktop.systemd1 service, without
+  which dnf5 offline reboot failed (#762)
+- schema-upgrade: --rollback works after the upgrade confirmed itself, and
+  status lists failed services and an incomplete service list (#758, #759, #761)
+- schema-dbus accepts tabs and line breaks around match rule keys (#760)
+
 * Thu Dec 24 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.45-1
 - An upgrade that changes a .svc PID 1 has loaded no longer needs a reboot to
   go through: PID 1 switches live, that service keeps its old settings until
