@@ -165,6 +165,7 @@ for failure in ("dbus-arm", "armed", "usr/bin/schema-udev.bak-preflip", None):
                 continue
         assert failure is None
         services = root / "etc/schema-init/services"
+        check("text login on tty2", (services / "getty-tty2.svc").exists())
         check("machine-id unit", (services / "machine-id.svc").exists()
               and "dep=machine-id" in (services / "dbus.svc").read_text().splitlines())
         check("desktop ordering", "dep=desktop-groups" in (services / "plasma-autologin.svc").read_text().splitlines())

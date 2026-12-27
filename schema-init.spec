@@ -372,6 +372,31 @@ if grep -qs '^exec=/usr/libexec/schema-init/schema-sysctl-apply$' "$svcd/sysctl.
     fi
 fi
 
+# A migrated rail had no text login at all: systemd starts gettys on demand, so
+# the import never saw one, and a box whose desktop broke had no way in from its
+# keyboard. Give it the installer rail's tty2 login, once. A getty on any virtual
+# console counts, switched off too, and the marker keeps a deleted copy deleted.
+# Not while a desktop has tty2: a login prompt there would land on top of it. The
+# next upgrade tries again.
+if [ -f "$svcd/dbus.svc" ] && [ ! -e "$st/rail-getty-added" ]; then
+    mkdir -p "$st"
+    getty=
+    for f in "$svcd"/*.svc "$svcd"/*.svc.disabled; do
+        if grep -qsE '^exec=.*getty$' "$f" && grep -qsE '^args=(.*[ /])?tty[0-9]' "$f"; then getty=1; fi
+    done
+    if [ -n "$getty" ]; then
+        touch "$st/rail-getty-added"
+    elif [ "$(cat /sys/class/tty/tty0/active 2>/dev/null)" != tty2 ] &&
+         ! grep -qsx 'VTNR=2' /run/systemd/sessions/* &&
+         cp %{_datadir}/%{name}/migrate/distros/fedora-installer/rail/services/getty-tty2.svc "$svcd/getty-tty2.svc"; then
+        touch "$st/rail-getty-added"
+        echo "schema-init: added a text login on console 2 (Ctrl+Alt+F2); delete getty-tty2.svc to go without, it is not added again"
+        if [ "$(cat /proc/1/comm 2>/dev/null)" = schema-init ] && [ /proc/1/root -ef / ] && [ -S /run/schema-init.sock ]; then
+            %{_bindir}/schema-ctl add "$svcd/getty-tty2.svc" >/dev/null || echo "schema-init: the text login starts at next boot"
+        fi
+    fi
+fi
+
 # network-manager.svc had no stop_timeout_sec: NetworkManager's ~2.7 s clean
 # exit ran past the 3 s default at shutdown and it was KILLED. Give a copy
 # without its own 10 s, once; it applies from the next boot.

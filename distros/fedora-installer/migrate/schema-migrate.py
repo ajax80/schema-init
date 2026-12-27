@@ -313,6 +313,27 @@ def install_image_service(manifest, name):
     manifest.add_file(rel)
 
 
+def install_text_login(manifest):
+    # systemd starts these on demand (autovt@), so --enabled never carries one, and
+    # a box whose desktop won't start would have no way in from its own keyboard.
+    # The marker keeps a deleted copy deleted; %posttrans migrate reads it too.
+    marker = "var/lib/schema-init/rail-getty-added"
+    if os.path.exists(P(marker)):
+        return
+    os.makedirs(os.path.dirname(P(marker)), exist_ok=True)
+    open(P(marker), "w").close()
+    manifest.add_file("/" + marker)
+    d = P("etc/schema-init/services")
+    for name in os.listdir(d) if os.path.isdir(d) else ():
+        if name.endswith((".svc", ".svc.disabled")):    # one switched off stays off
+            with open(os.path.join(d, name), errors="replace") as f:
+                body = f.read()
+            # on a virtual console: a serial one is no use at the keyboard
+            if re.search(r"^exec=.*getty$", body, re.M) and re.search(r"^args=(.*[ /])?tty[0-9]", body, re.M):
+                return
+    install_image_service(manifest, "getty-tty2")
+
+
 GATE_DIR = "etc/systemd/system/"
 GATE_UNITS = {"schema-first-account-gate.service": "schema-first-account-gate.service",
               "plasma-setup.conf": "plasma-setup.service.d/50-schema-first-account.conf",
@@ -1626,6 +1647,7 @@ def _deploy_image_profile(profile, run, flip):
     install_unit_helpers(m)
     install_session_support(profile, m)
     import_enabled_units(m, run=run)
+    install_text_login(m)
     install_image_service(m, "desktop-groups")
     _add_unit_dep("plasma-autologin", "desktop-groups")
     # Fedora orders both livesys units Before=display-manager: livesys creates
@@ -1675,6 +1697,8 @@ def do_deploy(run=subprocess.run, dry_run=False, prebuilt=False):
     install_session_support(profile, m, dry_run=dry_run)
     install_packages(m, run=run, dry_run=dry_run)
     import_enabled_units(m, run=run, dry_run=dry_run)
+    if not dry_run:
+        install_text_login(m)
     # grub2-mkconfig FIRST: Fedora's BLS sync rewrites every loader entry's
     # options from the canonical cmdline, so it must run before the schema
     # entry is written or it strips the init= override we just added.

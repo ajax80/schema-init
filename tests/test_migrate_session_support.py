@@ -32,6 +32,24 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 m.main(["--deploy", "--prebuilt"], run=lambda *a, **k: type("R", (), {"returncode": 0, "stdout": ""})())
 check("wizard skips desktop-groups", not os.path.exists(os.path.join(root, "etc/schema-init/services/desktop-groups.svc")))
 
+getty = os.path.join(root, "etc/schema-init/services/getty-tty2.svc")
+check("text login on tty2", "args=tty2" in open(getty).read().splitlines())
+body = open(getty).read()
+mark, mine = os.path.join(root, "var/lib/schema-init/rail-getty-added"), os.path.join(os.path.dirname(getty), "mine.svc")
+check("marked, so a deleted copy stays deleted", os.path.exists(mark))
+os.remove(getty)
+m.install_text_login(m.Manifest())
+check("deploy again after deleting it: not added", not os.path.exists(getty))
+def again(path, text):
+    os.remove(mark)
+    open(path, "w").write(text)
+    m.install_text_login(m.Manifest())
+    os.remove(path)
+    return os.path.exists(getty)
+check("a getty under another name counts", not again(mine, body))
+check("one switched off stays off", not again(getty + ".disabled", body))
+check("a serial getty doesn't count", again(mine, "exec=/sbin/agetty\nargs=ttyS0\n"))
+
 def mode(rel):
     return stat.S_IMODE(os.stat(os.path.join(root, rel)).st_mode)
 
@@ -47,6 +65,7 @@ check("wizard autostart in the user's ~/.config/autostart", os.path.exists(ua))
 mf = open(os.path.join(root, m.Manifest.PATH)).read()
 check("session files recorded for uninstall", "/usr/local/lib/schema/schema-autostart-runner.sh" in mf
       and "/home/jandoe/.config/autostart/schema-wizard.desktop" in mf)
+check("text login recorded for uninstall", "/etc/schema-init/services/getty-tty2.svc" in mf)
 
 m.teardown(root)
 check("teardown removes the user autostart", not os.path.exists(ua))
