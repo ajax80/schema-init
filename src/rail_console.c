@@ -41,7 +41,9 @@ int rc_vt_xres(int fd) {
 }
 
 int rc_font_wanted(const char *cmdline, const char *rail_conf, const char *vconsole_font, int fb_xres) {
-    if (fb_xres < 1024) return 0;   /* boot asks once, often on firmware's 1024x768 before the real driver loads */
+    /* 100 columns of ours. Not 1024: boot often asks on firmware's 1024x768, before the real
+     * driver loads, and with our font on that screen measures 1020 (whole columns only) */
+    if (fb_xres < 1000) return 0;
     if (has_word(cmdline, "schema.rail_font=off") || has_word(rail_conf, "nofont")) return 0;
     /* the box's own font choice wins; the stock ones (eurlatgr, Debian's Fixed) don't count as a choice */
     return !vconsole_font || !vconsole_font[0] || !strcmp(vconsole_font, "eurlatgr") ||
