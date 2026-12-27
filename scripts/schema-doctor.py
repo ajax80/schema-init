@@ -1455,20 +1455,21 @@ class MigratePackage(Check):
                     return None
         except OSError:
             return None
-        if os.path.isdir(os.path.join(ROOT, "usr/share/schema-init/migrate")):
-            return None
-        # only the RPMs are split this way; the deb and a source build have no such package
+        # Ask rpm, not the package's folder: make install-migrate fills that too. Only
+        # the RPMs are split this way; the deb and a source build have no such package.
         try:
-            rc = subprocess.run(["rpm", "-q", "schema-init"], capture_output=True, timeout=20).returncode
+            base, migrate = (
+                subprocess.run(["rpm", "-q", p], capture_output=True, timeout=20).returncode == 0
+                for p in ("schema-init", "schema-init-migrate"))
         except (OSError, subprocess.SubprocessError):
             return None
-        if rc != 0:
+        if migrate or not base:
             return None
         return Finding(
             detail="schema-init-migrate is not installed, so this box has no systemctl command for "
                    "schema-init and upgrades add no service fixes — run: "
                    "sudo dnf install schema-init-migrate",
-            healable=False)
+            healable=False, color=AMBER)   # a set colour puts the command in --status
 
 
 REGISTRY.append(MigratePackage())
