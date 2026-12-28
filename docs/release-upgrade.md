@@ -100,8 +100,10 @@ and its boot entries have been moved and tested independently.
 
 With a separate `/boot`, `--rollback --for-good` also points
 `/etc/kernel/cmdline` and the boot entries of the kernels the snapshot has at the
-snapshot, so later kernel updates stay on it. It ends with the commands that
-remove the newer kernels and the old root. Run them after a restart. Subvolumes
-inside the old root, such as `/var/lib/machines`, are not part of the snapshot:
-it has empty directories there. The commands delete them, so save their contents
-first. The old `/home` is left alone.
+snapshot, so later kernel updates stay on it, and drops the schema-init entries of
+kernels only the old root has. It ends with the commands that remove those kernels
+and the old root. Run them after a restart; the same command shows them again.
+Subvolumes inside the old root, such as `/var/lib/machines`, are not part of the
+snapshot: it has empty directories there. The commands delete them, so save their
+contents first. If one of them is `/home` or is mounted by an fstab, no delete
+command is given. A separate old `/home` is left alone.

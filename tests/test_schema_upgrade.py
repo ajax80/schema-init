@@ -440,11 +440,13 @@ rm -rf "$R/top/$5-home";;
 *) exit 1;;
 esac""")
     b.stub("findmnt", "echo disk")
-    b.stub("btrfs", """case "$2" in
+    btrfs_stub = """case "$2" in
 list) echo 'ID 1 gen 2 top level 5 uuid original path system'
-test ! -e "$R/nested" || printf 'ID 7 gen 2 top level 1 uuid n1 path system/var/lib/machines\nID 8 gen 2 top level 7 uuid n2 path system/var/lib/machines/a b\nID 9 gen 2 top level 5 uuid n3 path system2/x\n';;
-show) case "$3" in */system) echo UUID: original;; *-home) echo UUID: home;; *-stage-*) echo UUID: snap;; *) echo UUID: "$(cat "$R/uuid")";; esac;;
-esac""")
+test ! -e "$R/nested" || printf 'ID 7 gen 2 top level 1 uuid n1 path system/var/lib/machines\nID 8 gen 2 top level 7 uuid n2 path system/var/lib/machines/a b\nID 9 gen 2 top level 5 uuid n3 path system2/x path system/y\n'
+test ! -e "$R/nested" || cat "$R/nested";;
+show) case "$3" in */machines) echo UUID: n1;; */a\\ b) echo UUID: n2;; */z|*/system/home) echo UUID: n4;; */system) echo UUID: original;; *-home) echo UUID: home;; *-stage-*) echo UUID: snap;; *) echo UUID: "$(cat "$R/uuid")";; esac;;
+esac"""
+    b.stub("btrfs", btrfs_stub)
 
     def recovery(snapshot=False, separate=False):
         restore()
@@ -537,14 +539,18 @@ esac""")
             b.put("/usr/lib/modules/%s/modules.dep" % v, "")
         for entry, v, flags in (("id-7.3-1.fc45", "7.3-1.fc45", "subvol=system"), ("schema-7.3-1.fc45", "7.3-1.fc45", "compress=zstd:1,subvol=/system"),
                                 ("schema-7.2-1.fc45", "7.2-1.fc45", "subvol=system,noatime"), ("id-0-rescue-id", "0-rescue-id", "subvol=system"),
-                                ("schema-7.4-1.fc46", "7.4-1.fc46", "subvol=system"), ("other", "7.3-1.fc45", "subvol=system2")):
+                                ("id-7.4-1.fc46", "7.4-1.fc46", "subvol=system"), ("schema-7.4-1.fc46", "7.4-1.fc46", "subvol=system"),
+                                ("schema-7.1-1.fc45", "7.2-1.fc45", "subvolid=256,subvol=system"), ("other", "7.3-1.fc45", "subvol=system2")):
             b.put("/boot/loader/entries/%s.conf" % entry, f"title t\nversion {v}\nlinux /vmlinuz-{v}\noptions root=UUID=1 ro rootflags={flags} quiet\n")
+        with (root / "boot/loader/entries/id-7.3-1.fc45.conf").open("ab") as f:
+            f.write(b"# caf\xe9\n")
+        b.put("/top/system/var/lib/machines/a b/.keep", "")
         return env
 
-    entry = lambda e: (root / "boot/loader/entries" / (e + ".conf")).read_text()
+    entry = lambda e: (root / "boot/loader/entries" / (e + ".conf")).read_text("latin-1")
     want = {"id-7.3-1.fc45": f"rootflags=subvol={name} ", "schema-7.3-1.fc45": f"rootflags=compress=zstd:1,subvol={name} ",
             "schema-7.2-1.fc45": f"rootflags=subvol={name},noatime ", "id-0-rescue-id": f"rootflags=subvol={name} ",
-            "schema-7.4-1.fc46": "rootflags=subvol=system ", "other": "rootflags=subvol=system2 "}
+            "id-7.4-1.fc46": "rootflags=subvol=system ", "schema-7.1-1.fc45": f"rootflags=subvol={name} ", "other": "rootflags=subvol=system2 "}
     # kernel-install builds new entries from cmdline and moves the default to them: any
     # left on the old root undoes the rollback at the next kernel update (VM, 2026-12-27)
     for cutpoint in (None, 1, 2, 3):
@@ -557,9 +563,34 @@ esac""")
         assert (root / "etc/kernel/cmdline").read_text() == f"root=UUID=1 ro rootflags=subvol={name} rhgb quiet\n"
         for e, flags in want.items():
             assert flags in entry(e), (cutpoint, e, entry(e))
+        # the kernel-install hook makes the highest schema-* entry the default
+        assert entry("id-7.3-1.fc45").endswith("caf\xe9\n") and not (root / "boot/loader/entries/schema-7.4-1.fc46.conf").exists()
         assert "kernel-install remove 7.4-1.fc46\n" in out and "remove 7.3" not in out and "rescue" not in out, out
         assert "btrfs subvolume delete '/mnt/system/var/lib/machines/a b' /mnt/system/var/lib/machines /mnt/system\n" in out, out
-        assert "system2" not in out and "/home" in out, out
+        assert "system2" not in out and "old /home stays" in out, out
+        assert stage("--rollback", "--for-good", success=True) == out[out.index("Restart. If"):]
+    # a box rolled back by 0.4.47 still has its entries on the old root
+    b.put("/etc/kernel/cmdline", "rootflags=subvol=system\n")
+    stage("--rollback", "--for-good", success=True)
+    assert name in (root / "etc/kernel/cmdline").read_text()
+    b.put("/uuid", "original")
+    stage("--rollback", "--for-good")
+    b.put("/uuid", "snap")
+    b.stub("btrfs", """case "$2" in list) echo 'ID 3 gen 2 top level 5 uuid snap path x';; show) echo UUID: snap;; esac""")
+    assert "already gone" in stage("--rollback", "--for-good", success=True)
+    b.stub("btrfs", btrfs_stub)
+    for case, row in (("link", "system/tmp/link/z"), ("home", "system/home"), ("fstab", None)):
+        env = kernels(True)
+        b.put("/nested", f"ID 10 gen 2 top level 5 uuid n4 path {row}\n" if row else "")
+        b.put("/top/elsewhere/z/.keep", "")
+        b.put("/top/system/home/.keep", "")
+        (root / "top/system/tmp").mkdir(parents=True)
+        (root / "top/system/tmp/link").symlink_to(root / "top/elsewhere")
+        if case == "fstab":
+            b.put("/etc/fstab", "UUID=1 /var/lib/machines btrfs subvol=/system/var/lib/machines 0 0\n")
+        out = decide("--rollback", "--for-good")
+        assert "subvolume delete" not in out and "by hand" in out and "phase=rolled-back" in state.read_text(), out
+        assert case == "link" or "/mnt/" + (row or "system/var/lib/machines") + "\n" in out, out
     env = kernels(True)
     decide("--retry")
     assert "subvol=system " in (root / "etc/kernel/cmdline").read_text() and "subvol=system " in entry("id-7.3-1.fc45")
