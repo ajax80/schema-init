@@ -28,6 +28,8 @@ class Box:
         self.put("/proc/1/comm", "schema-init\n")
         self.put("/boot/grub2/grubenv", ("# GRUB Environment Block\nsaved_entry=x\n").ljust(1024, "#"))
         self.put("/usr/share/dnf5/repos.d/fusion.repo", "[fusion]\nname=f\nenabled=1\n[off]\nenabled=0\n")
+        self.put("/mounts", "/boot/efi\n")
+        self.put("/boot/efi/EFI/.keep", "")
         self.stub("schema-ctl", "exit 0")
         self.stub("findmnt", "echo btrfs")
         self.stub("busctl", "exit 0")
@@ -129,7 +131,7 @@ check("/boot in fstab, not mounted", fstab, 1, "/boot is in fstab but not mounte
 check("stale fstab line for /boot", lambda b: (fstab(b), b.put("/proc/sys/kernel/osrelease", "7.3\n"), b.put("/boot/vmlinuz-7.3", "")), 0,
       "the fstab line is stale")
 def boot(b):
-    fstab(b); b.put("/mounts", "/boot\n")
+    fstab(b); b.put("/mounts", "/boot\n/boot/efi\n")
     for f, n in (("vmlinuz-7", 19), ("initramfs-7.img", 57), ("initramfs-0-rescue-x.img", 187)):
         b.put("/boot/" + f, ""); os.truncate(b.root + "/boot/" + f, n << 20)
 check("/boot: the rescue image is not counted", boot, 0, "202 needed")
@@ -149,6 +151,12 @@ check("dnf cannot ask for the offline reboot: runs under another name", lambda b
       b.put("/etc/schema-init/services/mine.svc", "name=mine\nexec=/usr/local/bin/schema-systemd1.py\n")), 1,
       "schema-ctl log mine", absent="cp /usr")
 check("truncated grubenv", lambda b: b.put("/boot/grub2/grubenv", ""), 1, "damaged")
+bios = lambda b: b.put("/mounts", "\n")
+uefi = lambda b: (bios(b), b.put("/sys/firmware/efi/.keep", ""))
+check("BIOS: the dry run says so", bios, 1, "starts in BIOS mode")
+check("UEFI without a mounted ESP", uefi, 1, "not mounted at /boot/efi", absent="BIOS")
+check("ESP in fstab, not mounted: said once", lambda b: (uefi(b), b.put("/etc/fstab", "UUID=3 /boot/efi vfat defaults 0 2\n")), 1,
+      "/boot/efi is in fstab but not mounted", absent="not mounted at /boot/efi")
 check("new python", lambda b: b.stub("rpm", 'case "$*" in *akmod*) ;; *) printf 3.14.2 ;; esac'), 0, "python goes 3.14 -> 3.15")
 
 b = Box()
@@ -346,7 +354,7 @@ try:
                     assert "Install the boot" in stage("46", answers="n\n")
                 else:
                     b.put("/mounts", "")
-                    assert "ESP" in stage("46", answers="y\n")
+                    assert "BIOS mode" in stage("46", answers="y\n")
                 assert "upgrade --refresh" not in (root / "calls").read_text()
         except AssertionError:
             problems.append(case)
@@ -433,7 +441,8 @@ rm -rf "$R/top/$5-home";;
 esac""")
     b.stub("findmnt", "echo disk")
     b.stub("btrfs", """case "$2" in
-list) echo 'ID 1 gen 2 top level 5 uuid original path system';;
+list) echo 'ID 1 gen 2 top level 5 uuid original path system'
+test ! -e "$R/nested" || printf 'ID 7 gen 2 top level 1 uuid n1 path system/var/lib/machines\nID 8 gen 2 top level 7 uuid n2 path system/var/lib/machines/a b\nID 9 gen 2 top level 5 uuid n3 path system2/x\n';;
 show) case "$3" in */system) echo UUID: original;; *-home) echo UUID: home;; *-stage-*) echo UUID: snap;; *) echo UUID: "$(cat "$R/uuid")";; esac;;
 esac""")
 
@@ -519,8 +528,49 @@ esac""")
             assert "rolled-back" not in state.read_text()
             out = decide("--rollback", "--for-good")
             assert "phase=rolled-back" in state.read_text() and "boot_counter" not in env.read_text()
-            assert ("kernel-install remove" in out) == separate and "btrfs subvolume delete" in out and ("Keep the old root" in out) != separate, out
+            assert "btrfs subvolume delete /mnt/system\n" in out and ("Keep the old root" in out) != separate, out
             assert name in (root / "top/schema-snapshot-pins").read_text()
+    def kernels(separate):
+        env = recovery(True, separate)
+        b.put("/etc/kernel/cmdline", "root=UUID=1 ro rootflags=subvol=system rhgb quiet\n")
+        for v in ("7.3-1.fc45", "7.2-1.fc45"):
+            b.put("/usr/lib/modules/%s/modules.dep" % v, "")
+        for entry, v, flags in (("id-7.3-1.fc45", "7.3-1.fc45", "subvol=system"), ("schema-7.3-1.fc45", "7.3-1.fc45", "compress=zstd:1,subvol=/system"),
+                                ("schema-7.2-1.fc45", "7.2-1.fc45", "subvol=system,noatime"), ("id-0-rescue-id", "0-rescue-id", "subvol=system"),
+                                ("schema-7.4-1.fc46", "7.4-1.fc46", "subvol=system"), ("other", "7.3-1.fc45", "subvol=system2")):
+            b.put("/boot/loader/entries/%s.conf" % entry, f"title t\nversion {v}\nlinux /vmlinuz-{v}\noptions root=UUID=1 ro rootflags={flags} quiet\n")
+        return env
+
+    entry = lambda e: (root / "boot/loader/entries" / (e + ".conf")).read_text()
+    want = {"id-7.3-1.fc45": f"rootflags=subvol={name} ", "schema-7.3-1.fc45": f"rootflags=compress=zstd:1,subvol={name} ",
+            "schema-7.2-1.fc45": f"rootflags=subvol={name},noatime ", "id-0-rescue-id": f"rootflags=subvol={name} ",
+            "schema-7.4-1.fc46": "rootflags=subvol=system ", "other": "rootflags=subvol=system2 "}
+    # kernel-install builds new entries from cmdline and moves the default to them: any
+    # left on the old root undoes the rollback at the next kernel update (VM, 2026-12-27)
+    for cutpoint in (None, 1, 2, 3):
+        env = kernels(True)
+        b.put("/nested", "")
+        if cutpoint:
+            b.put("/cut", str(cutpoint))
+            decide("--rollback", "--for-good", success=False)
+        out = decide("--rollback", "--for-good")
+        assert (root / "etc/kernel/cmdline").read_text() == f"root=UUID=1 ro rootflags=subvol={name} rhgb quiet\n"
+        for e, flags in want.items():
+            assert flags in entry(e), (cutpoint, e, entry(e))
+        assert "kernel-install remove 7.4-1.fc46\n" in out and "remove 7.3" not in out and "rescue" not in out, out
+        assert "btrfs subvolume delete '/mnt/system/var/lib/machines/a b' /mnt/system/var/lib/machines /mnt/system\n" in out, out
+        assert "system2" not in out and "/home" in out, out
+    env = kernels(True)
+    decide("--retry")
+    assert "subvol=system " in (root / "etc/kernel/cmdline").read_text() and "subvol=system " in entry("id-7.3-1.fc45")
+    # /boot inside the root: GRUB reads the old root's entries, and those stay as they are
+    env = kernels(False)
+    decide("--rollback", "--for-good")
+    assert name in (root / "etc/kernel/cmdline").read_text() and "subvol=system " in entry("id-7.3-1.fc45")
+    env = recovery(True, True)
+    decide("--rollback", "--for-good")
+    assert not (root / "etc/kernel/cmdline").exists()
+    print("  ok  --for-good moves the kernel boot settings to the snapshot")
     for damage in ("next", "foreign", "esp", "home", "id", "target", "snap_uuid", "root_uuid"):
         env = recovery(True)
         if damage in ("next", "foreign"):

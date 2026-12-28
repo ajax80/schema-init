@@ -14,6 +14,7 @@ with exit 0 if nothing stands in the way, 1 otherwise.
 | akmods | `akmods.svc` has no `start_timeout_sec=`, so the module build would be killed after 90 s |
 | Offline reboot | `org.freedesktop.systemd1` (`schema-systemd1.svc`) does not answer: dnf asks it for the reboot that starts the installation |
 | GRUB | `grubenv` is damaged or has no `saved_entry` |
+| Firmware | the machine starts in BIOS mode, or the ESP isn't mounted at `/boot/efi` |
 
 The oldest kernel going, as in any kernel update, is not counted as a removal.
 
@@ -23,7 +24,9 @@ go to an older version, snapshots that hold on to old files, kernel modules to
 rebuild, and a new Python version. It does not test that the modules build.
 
 On a root that isn't btrfs `schema-upgrade release N` refuses: without a
-snapshot there is no way back. The steps by hand:
+snapshot there is no way back. It also refuses in BIOS mode, because its
+recovery commands find GRUB through the ESP. The steps by hand (not yet tested
+in BIOS mode):
 
 1. `dnf upgrade --refresh`, then reboot once on the old release.
 2. `schema-upgrade release N --dry-run`
@@ -94,3 +97,11 @@ the ESP's Fedora grub.cfg and its prefix. Inspect that prefix's grubenv with
 `grub2-editenv PATH list`. With /boot inside the root, GRUB may still use the
 original root's copy while the snapshot is running. Keep that root until GRUB
 and its boot entries have been moved and tested independently.
+
+With a separate `/boot`, `--rollback --for-good` also points
+`/etc/kernel/cmdline` and the boot entries of the kernels the snapshot has at the
+snapshot, so later kernel updates stay on it. It ends with the commands that
+remove the newer kernels and the old root. Run them after a restart. Subvolumes
+inside the old root, such as `/var/lib/machines`, are not part of the snapshot:
+it has empty directories there. The commands delete them, so save their contents
+first. The old `/home` is left alone.

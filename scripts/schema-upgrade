@@ -320,6 +320,13 @@ def check_boot():
         say("FAIL", "/boot/grub2/grubenv is damaged or has no saved_entry (%d bytes)" % len(env))
     else:
         say("PASS", "grubenv is intact")
+    if is_mount("/boot/efi"):
+        return
+    if not os.path.isdir(ROOT + "/sys/firmware/efi"):
+        say("FAIL", "this machine starts in BIOS mode, and schema-upgrade only handles UEFI so far",
+            "docs/release-upgrade.md has the steps by hand")
+    elif not re.search(r"^[^#\s]\S*\s+/boot/efi/?\s", read("/etc/fstab") or "", re.M):   # check_space names that one
+        say("FAIL", "the EFI system partition is not mounted at /boot/efi")
 
 
 def check_python(t):
@@ -420,7 +427,6 @@ def check(a):
     check_python(t)
     require(not counts["FAIL"], "preflight failed")
     service = base / "etc/schema-init/services/schema-bootok.svc"
-    require(is_mount("/boot/efi"), "mount the ESP first")
     if not service.exists() or not service.read_bytes().strip():
         ask("Install the boot confirmation service?")
         service.parent.mkdir(parents=True, exist_ok=True)
@@ -805,6 +811,52 @@ def recovery_pair(volume, s, finishing):
     return root, home
 
 
+def repoint(old, name):
+    # kernel-install builds each new entry from /etc/kernel/cmdline, and the hook makes the
+    # newest kernel's entry the default: one left on the old root undoes the rollback at
+    # the next kernel update or removal
+    flags = re.compile(r"(\brootflags=(?:[^\s,]+,)*subvol=)/?" + re.escape(old) + r"(?=[,\s]|$)")
+    paths, foreign = [base / "etc/kernel/cmdline"], set()
+    if is_mount("/boot"):   # else GRUB reads the old root's /boot
+        paths += sorted((base / "boot/loader/entries").glob("*.conf"))
+    for path in paths:
+        if not path.is_file():
+            continue
+        text = path.read_text()
+        moved = flags.sub(lambda m: m[1] + name, text)
+        if moved == text:
+            continue
+        if path.suffix == ".conf":
+            kernel = re.search(r"^linux\s+\S*/vmlinuz-(\S+)", text, re.M)
+            if not kernel:
+                continue
+            if not kernel[1].startswith("0-rescue-") and not (base / "usr/lib/modules" / kernel[1]).is_dir():
+                foreign.add(kernel[1])   # only the old root has its modules
+                continue
+        write(path, moved.encode(), path.stat().st_mode & 0o777)
+    return sorted(foreign)
+
+
+def cleanup_advice(volume, old, uuid, foreign):
+    nested = re.findall(r" path (" + re.escape(old) + r"/.+)$", command("btrfs", "subvolume", "list", str(volume)), re.M)
+    if is_mount("/boot"):
+        print("Restart. If all is well, this removes the old root:")
+        for kernel in foreign:
+            print("  kernel-install remove", kernel)
+    else:
+        print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot, this removes it:")
+    disk = command("findmnt", "-nro", "SOURCE", "-T", str(base) if ROOT else "/").split("[")[0]
+    print("  mount -o subvolid=5", disk, "/mnt")
+    print("  btrfs subvolume show", shlex.quote("/mnt/" + old), "  # its UUID must be", uuid)
+    # a parent only goes once the subvolumes inside it are gone
+    print("  btrfs subvolume delete", *(shlex.quote("/mnt/" + path) for path in sorted(nested, reverse=True) + [old]))
+    if nested:
+        print("The snapshot has only empty directories where the old root has subvolumes. Save what you need from them first:")
+        for path in sorted(nested):
+            print("  " + path[len(old):])
+    print("The old /home stays. It has the files changed since the upgrade.")
+
+
 def recover(a, volume):
     local = record(directory / "run")
     status = a.cmd == "status"
@@ -885,6 +937,8 @@ def recover(a, volume):
         require(environment(path) == env, "GRUB changed before writing")
         if a.for_good and env["saved_entry"] != name:
             change(path, "saved_entry", name)
+        if a.for_good:
+            foreign = repoint(str(original.relative_to(volume)), name)
         if action in ("rollback", "retry"):
             # --keep removed it. The counter is what arms the guard, so it goes last
             if env.get("schema_fallback_id") is None:
@@ -916,12 +970,7 @@ def recover(a, volume):
     if a.finish or a.for_good:
         esp_backup(s).unlink(missing_ok=True)
     if a.for_good:
-        if is_mount("/boot"):
-            print(f"After verifying a boot, remove the Fedora {s['target']} kernels with kernel-install remove VERSION, then")
-        else:
-            print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot,")
-        print("mount subvolid=5 on /mnt, verify UUID", s["root_uuid"], "then run btrfs subvolume delete",
-              shlex.quote("/mnt/" + str(original.relative_to(volume))))
+        cleanup_advice(volume, str(original.relative_to(volume)), s["root_uuid"], foreign)
 
 
 def main():
