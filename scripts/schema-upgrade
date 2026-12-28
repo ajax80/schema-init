@@ -320,6 +320,13 @@ def check_boot():
         say("FAIL", "/boot/grub2/grubenv is damaged or has no saved_entry (%d bytes)" % len(env))
     else:
         say("PASS", "grubenv is intact")
+    if is_mount("/boot/efi"):
+        return
+    if not os.path.isdir(ROOT + "/sys/firmware/efi"):
+        say("FAIL", "this machine starts in BIOS mode, and schema-upgrade only handles UEFI so far",
+            "docs/release-upgrade.md has the steps by hand")
+    elif not re.search(r"^[^#\s]\S*\s+/boot/efi/?\s", read("/etc/fstab") or "", re.M):   # check_space names that one
+        say("FAIL", "the EFI system partition is not mounted at /boot/efi")
 
 
 def check_python(t):
@@ -420,7 +427,6 @@ def check(a):
     check_python(t)
     require(not counts["FAIL"], "preflight failed")
     service = base / "etc/schema-init/services/schema-bootok.svc"
-    require(is_mount("/boot/efi"), "mount the ESP first")
     if not service.exists() or not service.read_bytes().strip():
         ask("Install the boot confirmation service?")
         service.parent.mkdir(parents=True, exist_ok=True)
@@ -805,6 +811,91 @@ def recovery_pair(volume, s, finishing):
     return root, home
 
 
+def repoint(old, name):
+    # kernel-install builds each new entry from /etc/kernel/cmdline, and the hook makes the
+    # newest kernel's entry the default: one left on the old root undoes the rollback at
+    # the next kernel update or removal
+    def move(m):
+        options = m[2].split(",")
+        if not {"subvol=" + old, "subvol=/" + old} & set(options):
+            return m[0]
+        # a subvolid= would still name the old root, and btrfs refuses the mismatch
+        return m[1] + ",".join("subvol=" + name if o.startswith("subvol=") else o
+                               for o in options if not o.startswith("subvolid="))
+
+    paths, foreign, kernels = [base / "etc/kernel/cmdline"], set(), {}
+    if is_mount("/boot"):   # else GRUB reads the old root's /boot
+        paths += sorted((base / "boot/loader/entries").glob("*.conf"))
+    for path in paths:
+        if not path.is_file():
+            continue
+        text = path.read_bytes().decode(errors="surrogateescape")   # someone else's entry may be in any encoding
+        kernel = re.search(r"^linux\s+\S*/vmlinuz-(\S+)", text, re.M)
+        if path.suffix == ".conf":
+            if not kernel:
+                continue
+            kernels.setdefault(kernel[1], []).append(path)
+        moved = re.sub(r"(?<!\S)(rootflags=)(\S+)", move, text)
+        if moved == text:
+            continue
+        if path.suffix == ".conf" and not kernel[1].startswith("0-rescue-") \
+                and not (base / "usr/lib/modules" / kernel[1]).is_dir():
+            foreign.add(kernel[1])   # only the old root has its modules
+            continue
+        write(path, moved.encode(errors="surrogateescape"), path.stat().st_mode & 0o777)
+    for kernel in foreign:
+        # the hook would pick it as the newest when any other kernel is removed; the stock entry stays
+        ours = base / "boot/loader/entries" / ("schema-" + kernel + ".conf")
+        if ours in kernels[kernel] and len(kernels[kernel]) > 1:
+            ours.unlink()
+    return sorted(foreign)
+
+
+def cleanup_advice(volume, original, uuid, foreign):
+    old = str(original.relative_to(volume))
+    listing = command("btrfs", "subvolume", "list", "-u", str(volume))
+    rows = re.findall(r"^ID \d+ gen \d+ top level \d+ uuid (\S+) path (.+)$", listing, re.M)
+    rows = [(u, path) for u, path in rows if path.startswith(old + "/")]
+    nested = sorted(path for _, path in rows)
+    # users can create subvolumes: a crafted name or a symlink must not steer a delete that root pastes
+    trusted = all(path.isprintable() and (volume / path).resolve() == volume / path and (volume / path).is_dir()
+                  and identity(volume / path) == u for u, path in rows)
+    mounted = {old + "/home"}
+    for root in (base, original):
+        fstab = root / "etc/fstab"
+        if fstab.is_file():
+            lines = [line.split() for line in fstab.read_text(errors="replace").splitlines() if not line.lstrip().startswith("#")]
+            mounted |= {o[7:].strip("/") for f in lines if len(f) > 3 for o in f[3].split(",") if o.startswith("subvol=")}
+    if is_mount("/boot"):
+        print("Restart. If all is well, this removes the old root:")
+        for kernel in foreign:
+            print("  kernel-install remove", kernel)
+    else:
+        print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot, this removes it:")
+    disk = command("findmnt", "-nro", "SOURCE", "-T", str(base) if ROOT else "/").split("[")[0]
+    # not /mnt: users could swap a path there between this check and the delete
+    top = "/root/old-root/"
+    print("  mkdir -p", top)
+    print("  mount -o subvolid=5", disk, top)
+    print("  btrfs subvolume show", shlex.quote(top + old), "  # its UUID must be", uuid)
+    keep = [path for path in nested if path in mounted]
+    if not trusted:
+        print("  Then delete the old root by hand: a subvolume inside it is not what its name says. Compare btrfs subvolume list -u " + top)
+    elif keep:
+        print("  Then delete the old root by hand. These inside it are /home or mounted by an fstab; move them out first:")
+        for path in keep:
+            print("    " + shlex.quote(top + path))
+    else:
+        # a parent only goes once the subvolumes inside it are gone
+        print("  btrfs subvolume delete", *(shlex.quote(top + path) for path in nested[::-1] + [old]))
+        if nested:
+            print("The snapshot has only empty directories where the old root has subvolumes. Save what you need from them first:")
+            for path in nested:
+                print("  " + path[len(old):])
+        print("The old /home stays. It has the files changed since the upgrade.")
+    print("To see this again: schema-upgrade release --rollback --for-good")
+
+
 def recover(a, volume):
     local = record(directory / "run")
     status = a.cmd == "status"
@@ -822,6 +913,16 @@ def recover(a, volume):
     if local["phase"] in ("finished", "rolled-back", "cancelled"):
         require(status or (local["phase"] == "finished" and a.finish) or
                 (local["phase"] == "rolled-back" and a.for_good), "run already closed")
+        if not status and a.for_good:
+            require(identity(base) != local["root_uuid"], "wrong running root for this decision")
+            if not re.search(r"\buuid " + re.escape(local["root_uuid"]) + " path ", command("btrfs", "subvolume", "list", "-u", str(volume))):
+                print("The old root is already gone.")
+                return
+            original = original_root(volume, local["root_uuid"])
+            s = record(original / "var/lib/schema-upgrade/run")
+            require(s["id"] == local["id"] and identity(base) == s["snap_uuid"], "different upgrade records")
+            foreign = repoint(str(original.relative_to(volume)), s["name"])   # 0.4.47 and older didn't
+            cleanup_advice(volume, original, s["root_uuid"], foreign)
         return
     current = identity(base)
     snapshot = current != local["root_uuid"]
@@ -885,6 +986,8 @@ def recover(a, volume):
         require(environment(path) == env, "GRUB changed before writing")
         if a.for_good and env["saved_entry"] != name:
             change(path, "saved_entry", name)
+        if a.for_good:
+            foreign = repoint(str(original.relative_to(volume)), name)
         if action in ("rollback", "retry"):
             # --keep removed it. The counter is what arms the guard, so it goes last
             if env.get("schema_fallback_id") is None:
@@ -916,12 +1019,7 @@ def recover(a, volume):
     if a.finish or a.for_good:
         esp_backup(s).unlink(missing_ok=True)
     if a.for_good:
-        if is_mount("/boot"):
-            print(f"After verifying a boot, remove the Fedora {s['target']} kernels with kernel-install remove VERSION, then")
-        else:
-            print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot,")
-        print("mount subvolid=5 on /mnt, verify UUID", s["root_uuid"], "then run btrfs subvolume delete",
-              shlex.quote("/mnt/" + str(original.relative_to(volume))))
+        cleanup_advice(volume, original, s["root_uuid"], foreign)
 
 
 def main():
