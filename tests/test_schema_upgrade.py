@@ -530,7 +530,7 @@ esac"""
             assert "rolled-back" not in state.read_text()
             out = decide("--rollback", "--for-good")
             assert "phase=rolled-back" in state.read_text() and "boot_counter" not in env.read_text()
-            assert "btrfs subvolume delete /mnt/system\n" in out and ("Keep the old root" in out) != separate, out
+            assert "btrfs subvolume delete /root/old-root/system\n" in out and ("Keep the old root" in out) != separate, out
             assert name in (root / "top/schema-snapshot-pins").read_text()
     def kernels(separate):
         env = recovery(True, separate)
@@ -566,7 +566,7 @@ esac"""
         # the kernel-install hook makes the highest schema-* entry the default
         assert entry("id-7.3-1.fc45").endswith("caf\xe9\n") and not (root / "boot/loader/entries/schema-7.4-1.fc46.conf").exists()
         assert "kernel-install remove 7.4-1.fc46\n" in out and "remove 7.3" not in out and "rescue" not in out, out
-        assert "btrfs subvolume delete '/mnt/system/var/lib/machines/a b' /mnt/system/var/lib/machines /mnt/system\n" in out, out
+        assert "btrfs subvolume delete '/root/old-root/system/var/lib/machines/a b' /root/old-root/system/var/lib/machines /root/old-root/system\n" in out, out
         assert "system2" not in out and "old /home stays" in out, out
         assert stage("--rollback", "--for-good", success=True) == out[out.index("Restart. If"):]
     # a box rolled back by 0.4.47 still has its entries on the old root
@@ -590,7 +590,7 @@ esac"""
             b.put("/etc/fstab", "UUID=1 /var/lib/machines btrfs subvol=/system/var/lib/machines 0 0\n")
         out = decide("--rollback", "--for-good")
         assert "subvolume delete" not in out and "by hand" in out and "phase=rolled-back" in state.read_text(), out
-        assert case == "link" or "/mnt/" + (row or "system/var/lib/machines") + "\n" in out, out
+        assert case == "link" or "/root/old-root/" + (row or "system/var/lib/machines") + "\n" in out, out
     env = kernels(True)
     decide("--retry")
     assert "subvol=system " in (root / "etc/kernel/cmdline").read_text() and "subvol=system " in entry("id-7.3-1.fc45")

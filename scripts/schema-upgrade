@@ -873,18 +873,21 @@ def cleanup_advice(volume, original, uuid, foreign):
     else:
         print("Keep the old root while GRUB uses its /boot. After moving GRUB and verifying a boot, this removes it:")
     disk = command("findmnt", "-nro", "SOURCE", "-T", str(base) if ROOT else "/").split("[")[0]
-    print("  mount -o subvolid=5", disk, "/mnt")
-    print("  btrfs subvolume show", shlex.quote("/mnt/" + old), "  # its UUID must be", uuid)
+    # not /mnt: users could swap a path there between this check and the delete
+    top = "/root/old-root/"
+    print("  mkdir -p", top)
+    print("  mount -o subvolid=5", disk, top)
+    print("  btrfs subvolume show", shlex.quote(top + old), "  # its UUID must be", uuid)
     keep = [path for path in nested if path in mounted]
     if not trusted:
-        print("  Then delete the old root by hand: a subvolume inside it is not what its name says. Compare btrfs subvolume list -u /mnt")
+        print("  Then delete the old root by hand: a subvolume inside it is not what its name says. Compare btrfs subvolume list -u " + top)
     elif keep:
         print("  Then delete the old root by hand. These inside it are /home or mounted by an fstab; move them out first:")
         for path in keep:
-            print("    " + shlex.quote("/mnt/" + path))
+            print("    " + shlex.quote(top + path))
     else:
         # a parent only goes once the subvolumes inside it are gone
-        print("  btrfs subvolume delete", *(shlex.quote("/mnt/" + path) for path in nested[::-1] + [old]))
+        print("  btrfs subvolume delete", *(shlex.quote(top + path) for path in nested[::-1] + [old]))
         if nested:
             print("The snapshot has only empty directories where the old root has subvolumes. Save what you need from them first:")
             for path in nested:
