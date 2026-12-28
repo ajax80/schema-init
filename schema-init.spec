@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.47
+Version:        0.4.48
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -696,6 +696,18 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Sun Dec 27 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.48-1
+- schema-upgrade release --rollback --for-good stays on the older release.
+  Before, the cleanup it printed, or any later kernel update, booted the old
+  root again; with that root deleted the machine no longer started. The
+  cleanup now names the exact kernels and subvolumes. Repeating the command
+  shows it again and repairs the boot settings of a rolled-back box (#773)
+- schema-upgrade says at once that it can't upgrade a machine that starts in
+  BIOS mode; the dry run used to pass there (#773)
+- The boot rail has its font and emblem on screens from 1000 pixels wide, so
+  also where the graphics driver loads late (#772)
+- schema-doctor says when a Fedora box runs without schema-init-migrate (#771)
+
 * Sun Dec 27 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.47-1
 - The boot rail keeps its colours when the kernel swaps graphics drivers while
   it draws; 0.4.46 (tagged, never released) went on in plain white, as on the
