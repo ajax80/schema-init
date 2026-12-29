@@ -30,6 +30,7 @@ class Box:
         self.put("/usr/share/dnf5/repos.d/fusion.repo", "[fusion]\nname=f\nenabled=1\n[off]\nenabled=0\n")
         self.put("/mounts", "/boot/efi\n")
         self.put("/boot/efi/EFI/.keep", "")
+        self.put("/sys/firmware/efi/.keep", "")
         self.stub("schema-ctl", "exit 0")
         self.stub("findmnt", "echo btrfs")
         self.stub("busctl", "exit 0")
@@ -151,9 +152,10 @@ check("dnf cannot ask for the offline reboot: runs under another name", lambda b
       b.put("/etc/schema-init/services/mine.svc", "name=mine\nexec=/usr/local/bin/schema-systemd1.py\n")), 1,
       "schema-ctl log mine", absent="cp /usr")
 check("truncated grubenv", lambda b: b.put("/boot/grub2/grubenv", ""), 1, "damaged")
-bios = lambda b: b.put("/mounts", "\n")
-uefi = lambda b: (bios(b), b.put("/sys/firmware/efi/.keep", ""))
-check("BIOS: the dry run says so", bios, 1, "starts in BIOS mode")
+uefi = lambda b: b.put("/mounts", "\n")
+bios = lambda b: shutil.rmtree(b.root + "/sys/firmware/efi")
+check("BIOS: the dry run says so", lambda b: (uefi(b), bios(b)), 1, "starts in BIOS mode")
+check("BIOS with an ESP mounted", bios, 1, "starts in BIOS mode")
 check("UEFI without a mounted ESP", uefi, 1, "not mounted at /boot/efi", absent="BIOS")
 check("ESP in fstab, not mounted: said once", lambda b: (uefi(b), b.put("/etc/fstab", "UUID=3 /boot/efi vfat defaults 0 2\n")), 1,
       "/boot/efi is in fstab but not mounted", absent="not mounted at /boot/efi")
@@ -305,6 +307,11 @@ try:
     assert "does not answer" in stage("46", answers="y\n")
     assert "arm --id" not in (root / "calls").read_text() and not (root / "env").exists()
     b.stub("busctl", "exit 0")
+    # nor when the firmware was switched to BIOS mode since, with the ESP still mounted
+    bios(b)
+    assert "BIOS mode" in stage("46", answers="y\n")
+    assert "arm --id" not in (root / "calls").read_text() and not (root / "env").exists()
+    b.put("/sys/firmware/efi/.keep", "")
     b.put("/cut-arm", "")
     stage("46", answers="y\n")
     (root / "cut-arm").unlink()
@@ -319,7 +326,7 @@ try:
     fixture = Path(b.d) / "fixture"
     shutil.copytree(root, fixture)
     problems = []
-    for case in ("partial", "root-only", "gone", "replaced", "incomplete", "empty-service", "no-esp", "dry"):
+    for case in ("partial", "root-only", "gone", "replaced", "incomplete", "empty-service", "bios", "bios-cancel", "dry"):
         try:
             record = dict(line.split("=", 1) for line in state.read_text().splitlines())
             snap = root / "top" / record["name"]
@@ -343,6 +350,10 @@ try:
                 stage("--cancel", success=True)
                 assert "phase=cancelled" in state.read_text() and not (root / "env").read_text()
                 assert ("offline clean" in (root / "calls").read_text()) == (case == "incomplete")
+            elif case == "bios-cancel":
+                bios(b)
+                stage("--cancel", success=True)
+                assert "phase=cancelled" in state.read_text() and not (root / "env").read_text()
             elif case == "dry":
                 stage("46", "--dry-run", success=True)
             else:
@@ -353,7 +364,7 @@ try:
                     b.put("/etc/schema-init/services/schema-bootok.svc", "")
                     assert "Install the boot" in stage("46", answers="n\n")
                 else:
-                    b.put("/mounts", "")
+                    bios(b)
                     assert "BIOS mode" in stage("46", answers="y\n")
                 assert "upgrade --refresh" not in (root / "calls").read_text()
         except AssertionError:
