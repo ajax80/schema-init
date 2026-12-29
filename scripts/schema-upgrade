@@ -309,6 +309,13 @@ def check_offline_reboot():
         *err.strip().splitlines()[:1], *fix)
 
 
+BIOS = "this machine starts in BIOS mode, and schema-upgrade only handles UEFI so far"
+
+
+def is_uefi():
+    return os.path.isdir(ROOT + "/sys/firmware/efi")
+
+
 def check_boot():
     p = ROOT + "/boot/grub2/grubenv"
     try:
@@ -320,12 +327,11 @@ def check_boot():
         say("FAIL", "/boot/grub2/grubenv is damaged or has no saved_entry (%d bytes)" % len(env))
     else:
         say("PASS", "grubenv is intact")
-    if is_mount("/boot/efi"):
-        return
-    if not os.path.isdir(ROOT + "/sys/firmware/efi"):
-        say("FAIL", "this machine starts in BIOS mode, and schema-upgrade only handles UEFI so far",
-            "docs/release-upgrade.md has the steps by hand")
-    elif not re.search(r"^[^#\s]\S*\s+/boot/efi/?\s", read("/etc/fstab") or "", re.M):   # check_space names that one
+    # before the mount: a machine started in BIOS mode can have an ESP too, which its GRUB never reads
+    if not is_uefi():
+        say("FAIL", BIOS, "docs/release-upgrade.md has the steps by hand")
+    # check_space names one that is in fstab
+    elif not is_mount("/boot/efi") and not re.search(r"^[^#\s]\S*\s+/boot/efi/?\s", read("/etc/fstab") or "", re.M):
         say("FAIL", "the EFI system partition is not mounted at /boot/efi")
 
 
@@ -625,6 +631,8 @@ def stage(a):
     if a.cancel:
         cancel(s)
         return
+    # a resumed run may be past check(), and the firmware setting may have changed since
+    require(s["phase"] == "check" or is_uefi(), BIOS)
     if s["phase"] == "check":
         check(a)
         before = command("rpm", "-qa", "--qf", "%{NEVRA}\\n", "kernel*", "schema-init*")
