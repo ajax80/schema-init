@@ -64,8 +64,8 @@ Still seeing your distribution's splash at startup? `sudo schema-rail show` swap
 
 | Live ISO | Mirror | SHA-256 |
 |---|---|---|
-| [Fedora 45 KDE](https://archive.org/details/schema-init-live-fedora45-68151827) (3.5 GiB) | [SourceForge](https://sourceforge.net/projects/schema-init/files/Fedora-KDE-Desktop-Live-45.schema.68151827.x86_64.iso/download) | `d0674f182ebe66d4095f2f80f45671fd1f3f350f526d8ec7fcc0ab10b87daa5e` |
-| [Fedora 44 KDE](https://archive.org/details/schema-init-live-fedora44-68151827) (3.4 GiB) | [SourceForge](https://sourceforge.net/projects/schema-init/files/Fedora-KDE-Desktop-Live-44.schema.68151827.x86_64.iso/download) | `251c80d1ccdcef05b946a6d6bc17488a3372d790f57e32cb30bcb03c737bdf46` |
+| [Fedora 45 KDE](https://archive.org/details/schema-init-live-fedora45-95611e7d) (3.5 GiB) | [SourceForge](https://sourceforge.net/projects/schema-init/files/Fedora-KDE-Desktop-Live-45.schema.95611e7d.x86_64.iso/download) | `4e93665799024e57035f5a87aeca99a44775e761b9396c6e97de8fce3c2b20a0` |
+| [Fedora 44 KDE](https://archive.org/details/schema-init-live-fedora44-95611e7d) (3.4 GiB) | [SourceForge](https://sourceforge.net/projects/schema-init/files/Fedora-KDE-Desktop-Live-44.schema.95611e7d.x86_64.iso/download) | `e0b2a7cd258837ea68f355e1d7e5cb121471ca3ddaaf9b518d4696a8a7153659` |
 
 The live session already runs schema-init as PID 1, and so does the system you install from it. Stock systemd stays in the boot menu as a fallback.
 
