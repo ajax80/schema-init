@@ -246,8 +246,12 @@ case "${target%/}" in
         fi
     fi
     if [ -n "$upgrade" ] && [ "$was" = ok ]; then
-        select_upgrade_kernel || say "cannot verify the default kernel $(val run kernel) and its hold; guard remains armed"
-        rearm_guard || say "cannot set the fallback counter; the next boot may be the snapshot, without trying the upgrade"
+        if ! select_upgrade_kernel; then
+            # on another kernel the upgrade can't be confirmed, so no extra boot either
+            say "cannot verify the default kernel $(val run kernel) and its hold; guard remains armed"
+        elif ! rearm_guard; then
+            say "cannot set the fallback counter; the next boot may be the snapshot, without trying the upgrade"
+        fi
     fi ;;
 *)
     say "/system-update -> $target is no updater we know; removed, booting on"

@@ -225,7 +225,7 @@ cat > "$T/bin/grub2-editenv" <<'SH'
 test "$1" = - || exit 1
 case "$2" in
 set) echo "$3" >> "$SCHEMA_INIT_STATE_DIR/writes"
-     test -e "$SCHEMA_INIT_STATE_DIR/ignore" || {
+     test -e "$SCHEMA_INIT_STATE_DIR/ignore" || test -e "$SCHEMA_INIT_STATE_DIR/ignore-${3%%=*}" || {
          sed -i "/^${3%%=*}=/d" "$SCHEMA_INIT_STATE_DIR/grubenv"; echo "$3" >> "$SCHEMA_INIT_STATE_DIR/grubenv"; };;
 list) cat "$SCHEMA_INIT_STATE_DIR/grubenv";;
 esac
@@ -274,8 +274,10 @@ upg armed; named; genv 1 other; run
 ok "upgrade: the guard of another snapshot is left alone" 'res ok 0 && grep -qx boot_counter=1 "$saved"'
 upg armed; named; genv 1; STUB_RC=1 run
 ok "upgrade: a failed install gets no extra boot" 'res failed 1 && grep -qx boot_counter=1 "$saved"'
-upg armed; named; genv 1; touch "$T/state/ignore"; run; rm "$T/state/ignore"
+upg armed; named; genv 1; touch "$T/state/ignore-boot_counter"; run; rm "$T/state/ignore-boot_counter"
 ok "upgrade: the counter doesn't take: said, still reboots" 'grep -q "without trying the upgrade" "$T/out" && boots'
+upg armed; named; genv 1; sed -i s/^saved_entry=.*/saved_entry=old/ "$saved"; touch "$T/state/ignore-saved_entry"; run; rm "$T/state/ignore-saved_entry"
+ok "upgrade: the new kernel can't be selected: no extra boot on the wrong one" 'res ok 0 && grep -qx boot_counter=1 "$saved" && boots'
 for p in arming armed; do
     upg $p; run
     ok "upgrade ($p): started while dnf runs, ok after" 'grep -qx state=started "$T/during" && res ok 0 && nolink && boots'
