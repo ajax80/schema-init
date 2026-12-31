@@ -225,7 +225,8 @@ cat > "$T/bin/grub2-editenv" <<'SH'
 test "$1" = - || exit 1
 case "$2" in
 set) echo "$3" >> "$SCHEMA_INIT_STATE_DIR/writes"
-     test -e "$SCHEMA_INIT_STATE_DIR/ignore" || echo "$3" > "$SCHEMA_INIT_STATE_DIR/grubenv";;
+     test -e "$SCHEMA_INIT_STATE_DIR/ignore" || {
+         sed -i "/^${3%%=*}=/d" "$SCHEMA_INIT_STATE_DIR/grubenv"; echo "$3" >> "$SCHEMA_INIT_STATE_DIR/grubenv"; };;
 list) cat "$SCHEMA_INIT_STATE_DIR/grubenv";;
 esac
 SH
@@ -254,6 +255,27 @@ ok "upgrade: missing twin on opted-in box never selects stock" 'grep -q "guard r
 rm "$T/etc/boot-default"
 upg armed; STUB_RC=1 run
 ok "upgrade: failed install leaves default alone" '[ ! -e "$T/state/writes" ]'
+# a power cut on the install boot, before the install, spends one of the guard's boots:
+# GRUB would then go to the snapshot without ever trying the upgraded system
+genv() { printf 'saved_entry=schema-k\nboot_success=0\nschema_fallback_id=%s\n%s' "${2:-snap1}" "${1:+boot_counter=$1
+}" > "$saved"; rm -f "$T/state/writes"; }
+named() { echo name=snap1 >> "$T/upg/run"; }
+for c in 1 0 -1; do
+    upg armed; named; genv $c; run
+    ok "upgrade: counter down to $c after the install: one boot left for the new system" 'res ok 0 && grep -qx boot_counter=2 "$saved" && grep -qx schema_fallback_id=snap1 "$saved" && boots'
+done
+upg armed; named; old ok; genv 1; run
+ok "upgrade: cut between the install and the counter: set on the replay" '! ran && grep -qx boot_counter=2 "$saved" && boots'
+for c in 2 3 ""; do
+    upg armed; named; genv "$c"; run
+    ok "upgrade: counter '$c' needs nothing: not written" 'res ok 0 && ! grep -q boot_counter "$T/state/writes"'
+done
+upg armed; named; genv 1 other; run
+ok "upgrade: the guard of another snapshot is left alone" 'res ok 0 && grep -qx boot_counter=1 "$saved"'
+upg armed; named; genv 1; STUB_RC=1 run
+ok "upgrade: a failed install gets no extra boot" 'res failed 1 && grep -qx boot_counter=1 "$saved"'
+upg armed; named; genv 1; touch "$T/state/ignore"; run; rm "$T/state/ignore"
+ok "upgrade: the counter doesn't take: said, still reboots" 'grep -q "without trying the upgrade" "$T/out" && boots'
 for p in arming armed; do
     upg $p; run
     ok "upgrade ($p): started while dnf runs, ok after" 'grep -qx state=started "$T/during" && res ok 0 && nolink && boots'

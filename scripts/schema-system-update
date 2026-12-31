@@ -115,6 +115,20 @@ select_upgrade_kernel() {
     say "next boot uses $entry"
 }
 
+# A power cut before the install spends one of the guard's boots, and GRUB would go to
+# the snapshot without trying the new system once. GRUB counts down before it looks, so 2
+# is one boot. Only our own guard, and no write when it isn't needed: grub2-editenv
+# rewrites the file in place
+rearm_guard() {
+    env_now=$(grub2-editenv - list) || return 1
+    name=$(val run name)
+    [ -n "$name" ] && printf '%s\n' "$env_now" | grep -Fqx "schema_fallback_id=$name" || return 0
+    printf '%s\n' "$env_now" | grep -Eqx 'boot_counter=(-1|0|1)' || return 0
+    grub2-editenv - set boot_counter=2 || return 1
+    env_now=$(grub2-editenv - list) && printf '%s\n' "$env_now" | grep -qx boot_counter=2 || return 1
+    say "the fallback counter had run down; the upgraded system gets one boot"
+}
+
 # A box that mounts /boot by its own service has that held here, and a new kernel
 # would land out of sight under the mountpoint (Optiplex, 2026-12-25). fstab's
 # options don't matter: whatever kept /boot away, nothing may be installed without it
@@ -233,6 +247,7 @@ case "${target%/}" in
     fi
     if [ -n "$upgrade" ] && [ "$was" = ok ]; then
         select_upgrade_kernel || say "cannot verify the default kernel $(val run kernel) and its hold; guard remains armed"
+        rearm_guard || say "cannot set the fallback counter; the next boot may be the snapshot, without trying the upgrade"
     fi ;;
 *)
     say "/system-update -> $target is no updater we know; removed, booting on"

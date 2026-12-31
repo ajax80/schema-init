@@ -72,6 +72,8 @@ removed if the desktop comes up later and the boot is confirmed.
 After a successful install the updater selects the recorded kernel, even if an
 older release has a higher kernel version. It clears a matching kernel hold
 only after verifying the saved boot entry.
+If power cuts before the install used up the fallback counter, it is set back so
+the upgraded system still gets one boot before the snapshot.
 
 An upgrade that confirmed itself, or that you accepted with `--keep`, can still
 be rolled back until `--finish` deletes the snapshot. `--rollback` arms the
