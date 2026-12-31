@@ -38,6 +38,13 @@ in BIOS mode):
    snapshot.
 5. `dnf5 offline reboot`
 
+`schema-upgrade grub-check` finds out whether GRUB really uses
+`/boot/grub2/grubenv`. The fallback depends on it, and in BIOS mode no file
+says so. It sets up a one-shot boot of the same system; restart, then run it
+again for the answer. It passes only if GRUB both read the file and wrote to
+it, and it removes its temporary entry either way. `--cancel` drops it. It
+does not unlock BIOS upgrades yet.
+
 ## Upgrading
 
 The commands below run as root. They can change what boots and delete

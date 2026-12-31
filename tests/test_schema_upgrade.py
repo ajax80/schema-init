@@ -724,4 +724,102 @@ esac"""
     print("  ok  rollback after the upgrade was confirmed or kept")
 finally:
     shutil.rmtree(b.d)
+
+# grub-check: a random value has to come back through GRUB, and GRUB has to clear next_entry
+b = Box()
+root = Path(b.root)
+genv, entries, note = root / "boot/grub2/grubenv", root / "boot/loader/entries", root / "var/lib/schema-upgrade/grub-check"
+OPTIONS = "options root=UUID=1 ro rootflags=subvol=root rhgb init=/usr/bin/schema-init"
+b.stub("grub2-editenv", '''f=$1 c=$2; shift 2; echo "$c $*" >> "$R/edits"
+case $c in list) cat "$f";;
+set) for a; do test ! -e "$R/cut-${a%%=*}" || exit 9; sed -i "/^${a%%=*}=/d" "$f"; echo "$a" >> "$f"; done;;
+unset) for a; do sed -i "/^$a=/d" "$f"; done;; esac''')
+
+def reset(boot="first"):
+    for path in (note, entries / "grub-check.conf", root / "edits", root / "system-update"):
+        path.unlink(missing_ok=True)
+    genv.write_text("saved_entry=new\nboot_success=1\n")
+    b.put("/boot/loader/entries/new.conf", "title Fedora\nversion 1\nlinux /vmlinuz-1\n" + OPTIONS + "\n")
+    b.put("/boot/grub2/grub.cfg", 'set default="${next_entry}"\nblscfg\n')
+    b.put("/proc/sys/kernel/random/boot_id", boot)
+    b.put("/proc/cmdline", "ro quiet\n")
+
+def grub_check(*args, answers="y\n", success=True):
+    env = dict(os.environ, SCHEMA_UPGRADE_ROOT=b.root, R=b.root, PATH=b.bin + ":/usr/bin:/bin")
+    p = subprocess.run([sys.executable, SCRIPT, "grub-check", *args], env=env, input=answers, capture_output=True, text=True)
+    out = p.stdout + p.stderr
+    assert (p.returncode == 0) == success and "Traceback" not in out, out
+    return out
+
+def restarted(arrived=True, cleared=True):
+    value = dict(line.split("=", 1) for line in genv.read_text().splitlines())["schema_probe"]
+    b.put("/proc/sys/kernel/random/boot_id", "second")
+    if arrived:
+        b.put("/proc/cmdline", "ro quiet schema.probe=" + value + "\n")
+    if cleared:
+        genv.write_text(genv.read_text().replace("next_entry=grub-check", "next_entry="))
+
+def clean():
+    left = genv.read_text()
+    assert "schema_probe" not in left and "next_entry=g" not in left and "saved_entry=new" in left, left
+    assert not (entries / "grub-check.conf").exists() and not note.exists()
+
+try:
+    for uefi_box in (True, False):
+        reset()
+        if not uefi_box:
+            shutil.rmtree(root / "sys/firmware/efi")
+        assert "Restart" in grub_check()
+        text = (entries / "grub-check.conf").read_text()
+        assert OPTIONS + " schema.probe=$schema_probe\n" in text and "title Fedora\n" not in text and "linux /vmlinuz-1" in text
+        assert "next_entry=grub-check" in genv.read_text()
+        first = genv.read_text()
+        assert "Restart" in grub_check(success=False) and genv.read_text() == first
+        restarted()
+        assert "reads and writes" in grub_check()
+        clean()
+    print("  ok  grub-check: value came back and next_entry was cleared, UEFI and BIOS")
+    for arrived, cleared, want in ((False, False, "does not read"), (True, False, "cannot write"), (False, True, "more than once")):
+        reset(); grub_check(); restarted(arrived, cleared)
+        assert want in grub_check(success=False)
+        clean()
+    # another run's value, or ours as part of a longer word, proves nothing
+    for wrong in ("schema.probe=" + "0" * 32, None):
+        reset(); grub_check(); restarted()
+        line = (root / "proc/cmdline").read_text().strip()
+        b.put("/proc/cmdline", ("ro " + wrong if wrong else line + "x") + "\n")
+        assert "reads and writes" not in grub_check(success=False)
+        clean()
+    print("  ok  grub-check: wrong file, read-only file, stale value: refused and cleaned up")
+    reset(); before = genv.read_text(); grub_check(answers="n\n", success=False)
+    assert genv.read_text() == before and not note.exists() and not (entries / "grub-check.conf").exists()
+    reset(); grub_check(); grub_check("--cancel"); clean()
+    grub_check("--cancel")
+    for key in ("schema_probe", "next_entry"):
+        reset(); b.put("/cut-" + key, ""); grub_check(success=False); (root / ("cut-" + key)).unlink()
+        grub_check("--cancel"); clean()
+    print("  ok  grub-check: no, --cancel, and cut off half way leave nothing behind")
+    for what, setup in (("one-shot", lambda: genv.write_text("saved_entry=new\nnext_entry=other\n")),
+                        ("armed", lambda: genv.write_text("saved_entry=new\nschema_fallback_id=s\nboot_counter=2\n")),
+                        ("update", lambda: os.symlink("/x", root / "system-update")),
+                        ("no default", lambda: genv.write_text("boot_success=1\n")),
+                        ("path in the default", lambda: genv.write_text("saved_entry=../entries/new\n")),
+                        ("no entry", lambda: (entries / "new.conf").unlink()),
+                        ("two options lines", lambda: (entries / "new.conf").write_text(OPTIONS + "\n" + OPTIONS + "\n")),
+                        ("no blscfg", lambda: b.put("/boot/grub2/grub.cfg", 'set default="${next_entry}"\n')),
+                        ("no next_entry", lambda: b.put("/boot/grub2/grub.cfg", "blscfg\n"))):
+        reset(); setup(); before = genv.read_text()
+        out = grub_check(success=False)
+        assert genv.read_text() == before and not (entries / "grub-check.conf").exists() and not note.exists(), what + out
+    print("  ok  grub-check: refuses a pending one-shot, armed guard, staged update or unfamiliar GRUB setup")
+    # someone else's one-shot, set since: not ours to clear
+    reset(); grub_check(); genv.write_text(genv.read_text().replace("next_entry=grub-check", "next_entry=other"))
+    grub_check("--cancel"); assert "next_entry=other" in genv.read_text() and not (entries / "grub-check.conf").exists()
+    reset(); grub_check(); restarted(); genv.write_text(genv.read_text().replace("next_entry=", "next_entry=other"))
+    assert "reads and writes" in grub_check() and "next_entry=other" in genv.read_text()
+    reset(); shutil.rmtree(root / "sys/firmware/efi", ignore_errors=True)
+    assert "BIOS mode" in b.run("--dry-run")[1]
+    print("  ok  grub-check: another one-shot is left alone; BIOS upgrades still refused")
+finally:
+    shutil.rmtree(b.d)
 sys.exit(1 if fails else 0)
