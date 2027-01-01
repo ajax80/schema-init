@@ -13,10 +13,12 @@ PID= LPID=
 cleanup() {
     [ -n "$PID" ] && kill -KILL "$PID" 2>/dev/null
     [ -n "$LPID" ] && kill -KILL "$LPID" 2>/dev/null
-    pkill -KILL -f "$T/sl" 2>/dev/null
+    # a KILLed schema-user leaves its services behind; they all name $T
+    pkill -KILL -f "$T/" 2>/dev/null
     rm -rf "$T"
 }
 trap cleanup EXIT
+trap 'exit 1' INT TERM HUP    # dash runs no EXIT trap for a signal
 fail() { echo "FAIL: $*"; [ -f "$T/out" ] && tail -20 "$T/out"; exit 1; }
 # wait up to 5 s for a shell condition
 until_ok() { i=0; while ! eval "$1"; do i=$((i + 1)); [ $i -ge 50 ] && return 1; sleep 0.1; done; }
