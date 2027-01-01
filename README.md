@@ -69,6 +69,8 @@ Still seeing your distribution's splash at startup? `sudo schema-rail show` swap
 
 The live session already runs schema-init as PID 1, and so does the system you install from it. Stock systemd stays in the boot menu as a fallback.
 
+**Legacy BIOS machines** can boot and install these ISOs, but so far the installed system has only been started in a BIOS VM. `schema-upgrade release` [does not support BIOS yet](docs/release-upgrade.md), so it can't take such a machine to the next Fedora.
+
 > ⚠️ **The installed desktop does not ask for a password at startup.** Under schema-init, Fedora KDE opens straight to your desktop: anyone who can turn the computer on can use it and read your files. Don't put it on a computer that other people can reach, or a laptop you carry around. [Details](docs/install.md#no-password-at-startup).
 
 Prefer to build it yourself? [Build, test and boot from source in a VM](docs/install.md#build-from-source-any-distro).
@@ -95,7 +97,7 @@ On Fedora KDE, [update and reboot before running the migration wizard](docs/inst
 
 | Distro | Architectures | Tested on | Packaged |
 |---|---|---|---|
-| Fedora 44 KDE | x86_64 | real hardware: desktops and laptops, the author's daily driver | COPR (stable = releases, dev = master), installer ISO |
+| Fedora 44 and 45 KDE | x86_64 | real hardware: desktops and laptops, the author's daily driver (now on 45) | COPR (stable = releases, dev = master), live ISOs (44, 45), installer ISO (44) |
 | Raspberry Pi OS (Debian 13) | armhf (ARMv6, every Pi), arm64 | real hardware: a Pi Zero W (armhf) and a Pi 3 Model B (arm64) | signed apt repo (stable, dev) |
 | Devuan | x86_64 | UEFI VMs; LCOS 0.9.3 on a real laptop | from source, `install.sh` |
 | Void (glibc, musl) | x86_64 | UEFI VMs (glibc with Xfce, musl headless) | from source, `install.sh` |
@@ -171,7 +173,7 @@ Some optional components require Python 3. The systemd interfaces cover a subset
   - A second AI model (ChatGPT) reviewed master cold; each claim was checked against the code, and the seven that held up were fixed ([#565](https://github.com/ajax80/schema-init/pull/565)–[#568](https://github.com/ajax80/schema-init/pull/568)).
 
   That is as far as our own auditing goes. Every review above was done by the author or by AI tools he directed; none is a professional outside security review. Weigh that before running these daemons on a machine other people log into. To report a vulnerability, see [SECURITY.md](SECURITY.md).
-- **Parts of it are Python.** PID 1, `schema-ctl`, `schema-udev`, `schema-dbus` and `schema-journal-sink` are C. `schema-logind` (with the `hostname1`/`timedate1`/`locale1` D-Bus surfaces), `schema-systemd1`, `schema-doctor`, `schema-import` and the migration wizard are Python 3 using dbus-python and PyGObject. If you opt into those, Python is part of your boot, with the memory and start-up cost that brings.
+- **Parts of it are Python.** PID 1, `schema-ctl`, `schema-udev`, `schema-dbus` and `schema-journal-sink` are C. `schema-logind` (with the `hostname1`/`timedate1`/`locale1` D-Bus surfaces), `schema-systemd1`, `schema-doctor`, `schema-import`, `schema-upgrade` and the migration wizard are Python 3; `schema-logind` and `schema-systemd1` also need dbus-python and PyGObject. If you opt into those, Python is part of your boot, with the memory and start-up cost that brings.
 - **systemd compatibility is a translator, not systemd.** There is no unit-file engine. `schema-import` carries the directives listed in [Running packaged software](docs/components.md#running-packaged-software) into native `.svc` keys, and anything it can't carry faithfully is logged and skipped, never half-translated. The `systemctl` shim and the `org.freedesktop.systemd1` D-Bus surface answer the calls packages and desktops actually make; they are not the whole systemd API. Check that what a unit needs is on those lists before relying on it.
 - **Syscall filtering is opt-in and new.** `syscall_filter=` and `syscall_deny=` (seccomp, Nov 2026) apply only to services that set them — the host hardening-default switch does not turn them on — and are tested natively on x86_64 and arm64 in CI, not yet on real armhf hardware. `SystemCallArchitectures=` imports as native-only: a filtered service cannot make foreign-arch syscalls, and no other architecture list is honoured.
 - **`schema-logind.py` reimplements a subset of `org.freedesktop.login1`.** It models multiple concurrent sessions and seats — a session registry with one object per session, per-seat membership, and active-session tracking — which is enough for a Wayland compositor to take KMS and hand it back on a VT switch (see [Recovery console](docs/operations.md#recovery-console)) and for `uaccess` device ACLs to follow the active session. It is a targeted reimplementation, not the full daemon. It also does not set `KDSKBMODE = K_OFF`, deliberately — if the daemon died while `K_OFF` were set the console keyboard would stay dead, and `K_OFF` would also disable the kernel's `Ctrl+Alt+F<n>` VT switch that is the recovery-console escape hatch — so keystrokes still reach the tty underneath a compositor. They are neutralised rather than blocked: when the session VT is handed to the compositor, echo is turned off and pending input is flushed, and no getty runs on the session VT to read what arrives. Switching between two users' sessions on separate VTs is tested with two users: a 36-case VM suite (fake compositors, injected ioctl and `setfacl` failures, re-exec mid-switch, a switch begun during a re-exec, a VT hung up mid-switch) and a real two-user Plasma check (12 switches each way; typed input reaches only the session in front). On a VT switch the background session loses DRM master, its input fds are revoked and its `uaccess` ACLs are removed before the incoming user is granted anything. One limit: a device node the user opened on their own while they held the ACL, rather than through `TakeDevice`, stays open when they go to the background — the same limit systemd-logind has.
@@ -184,7 +186,7 @@ Some optional components require Python 3. The systemd interfaces cover a subset
 |---|---|
 | Get started | [Why schema-init](docs/why-schema-init.md) · [Installation](docs/install.md) · [Release verification](docs/verifying-releases.md) |
 | Understand the system | [Architecture](docs/how-it-works.md) · [Components](docs/components.md) · [Service files](docs/svc-reference.md) |
-| Run a machine | [Operations and recovery](docs/operations.md) · [Packaged software](docs/components.md#running-packaged-software) |
+| Run a machine | [Operations and recovery](docs/operations.md) · [Fedora release upgrades](docs/release-upgrade.md) · [Packaged software](docs/components.md#running-packaged-software) |
 | Evaluate it | [Measurements](docs/benchmarks.md) · [Comparisons](docs/compared.md) |
 | Contribute | [Contributor guide](CONTRIBUTING.md) · [Porting and repository layout](docs/porting.md) · [Roadmap](docs/roadmap.md) |
 
