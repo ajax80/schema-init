@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] && { echo "test_schema_user: skipped (root)"; exit 0; }
 [ -x ./schema-user ] || { echo "FAIL: no ./schema-user"; exit 1; }
 [ -x ./schema-systemctl ] || { echo "FAIL: no ./schema-systemctl"; exit 1; }
-T=$(mktemp -d)
+T=$(mktemp -d) || exit 1    # cleanup kills by "$T/": empty would match every process
 export XDG_RUNTIME_DIR=$T/run XDG_STATE_HOME=$T/state/nested XDG_CONFIG_HOME=$T/cfg
 # hand-written .svc files below: no import over them
 export SCHEMA_USER_IMPORT=
@@ -13,10 +13,12 @@ PID= LPID=
 cleanup() {
     [ -n "$PID" ] && kill -KILL "$PID" 2>/dev/null
     [ -n "$LPID" ] && kill -KILL "$LPID" 2>/dev/null
-    pkill -KILL -f "$T/sl" 2>/dev/null
+    # a KILLed schema-user leaves its services behind; they all name $T
+    pkill -KILL -f "$T/" 2>/dev/null
     rm -rf "$T"
 }
 trap cleanup EXIT
+trap 'exit 1' INT TERM HUP    # dash runs no EXIT trap for a signal
 fail() { echo "FAIL: $*"; [ -f "$T/out" ] && tail -20 "$T/out"; exit 1; }
 # wait up to 5 s for a shell condition
 until_ok() { i=0; while ! eval "$1"; do i=$((i + 1)); [ $i -ge 50 ] && return 1; sleep 0.1; done; }
