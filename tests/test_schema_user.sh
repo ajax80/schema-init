@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] && { echo "test_schema_user: skipped (root)"; exit 0; }
 [ -x ./schema-user ] || { echo "FAIL: no ./schema-user"; exit 1; }
 [ -x ./schema-systemctl ] || { echo "FAIL: no ./schema-systemctl"; exit 1; }
-T=$(mktemp -d)
+T=$(mktemp -d) || exit 1    # cleanup kills by "$T/": empty would match every process
 export XDG_RUNTIME_DIR=$T/run XDG_STATE_HOME=$T/state/nested XDG_CONFIG_HOME=$T/cfg
 # hand-written .svc files below: no import over them
 export SCHEMA_USER_IMPORT=
