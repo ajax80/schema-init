@@ -1,5 +1,5 @@
 Name:           schema-init
-Version:        0.4.48
+Version:        0.4.49
 Release:        1%{?snapshot:.%{snapshot}}%{?dist}
 Summary:        Minimal PID 1 init system driven by a weight-state machine
 
@@ -696,6 +696,15 @@ fi
 %{_datadir}/%{name}/services
 
 %changelog
+* Fri Jan 01 2027 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.49-1
+- A power cut before a Fedora release upgrade starts installing no longer makes
+  the finished upgrade fall back to the old release on its first boot (#777)
+- New: schema-upgrade grub-check finds out, with one restart, whether GRUB
+  really reads and writes the grubenv file the boot fallback depends on. It
+  doesn't unlock upgrades on BIOS machines yet (#778)
+- schema-upgrade also refuses a machine that starts in BIOS mode when an ESP is
+  mounted; 0.4.48 missed that case (#776)
+
 * Sun Dec 27 2026 Jonathan Ayers <44883767+ajax80@users.noreply.github.com> - 0.4.48-1
 - schema-upgrade release --rollback --for-good stays on the older release.
   Before, the cleanup it printed, or any later kernel update, booted the old
