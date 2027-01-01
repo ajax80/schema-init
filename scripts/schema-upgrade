@@ -1030,10 +1030,75 @@ def recover(a, volume):
         cleanup_advice(volume, original, s["root_uuid"], foreign)
 
 
+PROBE = "grub-check"
+
+
+def grub_check(cancel):
+    # On UEFI the ESP's stub says where GRUB's files are; in BIOS mode nothing readable does. So
+    # ask GRUB: a random value put in grubenv has to reach the kernel command line through a
+    # one-shot entry, and GRUB has to clear next_entry. If it can't write there, it can't count
+    # failed boots either
+    note = directory / PROBE
+    entry = base / "boot/loader/entries" / (PROBE + ".conf")
+    edit = lambda *args: command("grub2-editenv", str(grubenv), *args)
+    values = lambda: dict(line.split("=", 1) for line in edit("list").splitlines() if "=" in line)
+    boot = (base / "proc/sys/kernel/random/boot_id").read_text().strip()
+    if not note.exists():
+        if cancel:
+            print("No GRUB check is pending.")
+            return True
+        env = values()
+        require(not os.path.lexists(link), "an offline update is staged; let it finish first")
+        require(not env.get("next_entry"), "another one-shot boot is pending")
+        require(not env.get("boot_counter"), "a fallback is armed, and this restart would use up one of its boots")
+        saved = env.get("saved_entry", "")
+        require(re.fullmatch(r"[a-zA-Z0-9._+-]+", saved), "GRUB has no usable saved default")
+        text = (entry.parent / (saved + ".conf")).read_text()
+        require(len(re.findall(r"^options\s", text, re.M)) == 1, f"unexpected boot entry {saved}")
+        cfg = grubenv.with_name("grub.cfg").read_text()
+        require("blscfg" in cfg and "${next_entry}" in cfg, "grub.cfg has no boot entry files or one-shot boot")
+        print("The next restart boots the same system once through a temporary menu entry.")
+        ask("Set it up?")
+        nonce = uuid.uuid4().hex
+        write(note, f"nonce={nonce}\nboot_id={boot}\n".encode())
+        text = re.sub(r"^title\s.*", "title GRUB check (once)", text, flags=re.M)
+        text = re.sub(r"^options\s.*", lambda m: m[0].rstrip() + " schema.probe=$schema_probe", text, flags=re.M)
+        write(entry, text.encode(), 0o644)
+        edit("set", "schema_probe=" + nonce)
+        edit("set", "next_entry=" + PROBE)
+        require(values().get("next_entry") == PROBE, "grubenv did not keep next_entry")
+        print("Restart, then run schema-upgrade grub-check again.")
+        return True
+    s = record(note)
+    require(cancel or boot != s["boot_id"], "Restart first, or drop the check with schema-upgrade grub-check --cancel")
+    env = values()
+    arrived = "schema.probe=" + s["nonce"] in (base / "proc/cmdline").read_text().split()
+    cleared = env.get("next_entry") != PROBE
+    if env.get("next_entry") == PROBE:
+        edit("unset", "next_entry")
+    if "schema_probe" in env:
+        edit("unset", "schema_probe")
+    entry.unlink(missing_ok=True)
+    note.unlink()
+    if cancel:
+        print("GRUB check dropped.")
+    elif arrived and cleared:
+        print(f"[PASS] GRUB reads and writes {grubenv}")
+    elif arrived:
+        print(f"[FAIL] GRUB reads {grubenv} but cannot write to it, so it cannot count failed boots")
+    elif cleared:
+        print("[FAIL] this boot did not come through the check. If you restarted more than once, run it again")
+    else:
+        print(f"[FAIL] GRUB does not read {grubenv}, or another entry was picked in its menu")
+    return cancel or (arrived and cleared)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="schema-upgrade", description="Fedora release upgrade on a schema-init box")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
+    g = sub.add_parser("grub-check", help="find out over one restart whether GRUB uses /boot/grub2/grubenv")
+    g.add_argument("--cancel", action="store_true", help="drop a check that was set up")
     r = sub.add_parser("release", help="upgrade to Fedora N")
     r.add_argument("n", type=int, nargs="?", metavar="N")
     r.add_argument("--dry-run", action="store_true", help="check only")
@@ -1044,6 +1109,16 @@ def main():
         choices.add_argument("--" + option, action="store_true")
     r.add_argument("--for-good", action="store_true")
     a = ap.parse_args()
+    if a.cmd == "grub-check":
+        if not ROOT and os.geteuid() != 0:
+            sys.exit("schema-upgrade: must run as root")
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with (directory / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                sys.exit(0 if grub_check(a.cancel) else 1)
+        except (OSError, ValueError, KeyError, EOFError) as e:
+            sys.exit("schema-upgrade: " + str(e))
     recovery = a.cmd == "status"
     if not recovery:
         recovery = a.keep or a.rollback or a.retry or a.finish
